@@ -101,6 +101,7 @@ type Querier interface {
 	DeleteDialogsForOwner(ctx context.Context, ownerID int64) error
 	DeleteEncryptedEventsForOwner(ctx context.Context, ownerID int64) error
 	DeleteEncryptedSendAnswersForRecipient(ctx context.Context, recipientID int64) error
+	DocumentPreviewChunk(ctx context.Context, arg db.DocumentPreviewChunkParams) ([]byte, error)
 	ScrubMessagesForOwner(ctx context.Context, ownerID int64) error
 	DeletePrivacyRulesForOwner(ctx context.Context, ownerID int64) error
 	DeleteSRPChallengesForUser(ctx context.Context, userID int64) error

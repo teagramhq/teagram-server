@@ -1,0 +1,32 @@
+# source: gotd/td v0.162.0 layer-228 TL request
+body: { messages.sendMedia flags:#
+  flags: 0 [#],
+  peer: { inputPeerUser
+    user_id: <N> [LONG],
+    access_hash: <N> [LONG],
+  },
+  media: { inputMediaUploadedDocument flags:#
+    flags: 4 [#],
+    file: { inputFile
+      id: <N> [LONG],
+      parts: 1 [INT],
+      name: "smoke.mp4" [STRING],
+      md5_checksum: <REDACTED> [STRING],
+    },
+    thumb: { inputFile
+      id: <N> [LONG],
+      parts: 1 [INT],
+      name: "thumb.jpg" [STRING],
+      md5_checksum: <REDACTED> [STRING],
+    },
+    mime_type: "video/mp4" [STRING],
+    attributes: [{ documentAttributeVideo flags:#
+      flags: 0 [#],
+      duration: 5 [DOUBLE],
+      w: 640 [INT],
+      h: 360 [INT],
+    }],
+  },
+  message: "fixture video with preview" [STRING],
+  random_id: <N> [LONG],
+}

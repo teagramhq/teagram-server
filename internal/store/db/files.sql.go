@@ -387,6 +387,30 @@ func (q *Queries) DeleteUnreferencedFile(ctx context.Context, arg DeleteUnrefere
 	return result.RowsAffected(), nil
 }
 
+const documentPreviewChunk = `-- name: DocumentPreviewChunk :one
+SELECT substring(m_bytes FROM $1::integer + 1 FOR $2::integer)::bytea AS bytes
+FROM photo_derivatives
+WHERE file_id = $3::bigint
+  AND m_size IS NOT NULL
+`
+
+type DocumentPreviewChunkParams struct {
+	ByteOffset int32
+	Lim        int32
+	FileID     int64
+}
+
+// DocumentPreviewChunk reads one slice of a document's preview. It carries no
+// entitlement predicate on purpose: the caller runs FileForDownload for the
+// same request first, so a preview is readable exactly when its document is,
+// including the sticker-set rules.
+func (q *Queries) DocumentPreviewChunk(ctx context.Context, arg DocumentPreviewChunkParams) ([]byte, error) {
+	row := q.db.QueryRow(ctx, documentPreviewChunk, arg.ByteOffset, arg.Lim, arg.FileID)
+	var bytes []byte
+	err := row.Scan(&bytes)
+	return bytes, err
+}
+
 const existingFileIDs = `-- name: ExistingFileIDs :many
 SELECT id FROM files WHERE id = ANY($1::bigint[])
 `

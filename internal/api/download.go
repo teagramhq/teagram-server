@@ -192,8 +192,8 @@ type downloadLocation struct {
 }
 
 // parseDownloadLocation reads the (id, access_hash, thumb) triple one
-// supported input file location carries. A document location names no
-// thumbnail, and a thumbnail size on one asks for bytes this server does not
+// supported input file location carries. A document location names either the
+// file or its "m" preview; any other size asks for bytes this server does not
 // generate.
 //
 // Message-media file references remain deliberately ignored. The profile
@@ -203,10 +203,10 @@ type downloadLocation struct {
 func parseDownloadLocation(loc tg.InputFileLocationClass) (downloadLocation, error) {
 	switch l := loc.(type) {
 	case *tg.InputDocumentFileLocation:
-		if l.ThumbSize != "" {
+		if l.ThumbSize != "" && l.ThumbSize != "m" {
 			return downloadLocation{}, errLocationInvalid
 		}
-		return downloadLocation{fileID: l.ID, accessHash: l.AccessHash}, nil
+		return downloadLocation{fileID: l.ID, accessHash: l.AccessHash, thumbSize: l.ThumbSize}, nil
 	case *tg.InputPhotoFileLocation:
 		ownerID, hasGalleryOwner := profilePhotoOwnerFromFileReference(l.FileReference)
 		return downloadLocation{
@@ -379,12 +379,13 @@ func (h *handlers) serveFileChunk(
 	}
 
 	var fileType tg.StorageFileTypeClass = &tg.StorageFileUnknown{}
-	if file.Kind == store.FileKindPhoto {
+	if file.Kind == store.FileKindPhoto || file.PhotoDerivatives != nil {
 		fileType = &tg.StorageFileJpeg{}
 	}
 	return &tg.UploadFile{
 		// Documents retain storage.fileUnknown; photos are served as JPEG only
-		// after the upload validator has identified and checked that format.
+		// after the upload validator has identified and checked that format, and
+		// previews are JPEG the worker wrote.
 		Type:  fileType,
 		Mtime: int(file.Date.Unix()),
 		Bytes: b,
@@ -420,6 +421,10 @@ func (h *handlers) handleGetFile(r *mtproto.Request) (bin.Encoder, error) {
 	}
 	gate := h.messageFileGate(loc)
 	if loc.fileID < 0 && !loc.photo {
+		// Built-in documents have no preview.
+		if loc.thumbSize != "" {
+			return nil, errLocationInvalid
+		}
 		gate = h.builtInDocumentFileGate(loc)
 	}
 	if loc.photo && loc.hasGalleryOwner {
@@ -502,6 +507,25 @@ func (h *handlers) messageFileGate(loc downloadLocation) downloadGate {
 		if file.Kind != store.FileKindDocument {
 			return authorizedDownload{}, errLocationInvalid
 		}
-		return authorizedDownload{file: file}, nil
+		if loc.thumbSize == "" {
+			return authorizedDownload{file: file}, nil
+		}
+		// FileForDownload above is the whole authorization of the preview, so it
+		// is readable exactly when the document is.
+		preview, err := h.store.DocumentPreview(ctx, fileID)
+		switch {
+		case errors.Is(err, store.ErrFileNotFound):
+			return authorizedDownload{}, errLocationInvalid
+		case err != nil:
+			h.log.Error("document preview for download", "user_id", callerID, "err", err)
+			return authorizedDownload{}, errInternal
+		}
+		file.PhotoDerivatives = preview
+		return authorizedDownload{
+			file: file,
+			photoDerivativeChunk: func(ctx context.Context, offset, limit int64) ([]byte, error) {
+				return h.store.DocumentPreviewChunk(ctx, fileID, offset, limit)
+			},
+		}, nil
 	}
 }

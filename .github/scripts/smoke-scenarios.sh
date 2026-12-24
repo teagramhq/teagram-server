@@ -22,6 +22,7 @@ SMOKE_SCENARIOS=(
   uploads-disabled
   upload-app-config-byte-limit
   saved-gifs
+  video-preview
   saved-gifs-client-request-fixtures
   album-media
   shared-media-search

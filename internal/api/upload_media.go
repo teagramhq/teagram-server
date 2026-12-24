@@ -30,6 +30,9 @@ func (h *handlers) handleUploadMedia(r *mtproto.Request) (bin.Encoder, error) {
 	}
 	photoMedia, isPhoto := req.Media.(*tg.InputMediaUploadedPhoto)
 	documentMedia, isDocument := req.Media.(*tg.InputMediaUploadedDocument)
+	if viewOnceDocument(req.Media) {
+		return nil, errMediaInvalid
+	}
 	if peerType == store.PeerTypeChannel && !isPhoto {
 		return nil, errPeerIDInvalid
 	}
@@ -58,9 +61,6 @@ func (h *handlers) handleUploadMedia(r *mtproto.Request) (bin.Encoder, error) {
 		mediaRights = []string{"send_photos"}
 	} else {
 		if documentMedia == nil {
-			return nil, errMediaInvalid
-		}
-		if _, ok := documentMedia.GetThumb(); ok {
 			return nil, errMediaInvalid
 		}
 		clientFileID, parts, name, err = inputFileParts(documentMedia.File)
@@ -107,8 +107,12 @@ func (h *handlers) handleUploadMedia(r *mtproto.Request) (bin.Encoder, error) {
 	if isPhoto {
 		file, err = h.assemblePhotoFileWithUploadGrant(r.Ctx, r.UserID, clientFileID, parts, name, photoChecksum)
 	} else {
-		file, err = h.assembleFileWithUploadGrant(r.Ctx, r.UserID, clientFileID, parts, name, documentMedia.MimeType,
-			mediaRights, documentAttributes(documentMedia.Attributes))
+		thumb := documentThumb(documentMedia)
+		file, err = h.assembleFileWithGrantMode(r.Ctx, r.UserID, clientFileID, parts, name, documentMedia.MimeType,
+			mediaRights, documentAttributes(documentMedia.Attributes), thumb, true)
+		if err == nil {
+			h.discardDocumentThumb(r.Ctx, r.UserID, thumb)
+		}
 	}
 	if err != nil {
 		return nil, err

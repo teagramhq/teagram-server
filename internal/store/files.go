@@ -31,8 +31,9 @@ type PhotoDimensions struct {
 	Height int32
 }
 
-// PhotoDerivativeInput is the bounded worker output staged with a photo.
-// m_bytes stays out of hydrated messages and is written only with publication.
+// PhotoDerivativeInput is the bounded worker output staged with a photo, or
+// with a document as its preview. m_bytes stays out of hydrated messages and is
+// written only with publication.
 type PhotoDerivativeInput struct {
 	MWidth   int32
 	MHeight  int32
@@ -189,11 +190,19 @@ func filesByIDs(ctx context.Context, q Querier, ids []int64) (map[int64]File, er
 		}
 		files[row.ID] = file
 	}
-	derivativeRows, err := q.PhotoDerivativesByFileIDs(ctx, ids)
-	if err != nil {
-		return nil, fmt.Errorf("photo derivatives by file ids: %w", err)
+	if err := attachDerivatives(ctx, q, ids, files); err != nil {
+		return nil, err
 	}
-	for _, row := range derivativeRows {
+	return files, nil
+}
+
+// attachDerivatives adds preview metadata to the files already in the map.
+func attachDerivatives(ctx context.Context, q Querier, ids []int64, files map[int64]File) error {
+	rows, err := q.PhotoDerivativesByFileIDs(ctx, ids)
+	if err != nil {
+		return fmt.Errorf("photo derivatives by file ids: %w", err)
+	}
+	for _, row := range rows {
 		file, ok := files[row.FileID]
 		if !ok {
 			continue
@@ -201,7 +210,7 @@ func filesByIDs(ctx context.Context, q Querier, ids []int64) (map[int64]File, er
 		file.PhotoDerivatives = photoDerivativesFromRow(row.MWidth, row.MHeight, row.MSize, row.Stripped)
 		files[row.FileID] = file
 	}
-	return files, nil
+	return nil
 }
 
 // newAccessHash draws a file's 64-bit access hash. It fails closed: a
@@ -290,7 +299,7 @@ func (s *Store) AllocateAndCompleteFile(
 	attributes *DocumentAttributes,
 	put func(File) error,
 ) (file File, err error) {
-	return s.allocateAndCompleteDocumentFile(ctx, uploaderID, size, mimeType, fileName, maxUserBytes, subtypeRights, attributes, 0, put)
+	return s.allocateAndCompleteDocumentFile(ctx, uploaderID, size, mimeType, fileName, maxUserBytes, subtypeRights, attributes, 0, nil, put)
 }
 
 // AllocateAndCompleteFileWithUploadGrant assembles a document and records its
@@ -309,7 +318,28 @@ func (s *Store) AllocateAndCompleteFileWithUploadGrant(
 	if grantTTL <= 0 {
 		return File{}, errors.New("upload grant TTL must be positive")
 	}
-	return s.allocateAndCompleteDocumentFile(ctx, uploaderID, size, mimeType, fileName, maxUserBytes, subtypeRights, attributes, grantTTL, put)
+	return s.allocateAndCompleteDocumentFile(ctx, uploaderID, size, mimeType, fileName, maxUserBytes, subtypeRights, attributes, grantTTL, nil, put)
+}
+
+// AllocateAndCompleteDocumentFileWithPreview assembles a document and publishes
+// its preview in the transaction that marks it stored, with an upload grant when
+// grantTTL is positive. The preview never decides the upload: one that does not
+// fit the quota, or that the schema rejects, is dropped.
+func (s *Store) AllocateAndCompleteDocumentFileWithPreview(
+	ctx context.Context,
+	uploaderID, size int64,
+	mimeType, fileName string,
+	maxUserBytes int64,
+	subtypeRights []string,
+	attributes *DocumentAttributes,
+	grantTTL time.Duration,
+	preview *PhotoDerivativeInput,
+	put func(File) error,
+) (File, error) {
+	if grantTTL < 0 {
+		return File{}, errors.New("upload grant TTL must not be negative")
+	}
+	return s.allocateAndCompleteDocumentFile(ctx, uploaderID, size, mimeType, fileName, maxUserBytes, subtypeRights, attributes, grantTTL, preview, put)
 }
 
 func (s *Store) allocateAndCompleteDocumentFile(
@@ -320,6 +350,7 @@ func (s *Store) allocateAndCompleteDocumentFile(
 	subtypeRights []string,
 	attributes *DocumentAttributes,
 	grantTTL time.Duration,
+	preview *PhotoDerivativeInput,
 	put func(File) error,
 ) (file File, err error) {
 	var assemble func(File) (PhotoDimensions, error)
@@ -332,7 +363,7 @@ func (s *Store) allocateAndCompleteDocumentFile(
 	if assemble != nil {
 		assemblePhoto = func(file File) (PhotoAssembly, error) {
 			dimensions, err := assemble(file)
-			return PhotoAssembly{Dimensions: dimensions}, err
+			return PhotoAssembly{Dimensions: dimensions, Derivatives: preview}, err
 		}
 	}
 	return s.allocateAndCompleteFile(ctx, uploaderID, size, mimeType, fileName, maxUserBytes, subtypeRights, attributes, false, assemblePhoto, nil, grantTTL)
@@ -541,8 +572,23 @@ func (s *Store) allocateAndCompleteFile(
 	if photo && grantTTL > 0 && len(assembly.ContentSHA256) != 32 {
 		return File{}, errors.New("photo upload grant requires a SHA-256 content digest")
 	}
+	if !photo && assembly.Derivatives != nil {
+		// The blob put ran without the owner's lock, so other uploads may have
+		// filled the quota since this one was allocated. The lock is held to
+		// commit, and the sum already counts this file.
+		if err := lockOwnersWith(s.lockerForUse(), ctx, tx, uploaderID); err != nil {
+			return File{}, fmt.Errorf("lock document preview owner: %w", err)
+		}
+		used, err := qtx.UserStoredBytes(ctx, uploaderID)
+		if err != nil {
+			return File{}, fmt.Errorf("user stored bytes: %w", err)
+		}
+		if !previewRoom(0, used, maxUserBytes) {
+			assembly.Derivatives = nil
+		}
+	}
 	derivativesInserted := false
-	if photo && assembly.Derivatives != nil && validPhotoDerivativeInput(assembly.Derivatives) {
+	if assembly.Derivatives != nil && validDerivativeInput(assembly.Derivatives, photo) {
 		if _, err := tx.Exec(ctx, "SAVEPOINT photo_derivative_write"); err != nil {
 			return File{}, fmt.Errorf("save photo derivative savepoint: %w", err)
 		}
@@ -552,7 +598,7 @@ func (s *Store) allocateAndCompleteFile(
 		if len(derivative.MBytes) != 0 {
 			mWidth = &derivative.MWidth
 			mHeight = &derivative.MHeight
-			size := int32(len(derivative.MBytes)) //nolint:gosec // G115: validPhotoDerivativeInput caps this at 65,536 bytes.
+			size := int32(len(derivative.MBytes)) //nolint:gosec // G115: validDerivativeInput caps this at 65,536 bytes.
 			mSize = &size
 			mBytes = derivative.MBytes
 		}
@@ -560,6 +606,7 @@ func (s *Store) allocateAndCompleteFile(
 			FileID: file.ID, MWidth: mWidth, MHeight: mHeight, MSize: mSize, MBytes: mBytes, Stripped: derivative.Stripped,
 		})
 		if writeErr != nil {
+			s.log.Error("photo derivative insert rejected", "file_id", file.ID, "err", writeErr)
 			if _, err := tx.Exec(ctx, "ROLLBACK TO SAVEPOINT photo_derivative_write"); err != nil {
 				return File{}, fmt.Errorf("rollback rejected photo derivative: %w", err)
 			}
@@ -620,9 +667,9 @@ func (s *Store) allocateAndCompleteFile(
 		file.Height = int(dimensions.Height)
 		file.SubtypeRights = []string{"send_photos"}
 		file.ContentSHA256 = assembly.ContentSHA256
-		if derivativesInserted {
-			file.PhotoDerivatives = photoDerivativesFromInput(assembly.Derivatives)
-		}
+	}
+	if derivativesInserted {
+		file.PhotoDerivatives = photoDerivativesFromInput(assembly.Derivatives)
 	}
 	return file, nil
 }
@@ -674,19 +721,22 @@ func (s *Store) beginAssemblyFileAllocation(
 	return tx, reservedFileID, unlockReservation, nil
 }
 
-func validPhotoDerivativeInput(derivative *PhotoDerivativeInput) bool {
+// validDerivativeInput bounds worker output before it is written. A photo's m is
+// optional and has a long side of exactly 320; a document preview always has an
+// m, at whatever size up to 320 its thumbnail had.
+func validDerivativeInput(derivative *PhotoDerivativeInput, photo bool) bool {
 	if derivative == nil || len(derivative.Stripped) < 3 || len(derivative.Stripped) > 2_048 ||
 		derivative.Stripped[0] != 1 || derivative.Stripped[1] < 1 || derivative.Stripped[1] > 40 ||
 		derivative.Stripped[2] < 1 || derivative.Stripped[2] > 40 {
 		return false
 	}
 	if len(derivative.MBytes) == 0 {
-		return derivative.MWidth == 0 && derivative.MHeight == 0
+		return photo && derivative.MWidth == 0 && derivative.MHeight == 0
 	}
 	if len(derivative.MBytes) > 65_536 || derivative.MWidth < 1 || derivative.MWidth > 320 || derivative.MHeight < 1 || derivative.MHeight > 320 {
 		return false
 	}
-	return max(derivative.MWidth, derivative.MHeight) == 320
+	return !photo || max(derivative.MWidth, derivative.MHeight) == 320
 }
 
 func photoDerivativesFromInput(derivative *PhotoDerivativeInput) *PhotoDerivatives {
@@ -732,7 +782,7 @@ func allocateFileTx(
 	// cannot wrap the sum negative and be admitted. size > 0 is rejected by the
 	// public callers and maxUserBytes is config-side and non-negative, so this is
 	// exact.
-	if size > maxUserBytes || used > maxUserBytes-size || photo && (PhotoDerivativeQuotaHeadroom > maxUserBytes-size || used > maxUserBytes-size-PhotoDerivativeQuotaHeadroom) {
+	if size > maxUserBytes || used > maxUserBytes-size || photo && !previewRoom(size, used, maxUserBytes) {
 		return File{}, ErrStorageQuota
 	}
 
@@ -757,6 +807,37 @@ func allocateFileTx(
 		return File{}, fmt.Errorf("insert file: %w", err)
 	}
 	return fileFromRow(row)
+}
+
+// previewRoom reports whether a file of size bytes and the largest possible
+// preview both fit beside used bytes. The caller has checked size <= max, or
+// passes a size of zero when used already counts the file.
+func previewRoom(size, used, maxUserBytes int64) bool {
+	return PhotoDerivativeQuotaHeadroom <= maxUserBytes-size && used <= maxUserBytes-size-PhotoDerivativeQuotaHeadroom
+}
+
+// DocumentPreviewAdmissible is a read-only look at whether an upload of size
+// bytes could keep a preview, so no worker runs for a document the allocation
+// would refuse or whose preview it would drop. Allocation and publication
+// decide again under the owner's lock. A positive grantTTL adds the grant cap.
+func (s *Store) DocumentPreviewAdmissible(ctx context.Context, ownerID, size, maxUserBytes int64, grantTTL time.Duration) (bool, error) {
+	used, err := s.q.UserStoredBytes(ctx, ownerID)
+	if err != nil {
+		return false, fmt.Errorf("user stored bytes: %w", err)
+	}
+	if size > maxUserBytes || !previewRoom(size, used, maxUserBytes) {
+		return false, nil
+	}
+	if grantTTL <= 0 {
+		return true, nil
+	}
+	count, err := s.q.FileUploadGrantCount(ctx, db.FileUploadGrantCountParams{
+		OwnerID: ownerID, CreatedAt: pgtype.Timestamptz{Time: time.Now().Add(-grantTTL), Valid: true},
+	})
+	if err != nil {
+		return false, fmt.Errorf("count upload grants: %w", err)
+	}
+	return count < MaxUploadGrantsPerAccount, nil
 }
 
 func checkUploadGrantSlot(ctx context.Context, qtx Querier, ownerID int64, grantTTL time.Duration) error {
@@ -1107,6 +1188,37 @@ func (s *Store) CurrentChannelPeerPhotoForDownload(ctx context.Context, channelI
 		return File{}, fmt.Errorf("current channel peer photo for download: %w", err)
 	}
 	return fileFromRow(row)
+}
+
+// DocumentPreview returns a document's preview metadata. It authorizes nothing:
+// call it only for a document FileForDownload has just returned to the caller.
+func (s *Store) DocumentPreview(ctx context.Context, fileID int64) (*PhotoDerivatives, error) {
+	rows, err := s.q.PhotoDerivativesByFileIDs(ctx, []int64{fileID})
+	if err != nil {
+		return nil, fmt.Errorf("document preview: %w", err)
+	}
+	if len(rows) == 0 || rows[0].MSize == nil {
+		return nil, ErrFileNotFound
+	}
+	return photoDerivativesFromRow(rows[0].MWidth, rows[0].MHeight, rows[0].MSize, rows[0].Stripped), nil
+}
+
+// DocumentPreviewChunk reads one bounded slice of a document's preview, under
+// the same condition as DocumentPreview.
+func (s *Store) DocumentPreviewChunk(ctx context.Context, fileID, offset, limit int64) ([]byte, error) {
+	chunk, err := s.q.DocumentPreviewChunk(ctx, db.DocumentPreviewChunkParams{
+		// The protocol window and stored m bound keep both values far below int32.
+		ByteOffset: int32(offset), //nolint:gosec // G115: validated against the 65,536-byte derivative bound.
+		Lim:        int32(limit),  //nolint:gosec // G115: bounded by the protocol's 1 MiB window and m size.
+		FileID:     fileID,
+	})
+	switch {
+	case errors.Is(err, pgx.ErrNoRows):
+		return nil, ErrFileNotFound
+	case err != nil:
+		return nil, fmt.Errorf("document preview chunk: %w", err)
+	}
+	return chunk, nil
 }
 
 // PhotoDerivativeForDownload returns an advertised m size after checking the

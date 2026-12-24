@@ -1,0 +1,57 @@
+{
+  "layer": 228,
+  "client": "gotd/td v0.162.0",
+  "source": "source-derived/messages_sendMedia.video.1.txt",
+  "method": "messages.sendMedia",
+  "request": {
+    "type": "messages.sendMedia",
+    "flags": 0,
+    "fields": {
+      "peer": {
+        "type": "inputPeerUser",
+        "fields": {
+          "user_id": "<N>",
+          "access_hash": "<N>"
+        }
+      },
+      "media": {
+        "type": "inputMediaUploadedDocument",
+        "flags": 4,
+        "fields": {
+          "file": {
+            "type": "inputFile",
+            "fields": {
+              "id": "<N>",
+              "parts": 1,
+              "name": "smoke.mp4",
+              "md5_checksum": "REDACTED"
+            }
+          },
+          "thumb": {
+            "type": "inputFile",
+            "fields": {
+              "id": "<N>",
+              "parts": 1,
+              "name": "thumb.jpg",
+              "md5_checksum": "REDACTED"
+            }
+          },
+          "mime_type": "video/mp4",
+          "attributes": [
+            {
+              "type": "documentAttributeVideo",
+              "flags": 0,
+              "fields": {
+                "duration": "5",
+                "w": 640,
+                "h": 360
+              }
+            }
+          ]
+        }
+      },
+      "message": "fixture video with preview",
+      "random_id": "<N>"
+    }
+  }
+}
