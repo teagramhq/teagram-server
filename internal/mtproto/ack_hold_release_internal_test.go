@@ -745,6 +745,111 @@ func TestConcurrentAnswerKeepsHoldOfRunningAuthorizationChange(t *testing.T) {
 	}
 }
 
+// The serve loop takes a logOut that can still run and stalls on its key
+// lookup. The logOut's expiry still ends the wait of the frames behind it.
+func TestExpiryReleasesHeldAcksDuringDispatchLookup(t *testing.T) {
+	t.Parallel()
+	const left = 3 * time.Second
+	for name, arrivesAfter := range map[string]bool{"queued before the expiry": false, "arriving after the expiry": true} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				firstID := time.Now().Unix() << 32
+				logOutID := time.Now().Add(-msgIDMaxPast+left).Unix()<<32 + 4
+				lastID := firstID + 8
+				var logOuts atomic.Int32
+				store := &gatedKeyStore{logoutReadAheadAckStore: &logoutReadAheadAckStore{key: ackTestKey()}}
+				s := serveCheckedHoldRelease(t, store.key, store, HandlerFunc(func(c *Conn, req *Request) error {
+					if req.MsgID == logOutID {
+						logOuts.Add(1)
+					}
+					return c.SendResult(req, &tg.BoolTrue{})
+				}))
+
+				// The first request starts the read-ahead.
+				s.send(firstID, &tg.HelpGetConfigRequest{})
+				lookup := make(chan struct{})
+				// The reader reads the key for the logOut first; the serve loop's
+				// read is the one to stall.
+				store.pass.Store(1)
+				store.gate.Store(&lookup)
+				s.send(logOutID, &tg.AuthLogOutRequest{})
+				if arrivesAfter {
+					time.Sleep(left + time.Millisecond)
+					synctest.Wait()
+					s.send(lastID, &tg.HelpGetConfigRequest{})
+				} else {
+					s.send(lastID, &tg.HelpGetConfigRequest{})
+					time.Sleep(left - time.Millisecond)
+					synctest.Wait()
+					if hasAckMessageID(t, s.wire.registrationTestFrameConn, s.key, lastID) {
+						t.Error("acknowledged behind a logOut that could still run")
+					}
+					time.Sleep(2 * time.Millisecond)
+				}
+				if !s.ackedAtDeadline(lastID) {
+					t.Error("not acknowledged within ackDelay while the expired logOut's lookup is stalled")
+				}
+
+				store.gate.Store(nil)
+				close(lookup)
+				s.close()
+				if got := logOuts.Load(); got != 0 {
+					t.Errorf("logOut ran %d times, want 0", got)
+				}
+			})
+		})
+	}
+}
+
+// A logOut that found no user on its key changed no authorization, so it stops
+// holding ACKs once answered, while the rest of its container still runs.
+func TestLogOutRemovingNoUserReleasesHeldAcks(t *testing.T) {
+	t.Parallel()
+	for name, test := range map[string]struct {
+		noUser bool
+		// second is the entry that stays blocked behind the logOut.
+		second  bin.Encoder
+		wantAck bool
+	}{
+		"no user":                      {noUser: true, second: &tg.HelpGetConfigRequest{}, wantAck: true},
+		"removed a user":               {second: &tg.HelpGetConfigRequest{}},
+		"another change still pending": {noUser: true, second: &tg.AuthSignInRequest{}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				const logOutID, secondID, containerID, lastID = 1 << 32, 2 << 32, 3 << 32, 4 << 32
+				blocked := make(chan struct{})
+				store := &logoutReadAheadAckStore{key: ackTestKey()}
+				s := serveHoldRelease(t, store, HandlerFunc(func(c *Conn, req *Request) error {
+					switch req.MsgID {
+					case logOutID:
+						if test.noUser {
+							req.RecordNoUserRemoved()
+						}
+					case secondID:
+						<-blocked
+					}
+					return c.SendResult(req, &tg.BoolTrue{})
+				}))
+
+				s.send(containerID, &proto.MessageContainer{Messages: []proto.Message{
+					containerMessage(t, logOutID, &tg.AuthLogOutRequest{}),
+					containerMessage(t, secondID, test.second),
+				}})
+				s.send(lastID, &tg.HelpGetConfigRequest{})
+				if got := s.ackedAtDeadline(lastID); got != test.wantAck {
+					t.Errorf("acknowledged behind the logOut = %t, want %t", got, test.wantAck)
+				}
+
+				close(blocked)
+				s.close()
+			})
+		})
+	}
+}
+
 // gatedKeyStore stalls one key read while gate is set, the one after pass
 // others. Later reads go through, so an ACK flush can still check the key.
 type gatedKeyStore struct {

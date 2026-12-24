@@ -124,6 +124,8 @@ type Request struct {
 	offServeLoop bool
 	// signedInUserID is the user this request signed in, 0 if it signed none in.
 	signedInUserID int64
+	// removedNoUser is set by a revocation that found no user to remove.
+	removedNoUser bool
 	// sessionCreatedBarrier keeps pushes queued until an accepted layer
 	// declaration has been applied to this connection.
 	sessionCreatedBarrier *sessionCreatedBarrier
@@ -155,6 +157,17 @@ func (r *Request) RecordSignedInUser(userID int64) {
 // SignedInUser is the user recorded by RecordSignedInUser, 0 if none was.
 func (r *Request) SignedInUser() int64 {
 	return r.signedInUserID
+}
+
+// RecordNoUserRemoved records that a revocation found no user on its key, so
+// its success leaves the authorization as it was.
+func (r *Request) RecordNoUserRemoved() {
+	r.removedNoUser = true
+}
+
+// RemovedNoUser reports whether RecordNoUserRemoved was called.
+func (r *Request) RemovedNoUser() bool {
+	return r.removedNoUser
 }
 
 // Temporary reports whether the frame was encrypted with a temporary key,

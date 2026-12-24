@@ -1209,6 +1209,18 @@ func LogOutForTest(s *store.Store, authKeyID [8]byte) (bin.Encoder, func(), erro
 	})
 }
 
+// LogOutRemovedNoUserForTest invokes handleLogOut for a request arriving on
+// authKeyID and reports whether it recorded that it removed no user.
+func LogOutRemovedNoUserForTest(s *store.Store, authKeyID [8]byte) (bool, error) {
+	var buf bin.Buffer
+	if err := (&tg.AuthLogOutRequest{}).Encode(&buf); err != nil {
+		return false, err
+	}
+	req := &mtproto.Request{Ctx: context.Background(), AuthKeyID: authKeyID, Buf: &buf}
+	_, _, err := testHandlers(s).handleLogOut(req)
+	return req.RemovedNoUser(), err
+}
+
 // LogOutWithContextForTest invokes handleLogOut with the caller context so a
 // test can cancel it after the committed delete and before the reply hook runs.
 func LogOutWithContextForTest(s *store.Store, ctx context.Context, authKeyID [8]byte) (bin.Encoder, func(), error) {

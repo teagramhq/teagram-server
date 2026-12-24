@@ -662,6 +662,7 @@ func (h *handlers) handleLogOut(r *mtproto.Request) (bin.Encoder, func(), error)
 	}
 	// An unbound key is registered under nobody, so there is nothing to evict.
 	if !found || userID == 0 {
+		r.RecordNoUserRemoved()
 		return &tg.AuthLoggedOut{}, nil, nil
 	}
 	return &tg.AuthLoggedOut{}, func() {

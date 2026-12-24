@@ -183,8 +183,10 @@ func (r *peerFrameReader) run() {
 			// The hold leaves the queue with its frame: no answer may lift it
 			// before the serve loop's next prefetch.
 			if a := first.ackAdmission; a != nil && a.authBinding && !a.missingBinding {
-				// Admission replaces this with the frame's own hold.
-				loopHold = &frameHold{}
+				// Admission replaces this with the frame's own hold. Until then
+				// its changes still lapse, however long the key lookup stalls.
+				loopHold = &frameHold{oldestMsgTime: r.server.oldestExecutableMsgTime}
+				loopHold.lapses.Store(a.lapses)
 			}
 			buffered -= first.frame.Len()
 			queue[0] = peerFrameResult{}
