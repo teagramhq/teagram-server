@@ -3,6 +3,7 @@ package api
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"time"
 
@@ -60,6 +61,10 @@ func (h *handlers) documentPreview(
 	// refused before any of its bytes are read. uploadPartsForAssembly logs its
 	// own server failures.
 	refs, total, err := h.uploadPartsForAssembly(ctx, userID, thumbID, parts)
+	if errors.Is(err, errInternal) {
+		h.photoThumbs.RecordFailure(photothumb.FailurePersistence)
+		return nil
+	}
 	if err != nil || total > maxDocumentThumbBytes {
 		h.photoThumbs.RecordFailure(photothumb.FailureInvalidInput)
 		return nil

@@ -589,7 +589,7 @@ func (s *Store) allocateAndCompleteFile(
 		if len(derivative.MBytes) != 0 {
 			mWidth = &derivative.MWidth
 			mHeight = &derivative.MHeight
-			size := int32(len(derivative.MBytes)) //nolint:gosec // G115: validPhotoDerivativeInput caps this at 65,536 bytes.
+			size := int32(len(derivative.MBytes)) //nolint:gosec // G115: validDerivativeInput caps this at 65,536 bytes.
 			mSize = &size
 			mBytes = derivative.MBytes
 		}
@@ -597,6 +597,7 @@ func (s *Store) allocateAndCompleteFile(
 			FileID: file.ID, MWidth: mWidth, MHeight: mHeight, MSize: mSize, MBytes: mBytes, Stripped: derivative.Stripped,
 		})
 		if writeErr != nil {
+			s.log.Error("photo derivative insert rejected", "file_id", file.ID, "err", writeErr)
 			if _, err := tx.Exec(ctx, "ROLLBACK TO SAVEPOINT photo_derivative_write"); err != nil {
 				return File{}, fmt.Errorf("rollback rejected photo derivative: %w", err)
 			}

@@ -4,6 +4,9 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
+	"log/slog"
+	"strings"
 	"testing"
 
 	"github.com/jackc/pgx/v5"
@@ -313,7 +316,9 @@ func TestPhotoAssemblyFallsBackWhenDerivativeInsertRejected(t *testing.T) {
 	ctx := context.Background()
 	dsn := pgtest.DSN(t)
 	blobs := testBlobs(t)
-	s, err := store.Open(ctx, dsn, pgtest.EncKey(), store.WithBlobStore(blobs))
+	var logs bytes.Buffer
+	s, err := store.Open(ctx, dsn, pgtest.EncKey(), store.WithBlobStore(blobs),
+		store.WithLogger(slog.New(slog.NewTextHandler(&logs, nil))))
 	if err != nil {
 		t.Fatalf("open store: %v", err)
 	}
@@ -350,6 +355,9 @@ FOR EACH ROW EXECUTE FUNCTION reject_test_photo_derivative_insert();`); err != n
 	if !file.Stored || derivativesStored || file.PhotoDerivatives != nil {
 		t.Fatalf("published photo = %+v, derivatives stored %v, want original-only", file, derivativesStored)
 	}
+	if got, want := logs.String(), fmt.Sprintf("file_id=%d", file.ID); !strings.Contains(got, "level=ERROR") || !strings.Contains(got, want) {
+		t.Fatalf("log of the rejected derivative = %q, want an error naming %s", got, want)
+	}
 	var stored, hasDerivatives bool
 	if err := conn.QueryRow(ctx, "SELECT stored, EXISTS (SELECT 1 FROM photo_derivatives WHERE file_id = $1) FROM files WHERE id = $1", file.ID).Scan(&stored, &hasDerivatives); err != nil {
 		t.Fatalf("read publication state after derivative rejection: %v", err)
@@ -363,6 +371,36 @@ FOR EACH ROW EXECUTE FUNCTION reject_test_photo_derivative_insert();`); err != n
 	}
 	if !bytes.Equal(got, original) {
 		t.Fatalf("original bytes = %q, want %q", got, original)
+	}
+}
+
+// The schema also admits document previews under 320 px, so only the writer
+// holds a photo's m to a long side of exactly 320.
+func TestPhotoAssemblyDropsDerivativeWithShortLongSide(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	s := open(t)
+	uploader := mustUser(t, s, "+15559300024")
+	original := []byte("original JPEG bytes")
+	file, derivativesStored, err := s.AllocateAndCompletePhotoFileWithDerivatives(
+		ctx, uploader.ID, int64(len(original)), "image/jpeg", "photo.jpg", bigQuota,
+		func(file store.File) (store.PhotoAssembly, error) {
+			_, putErr := store.BlobsOf(s).Put(ctx, blob.Key(file.ID), bytes.NewReader(original))
+			return store.PhotoAssembly{
+				Dimensions:  store.PhotoDimensions{Width: 640, Height: 480},
+				Derivatives: &store.PhotoDerivativeInput{MWidth: 319, MHeight: 239, MBytes: []byte{0xff}, Stripped: []byte{1, 30, 40}},
+			}, putErr
+		},
+	)
+	if err != nil {
+		t.Fatalf("complete photo assembly: %v", err)
+	}
+	if !file.Stored || derivativesStored || file.PhotoDerivatives != nil {
+		t.Fatalf("published photo = %+v, derivatives stored %v, want original-only", file, derivativesStored)
+	}
+	files, err := s.FilesByIDs(ctx, []int64{file.ID})
+	if err != nil || files[file.ID].PhotoDerivatives != nil {
+		t.Fatalf("stored photo derivatives = %+v, err %v, want none", files[file.ID].PhotoDerivatives, err)
 	}
 }
 
