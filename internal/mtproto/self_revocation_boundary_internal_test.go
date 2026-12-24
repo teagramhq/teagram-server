@@ -394,6 +394,89 @@ func TestFrameAfterSelfRevocationAnswerIsNotQueued(t *testing.T) {
 	}
 }
 
+// The client can get the answer, and send its next frame, before the write call
+// returns on the server. That frame was not queued behind the revocation.
+func TestFrameReadBeforeAnswerWriteReturnsIsNotQueued(t *testing.T) {
+	t.Parallel()
+	for name, resendSameID := range map[string]bool{"same message ID": true, "new message ID": false} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				key := ackTestKey()
+				store := &logoutReadAheadAckStore{key: key}
+				store.user.Store(7)
+				const logoutID int64 = 1 << 32
+				resendID := logoutID
+				var resend bin.Encoder = &tg.AuthLogOutRequest{}
+				if !resendSameID {
+					resendID, resend = logoutID+4, &tg.HelpGetConfigRequest{}
+				}
+				frames := &afterAnswerFrameConn{
+					heldEOFRegistrationFrameConn: newHeldEOFRegistrationFrameConn(
+						ackTestFrame(t, key, logoutID, &tg.AuthLogOutRequest{}),
+						ackTestFrame(t, key, resendID, resend),
+					),
+					answerWritten:   make(chan struct{}),
+					secondFrameRead: make(chan struct{}),
+				}
+				var logOuts, laterCalls atomic.Int32
+				dispatcher := NewDispatcher()
+				dispatcher.HandleFunc(tg.AuthLogOutRequestTypeID, func(c *Conn, req *Request) error {
+					logOuts.Add(1)
+					store.user.Store(0)
+					frames.afterSuccessfulSend = func() {
+						// The fake clock orders the write's start, the frame's
+						// receipt and the write's return.
+						time.Sleep(time.Nanosecond)
+						frames.markAnswerWritten()
+						<-frames.secondFrameRead
+						time.Sleep(time.Nanosecond)
+					}
+					return c.SendResult(req, &tg.BoolTrue{})
+				})
+				dispatcher.Fallback(HandlerFunc(func(c *Conn, req *Request) error {
+					laterCalls.Add(1)
+					return c.SendErr(req, tgerr.New(401, "AUTH_KEY_UNREGISTERED"))
+				}))
+				server := New(exchange.PrivateKey{}, 2, store, UnpackInvoke(dispatcher), nil)
+				served := make(chan error, 1)
+				go func() {
+					served <- server.serveConnModeWithDiagnostics(
+						t.Context(), t.Context(), frames, netip.Addr{}, nil, nil, true, server.handler, nil,
+					)
+				}()
+				time.Sleep(time.Second)
+				synctest.Wait()
+
+				if frames.closed.Load() {
+					t.Error("socket closed for a frame sent in answer to the logout result")
+				}
+				answers := 0
+				for _, body := range frames.sentBodies(t, key) {
+					var result proto.Result
+					if result.Decode(&bin.Buffer{Buf: body}) == nil && result.RequestMessageID == resendID {
+						answers++
+					}
+				}
+				// The same ID gets the logOut's answer again; a new one gets its own.
+				wantAnswers, wantLater := 1, int32(1)
+				if resendSameID {
+					wantAnswers, wantLater = 2, 0
+				}
+				if answers != wantAnswers || laterCalls.Load() != wantLater || logOuts.Load() != 1 {
+					t.Errorf("answers = %d, later calls = %d, logOuts = %d, want %d, %d, 1",
+						answers, laterCalls.Load(), logOuts.Load(), wantAnswers, wantLater)
+				}
+
+				frames.releaseEOF()
+				if err := <-served; !errors.Is(err, io.EOF) {
+					t.Errorf("serve = %v, want io.EOF", err)
+				}
+			})
+		})
+	}
+}
+
 func TestFrameBetweenLogoutAnswersUsesFirstBoundary(t *testing.T) {
 	t.Parallel()
 	for _, tt := range []struct {

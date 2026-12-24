@@ -267,9 +267,9 @@ type Conn struct {
 	rpcOutcomes    [64]rpcOutcome
 	rpcOutcomeNext int
 	rpcOutcomeSize int
-	// lastUserRemovedResultAt is the write time of the answer to the request
-	// that took the key's user away: a self-revocation or a staged password
-	// login. Other RPC results cannot move this boundary.
+	// lastUserRemovedResultAt is when the write began of the answer to the
+	// request that took the key's user away: a self-revocation or a staged
+	// password login. Other RPC results cannot move this boundary.
 	lastUserRemovedResultAt atomic.Int64
 	// serveReplyAt is the write time of the latest answer the serve loop gave. A
 	// frame received before it waited behind the request it answers.
@@ -2035,18 +2035,17 @@ func (c *Conn) sendResult(req *Request, msg bin.Encoder, onSuccess func()) error
 			if wire.Len() <= rpcReplayMaxEntryBytes && c.rpcReplay.awaiting(authKeyID, req.SessionID, req.MsgID) {
 				replay = slices.Clone(wire.Buf)
 			}
-			var removedUser bool
+			// A result still unclassified here is a success once written.
+			removedUser := req.rpcResult == RPCResultPasswordRequired ||
+				((req.rpcResult == "" || req.rpcResult == RPCResultSuccess) && requestIsSelfRevocation(req))
+			if removedUser {
+				// Stamped before the write: the client can have the answer, and
+				// send its next frame, before the write call returns.
+				c.lastUserRemovedResultAt.CompareAndSwap(0, time.Now().UnixNano())
+			}
 			sendErr = c.sendLockedWithWriteTime(writeCtx, proto.MessageServerResponse, &wire, func(writtenAt time.Time) {
 				if req.rpcResult == "" {
 					req.rpcResult = RPCResultSuccess
-				}
-				// The peer reader can receive the next frame while deadline cleanup
-				// or lease acquisition is still running. Use the write instant as
-				// the boundary before entering them.
-				removedUser = req.rpcResult == RPCResultPasswordRequired ||
-					(req.rpcResult == RPCResultSuccess && requestIsSelfRevocation(req))
-				if removedUser {
-					c.lastUserRemovedResultAt.CompareAndSwap(0, writtenAt.UnixNano())
 				}
 				if stamp := c.replyStamp(req); stamp != nil {
 					stamp(writtenAt)
