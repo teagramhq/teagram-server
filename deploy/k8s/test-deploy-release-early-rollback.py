@@ -658,6 +658,10 @@ def mock_external_command() -> int:
         Path(destination).write_text(content, encoding="utf-8")
         return 0
     if command == "docker":
+        # --network host alone does not give a container the host's resolver.
+        if "/etc/resolv.conf:/etc/resolv.conf:ro" not in sys.argv[1:]:
+            print("mock docker: the smoke container lacks the host resolver", file=sys.stderr)
+            return 1
         return 0
     if command == "sleep":
         duration = float(sys.argv[1]) if len(sys.argv) > 1 else 0

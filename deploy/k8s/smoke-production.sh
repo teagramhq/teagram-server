@@ -21,7 +21,10 @@ curl --fail --silent --show-error --location --max-time 20 \
   "$LINK_SMOKE_URL" --output "$tmp_dir/link.html"
 grep --fixed-strings --quiet 'Open this in Teagram' "$tmp_dir/link.html"
 
+# Docker gives a host-network container systemd-resolved's flat upstream list,
+# not the host's stub, so tailnet names resolve only if server order allows it.
 timeout --signal=TERM --kill-after=5s 90s docker run --rm --network host \
+  --volume /etc/resolv.conf:/etc/resolv.conf:ro \
   --volume "$tmp_dir/client.json:/client.json:ro" \
   --entrypoint /usr/local/bin/mtproto-smoke \
   "$TEAGRAMD_IMAGE" \
