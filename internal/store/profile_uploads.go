@@ -674,7 +674,7 @@ func (s *Store) profileAllocate(
 	defer func() { _ = tx.Rollback(ctx) }() //nolint:errcheck // no-op after commit
 
 	qtx := s.queriesForTx(tx)
-	file, err := allocateFileTx(ctx, s.lockerForUse(), tx, qtx, req.OwnerID, parts.total, req.MimeType, req.FileName, req.MaxUserBytes, nil, nil, false, 0, nil)
+	file, err := allocateFileTx(ctx, s.lockerForUse(), tx, qtx, req.OwnerID, parts.total, req.MimeType, req.FileName, req.MaxUserBytes, nil, nil, false, 0)
 	if err != nil {
 		return File{}, err
 	}

@@ -388,6 +388,16 @@ func TestUnusableThumbnailSendsDocumentWithoutPreview(t *testing.T) {
 		}},
 		{"never uploaded", func() tg.InputFileClass { return &tg.InputFile{ID: p.id(), Parts: 1, Name: "t.jpg"} }},
 		{"no part count", func() tg.InputFileClass { return &tg.InputFile{ID: p.id(), Name: "t.jpg"} }},
+		{"zero part count", func() tg.InputFileClass {
+			file := p.upload(t, valid, "t.jpg")
+			file.Parts = 0
+			return file
+		}},
+		{"negative part count", func() tg.InputFileClass {
+			file := p.upload(t, valid, "t.jpg")
+			file.Parts = -1
+			return file
+		}},
 		{"wrong checksum", func() tg.InputFileClass {
 			file := p.upload(t, valid, "t.jpg")
 			file.MD5Checksum = strings.Repeat("0", 32)
@@ -402,13 +412,7 @@ func TestUnusableThumbnailSendsDocumentWithoutPreview(t *testing.T) {
 		if _, err := p.download(p.recipient.ID, sent, "m"); mediaAssemblyRPCCode(err) != "LOCATION_INVALID" {
 			t.Fatalf("%s: preview download = %v, want LOCATION_INVALID", tc.name, err)
 		}
-		input, ok := thumb.(*tg.InputFile)
-		if !ok {
-			t.Fatalf("%s: thumb = %T", tc.name, thumb)
-		}
-		if input.Parts > 0 {
-			p.assertNoUploadParts(t, thumb)
-		}
+		p.assertNoUploadParts(t, thumb)
 	}
 	if calls := p.recorder.calls(t); calls != 0 {
 		t.Fatalf("unusable thumbnails started %d worker runs", calls)

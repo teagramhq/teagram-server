@@ -258,7 +258,7 @@ func (s *Store) AllocateFile(ctx context.Context, uploaderID, size int64, mimeTy
 	}
 	defer func() { _ = tx.Rollback(ctx) }() //nolint:errcheck // no-op after commit
 
-	file, err := allocateFileTx(ctx, s.lockerForUse(), tx, s.queriesForTx(tx), uploaderID, size, mimeType, fileName, maxUserBytes, nil, nil, false, 0, nil)
+	file, err := allocateFileTx(ctx, s.lockerForUse(), tx, s.queriesForTx(tx), uploaderID, size, mimeType, fileName, maxUserBytes, nil, nil, false, 0)
 	if err != nil {
 		return File{}, err
 	}
@@ -359,19 +359,14 @@ func (s *Store) allocateAndCompleteDocumentFile(
 			return PhotoDimensions{}, put(file)
 		}
 	}
-	var previewFits bool
 	var assemblePhoto func(File) (PhotoAssembly, error)
 	if assemble != nil {
 		assemblePhoto = func(file File) (PhotoAssembly, error) {
 			dimensions, err := assemble(file)
-			assembly := PhotoAssembly{Dimensions: dimensions}
-			if previewFits {
-				assembly.Derivatives = preview
-			}
-			return assembly, err
+			return PhotoAssembly{Dimensions: dimensions, Derivatives: preview}, err
 		}
 	}
-	return s.allocateAndCompleteFile(ctx, uploaderID, size, mimeType, fileName, maxUserBytes, subtypeRights, attributes, false, assemblePhoto, nil, grantTTL, &previewFits)
+	return s.allocateAndCompleteFile(ctx, uploaderID, size, mimeType, fileName, maxUserBytes, subtypeRights, attributes, false, assemblePhoto, nil, grantTTL)
 }
 
 // AllocateAndCompletePhotoFile assembles a validated JPEG and atomically
@@ -438,7 +433,7 @@ func (s *Store) allocateAndCompletePhotoFile(
 	derivativesStored *bool,
 	grantTTL time.Duration,
 ) (File, error) {
-	return s.allocateAndCompleteFile(ctx, uploaderID, size, mimeType, fileName, maxUserBytes, nil, nil, true, assemble, derivativesStored, grantTTL, nil)
+	return s.allocateAndCompleteFile(ctx, uploaderID, size, mimeType, fileName, maxUserBytes, nil, nil, true, assemble, derivativesStored, grantTTL)
 }
 
 func validPhotoDimensions(dimensions PhotoDimensions) bool {
@@ -464,7 +459,6 @@ func (s *Store) allocateAndCompleteFile(
 	assemble func(File) (PhotoAssembly, error),
 	derivativesStored *bool,
 	grantTTL time.Duration,
-	previewFits *bool,
 ) (file File, err error) {
 	if size <= 0 {
 		return File{}, fmt.Errorf("allocate file: size %d is not positive", size)
@@ -531,7 +525,7 @@ func (s *Store) allocateAndCompleteFile(
 		defer unlockFileIDReservation()
 		defer func() { _ = tx.Rollback(ctx) }() //nolint:errcheck // no-op after commit
 
-		file, err = allocateFileTx(ctx, s.lockerForUse(), tx, s.queriesForTx(tx), uploaderID, size, mimeType, fileName, maxUserBytes, subtypeRights, attributes, photo, grantTTL, previewFits)
+		file, err = allocateFileTx(ctx, s.lockerForUse(), tx, s.queriesForTx(tx), uploaderID, size, mimeType, fileName, maxUserBytes, subtypeRights, attributes, photo, grantTTL)
 		if err != nil {
 			return err
 		}
@@ -577,6 +571,21 @@ func (s *Store) allocateAndCompleteFile(
 	}
 	if photo && grantTTL > 0 && len(assembly.ContentSHA256) != 32 {
 		return File{}, errors.New("photo upload grant requires a SHA-256 content digest")
+	}
+	if !photo && assembly.Derivatives != nil {
+		// The blob put ran without the owner's lock, so other uploads may have
+		// filled the quota since this one was allocated. The lock is held to
+		// commit, and the sum already counts this file.
+		if err := lockOwnersWith(s.lockerForUse(), ctx, tx, uploaderID); err != nil {
+			return File{}, fmt.Errorf("lock document preview owner: %w", err)
+		}
+		used, err := qtx.UserStoredBytes(ctx, uploaderID)
+		if err != nil {
+			return File{}, fmt.Errorf("user stored bytes: %w", err)
+		}
+		if !previewRoom(0, used, maxUserBytes) {
+			assembly.Derivatives = nil
+		}
 	}
 	derivativesInserted := false
 	if assembly.Derivatives != nil && validDerivativeInput(assembly.Derivatives, photo) {
@@ -755,7 +764,6 @@ func allocateFileTx(
 	attributes *DocumentAttributes,
 	photo bool,
 	grantTTL time.Duration,
-	previewFits *bool,
 ) (File, error) {
 	if err := lockOwnersWith(locker, ctx, tx, uploaderID); err != nil {
 		return File{}, err
@@ -776,9 +784,6 @@ func allocateFileTx(
 	// exact.
 	if size > maxUserBytes || used > maxUserBytes-size || photo && !previewRoom(size, used, maxUserBytes) {
 		return File{}, ErrStorageQuota
-	}
-	if previewFits != nil {
-		*previewFits = previewRoom(size, used, maxUserBytes)
 	}
 
 	hash, err := newAccessHash()
@@ -805,15 +810,16 @@ func allocateFileTx(
 }
 
 // previewRoom reports whether a file of size bytes and the largest possible
-// preview both fit beside used bytes. The caller has checked size <= max.
+// preview both fit beside used bytes. The caller has checked size <= max, or
+// passes a size of zero when used already counts the file.
 func previewRoom(size, used, maxUserBytes int64) bool {
 	return PhotoDerivativeQuotaHeadroom <= maxUserBytes-size && used <= maxUserBytes-size-PhotoDerivativeQuotaHeadroom
 }
 
 // DocumentPreviewAdmissible is a read-only look at whether an upload of size
 // bytes could keep a preview, so no worker runs for a document the allocation
-// would refuse or whose preview it would drop. The allocation repeats both
-// decisions under the owner's lock. A positive grantTTL adds the grant cap.
+// would refuse or whose preview it would drop. Allocation and publication
+// decide again under the owner's lock. A positive grantTTL adds the grant cap.
 func (s *Store) DocumentPreviewAdmissible(ctx context.Context, ownerID, size, maxUserBytes int64, grantTTL time.Duration) (bool, error) {
 	used, err := s.q.UserStoredBytes(ctx, ownerID)
 	if err != nil {

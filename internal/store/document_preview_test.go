@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/teagramhq/teagram-server/internal/blob"
 	"github.com/teagramhq/teagram-server/internal/store"
@@ -54,5 +55,59 @@ func TestDocumentPreviewPublishesUnderItsDocument(t *testing.T) {
 	}
 	if _, err := s.DocumentPreview(ctx, bare.ID); !errors.Is(err, store.ErrFileNotFound) {
 		t.Fatalf("preview of a bare document = %v, want ErrFileNotFound", err)
+	}
+}
+
+func TestDocumentPreviewDroppedWhenQuotaFillsDuringItsUpload(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	s := open(t)
+	owner := mustUser(t, s, "+15559300102")
+	original := []byte("video body")
+	size := int64(len(original))
+	maxBytes := size + store.PhotoDerivativeQuotaHeadroom
+
+	second := make(chan error, 1)
+
+	file, err := s.AllocateAndCompleteDocumentFileWithPreview(ctx, owner.ID, size,
+		"video/mp4", "clip.mp4", maxBytes, []string{"send_videos"}, nil, 0,
+		&store.PhotoDerivativeInput{MWidth: 200, MHeight: 112, MBytes: []byte("preview bytes"), Stripped: []byte{1, 22, 40, 0xff}},
+		func(file store.File) error {
+			// A second upload asks for the rest of the quota while this one is
+			// still writing its bytes. PostgreSQL admits it now; SQLite holds it
+			// until this one commits.
+			done := make(chan error, 1)
+			go func() {
+				_, err := s.AllocateFile(ctx, owner.ID, maxBytes-size, "text/plain", "second.txt", maxBytes)
+				done <- err
+			}()
+			select {
+			case err := <-done:
+				second <- err
+			case <-time.After(10 * time.Second):
+				go func() { second <- <-done }()
+			}
+			_, err := store.BlobsOf(s).Put(ctx, blob.Key(file.ID), bytes.NewReader(original))
+			return err
+		})
+	if err != nil {
+		t.Fatalf("upload document: %v", err)
+	}
+	// Whichever got the room, both together stay within the quota.
+	switch secondErr := <-second; {
+	case secondErr == nil:
+		if file.PhotoDerivatives != nil {
+			t.Fatalf("published preview = %+v after the quota filled, want none", file.PhotoDerivatives)
+		}
+		if _, err := s.DocumentPreview(ctx, file.ID); !errors.Is(err, store.ErrFileNotFound) {
+			t.Fatalf("preview past the quota = %v, want ErrFileNotFound", err)
+		}
+	case errors.Is(secondErr, store.ErrStorageQuota):
+		if file.PhotoDerivatives == nil {
+			t.Fatal("second upload was refused but the first has no preview")
+		}
+	default:
+		t.Fatalf("second upload: %v", secondErr)
 	}
 }

@@ -97,9 +97,15 @@ func (h *handlers) discardDocumentThumb(ctx context.Context, userID int64, thumb
 	if thumb == nil {
 		return
 	}
-	thumbID, _, _, err := inputFileParts(thumb)
-	if err != nil {
-		// The input names no upload.
+	// Not inputFileParts: a bad part count must not keep saved parts charged.
+	var thumbID int64
+	switch file := thumb.(type) {
+	case *tg.InputFile:
+		thumbID = file.ID
+	case *tg.InputFileBig:
+		thumbID = file.ID
+	}
+	if thumbID == 0 {
 		return
 	}
 	if _, err := h.store.DeleteUploadParts(ctx, userID, thumbID); err != nil {
