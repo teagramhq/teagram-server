@@ -2106,6 +2106,7 @@ type ForwardedMessage struct {
 
 // ForwardMessages forwards one or more messages owned by userID to a destination.
 // The destination is a 1:1 peer (peerType=PeerTypeUser) or a chat (peerType=PeerTypeChat).
+// The sender as its own 1:1 peer is Saved Messages: each source stores one copy.
 // Each forwarded message is a new message row with FwdFrom populated.
 // Returns the per-owner pts for each affected user and a slice of sent IDs.
 //
@@ -2130,11 +2131,6 @@ func (s *Store) ForwardMessages(ctx context.Context, fromID int64, destPeerType 
 		if src.StickerDocumentID != 0 && src.FileID != 0 {
 			return nil, nil, ErrMessageInvalid
 		}
-	}
-
-	if destPeerType == PeerTypeUser && destPeerID == fromID {
-		// Forwarding to self is not supported; the wire does not define it.
-		return nil, nil, ErrMessageInvalid
 	}
 
 	tx, err := s.begin(ctx)
@@ -2317,13 +2313,16 @@ func (s *Store) ForwardMessages(ctx context.Context, fromID int64, destPeerType 
 		}
 
 		if destPeerType == PeerTypeUser {
-			// 1:1 forward: insert sender + recipient rows.
+			// 1:1 forward: insert sender + recipient rows. Saved Messages and
+			// a withheld forward have the sender row alone.
+			toSelf := destPeerID == fromID
+			mirror := !toSelf && !withhold
 			sb, err := bumpState(ctx, qtx, fromID)
 			if err != nil {
 				return nil, nil, fmt.Errorf("bump sender: %w", err)
 			}
 			var rb db.BumpStateRow
-			if !withhold {
+			if mirror {
 				if rb, err = bumpState(ctx, qtx, destPeerID); err != nil {
 					return nil, nil, fmt.Errorf("bump dest: %w", err)
 				}
@@ -2346,7 +2345,7 @@ func (s *Store) ForwardMessages(ctx context.Context, fromID int64, destPeerType 
 				return nil, nil, fmt.Errorf("sender dialog: %w", err)
 			}
 			perOwner[fromID] = int(sb.Pts)
-			if !withhold {
+			if mirror {
 				if err = qtx.InsertMessage(ctx, db.InsertMessageParams{
 					OwnerID: destPeerID, LocalID: rb.LocalID, PeerType: int16(destPeerType), PeerID: fromID,
 					FromID: fromID, Message: src.Text, Out: false, RandomID: 0,
@@ -2371,9 +2370,9 @@ func (s *Store) ForwardMessages(ctx context.Context, fromID int64, destPeerType 
 			if err != nil {
 				return nil, nil, fmt.Errorf("reload sender forward: %w", err)
 			}
-			recipientPts := 0
-			if !withhold {
-				recipientPts = int(rb.Pts)
+			recipientPts := int(rb.Pts) // 0 without a recipient row
+			if toSelf {
+				recipientPts = int(sb.Pts)
 			}
 			sentMsgs = append(sentMsgs, ForwardedMessage{
 				Message: messageFromRow(stored), Pts: int(sb.Pts), RecipientPts: recipientPts,
