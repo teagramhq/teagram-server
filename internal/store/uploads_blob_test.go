@@ -12,8 +12,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/teagramhq/teagram-server/internal/pgtest"
-
 	"github.com/teagramhq/teagram-server/internal/blob"
 	"github.com/teagramhq/teagram-server/internal/store"
 )
@@ -23,7 +21,6 @@ import (
 // schema itself — the payload column is gone — and on the row's own contents:
 // what the row carries is the key and the server-measured size, nothing else.
 func TestUploadPartBytesLeavePostgres(t *testing.T) {
-	pgtest.SkipSQLite(t, "calls SQLite PENDING query UpsertUploadPart")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -62,7 +59,6 @@ func TestUploadPartBytesLeavePostgres(t *testing.T) {
 // readable for their whole TTL: the row still names a flat key and ReadPartBytes
 // must reach the object.
 func TestReadLegacyFlatPartKey(t *testing.T) {
-	pgtest.SkipSQLite(t, "calls SQLite PENDING query UpsertUploadPart")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -99,7 +95,6 @@ func TestReadLegacyFlatPartKey(t *testing.T) {
 // store. The assertion walks the parts prefix: a write-then-account order
 // would leave an object there whose row was rolled back.
 func TestSaveUploadPartRefusedWritesNothing(t *testing.T) {
-	pgtest.SkipSQLite(t, "calls SQLite PENDING query UpsertUploadPart")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -143,7 +138,6 @@ func TestSaveUploadPartRefusedWritesNothing(t *testing.T) {
 // the fail-closed read at assembly would then reject an upload that is
 // perfectly well formed.
 func TestUploadPartRecordedSizeDescribesStoredObject(t *testing.T) {
-	pgtest.SkipSQLite(t, "calls SQLite PENDING query UpsertUploadPart")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -196,7 +190,6 @@ func TestUploadPartRecordedSizeDescribesStoredObject(t *testing.T) {
 // the object the row stopped naming is unreachable from any row and is deleted
 // once the row commits.
 func TestResaveDeletesSupersededObject(t *testing.T) {
-	pgtest.SkipSQLite(t, "calls SQLite PENDING query UpsertUploadPart")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -234,7 +227,6 @@ func TestResaveDeletesSupersededObject(t *testing.T) {
 // assembly fails closed, and the sweep retires the row on schedule with the
 // absent object delete as a no-op.
 func TestUploadPartRowLeadsBytes(t *testing.T) {
-	pgtest.SkipSQLite(t, "calls SQLite PENDING query UpsertUploadPart")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -289,7 +281,6 @@ func TestUploadPartRowLeadsBytes(t *testing.T) {
 // TestSweepDeletesBytesNotJustRows is criterion 6: expired parts are
 // reclaimed — the bytes leave storage, not just the accounting rows.
 func TestSweepDeletesBytesNotJustRows(t *testing.T) {
-	pgtest.SkipSQLite(t, "calls SQLite PENDING query UpsertUploadPart")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -327,7 +318,6 @@ func TestSweepDeletesBytesNotJustRows(t *testing.T) {
 // assertion is that the rows survive with their objects, so the next pass
 // retries them rather than the bytes becoming unreachable.
 func TestSweepInterruptedLeavesNoRowWithoutBytes(t *testing.T) {
-	pgtest.SkipSQLite(t, "calls SQLite PENDING query UpsertUploadPart")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -387,7 +377,6 @@ func TestSweepInterruptedLeavesNoRowWithoutBytes(t *testing.T) {
 // and the finalise must spare the re-saved row — a blind delete on the primary
 // key would have dropped it and orphaned the new object.
 func TestSweepRacesResaveIsConditionalOnKey(t *testing.T) {
-	pgtest.SkipSQLite(t, "calls SQLite PENDING query UpsertUploadPart")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -473,7 +462,6 @@ func TestSweepRacesResaveIsConditionalOnKey(t *testing.T) {
 // Rounds rather than one shot: the interleaving that produces the object is a
 // race, so one pass proves nothing about the pass that would have lost.
 func TestConcurrentResavesLeaveNoUnnamedObject(t *testing.T) {
-	pgtest.SkipSQLite(t, "calls SQLite PENDING query UpsertUploadPart")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -529,7 +517,6 @@ func TestConcurrentResavesLeaveNoUnnamedObject(t *testing.T) {
 // bounded context or the canceled request prevents the row re-read and leaves
 // bytes that no row names.
 func TestCancelledSaveCleansObjectAfterResave(t *testing.T) {
-	pgtest.SkipSQLite(t, "calls SQLite PENDING query UpsertUploadPart")
 	t.Parallel()
 	s := open(t)
 	requestCtx, cancel := context.WithCancel(context.Background())
@@ -582,7 +569,6 @@ func TestCancelledSaveCleansObjectAfterResave(t *testing.T) {
 // default. A backend selected with a longer operation bound must be allowed to
 // finish its Put after the request has gone away.
 func TestSaveUploadPartUsesBlobOperationTimeout(t *testing.T) {
-	pgtest.SkipSQLite(t, "calls SQLite PENDING query UpsertUploadPart")
 	t.Parallel()
 	s := open(t)
 	plain := store.BlobsOf(s)
@@ -626,7 +612,6 @@ func TestSaveUploadPartUsesBlobOperationTimeout(t *testing.T) {
 // leak worth closing rather than rate-limiting: the window costs an attacker
 // almost nothing against the byte caps.
 func TestAssemblyCleanupRacingResaveLeavesNoUnnamedObject(t *testing.T) {
-	pgtest.SkipSQLite(t, "calls SQLite PENDING query UpsertUploadPart")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -773,7 +758,6 @@ func (l *latencyBlobs) Remove(ctx context.Context, key string) error {
 // round-trip speed the ordering above is forced, and the test fails every run
 // without the second delete and passes every run with it.
 func TestRetirementCollectsBytesLandingInsideIt(t *testing.T) {
-	pgtest.SkipSQLite(t, "calls SQLite PENDING query UpsertUploadPart")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -876,7 +860,6 @@ func assertEveryPartObjectIsNamed(t *testing.T, s *store.Store, dir, when string
 // these rows, but for every row behind them. Deleting no object is not an
 // error; the row is retired on schedule.
 func TestSweepRetiresRowsLeftWithoutAKey(t *testing.T) {
-	pgtest.SkipSQLite(t, "calls SQLite PENDING query UpsertUploadPart")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()
@@ -919,7 +902,6 @@ func TestSweepRetiresRowsLeftWithoutAKey(t *testing.T) {
 // exists to hold would be gone for exactly the deploy case above. The delete
 // names a row's primary key as well, so a claim of one retires one.
 func TestFinaliseDeletesOneRowPerClaimedKey(t *testing.T) {
-	pgtest.SkipSQLite(t, "calls SQLite PENDING query UpsertUploadPart")
 	t.Parallel()
 	s := open(t)
 	ctx := context.Background()

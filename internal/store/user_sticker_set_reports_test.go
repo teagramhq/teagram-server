@@ -13,7 +13,6 @@ import (
 )
 
 func TestUserStickerSetReportQuotaSerializesConcurrentReports(t *testing.T) {
-	pgtest.SkipSQLite(t, "calls SQLite PENDING query StickerFilesForOwner")
 	t.Parallel()
 	ctx := context.Background()
 	s := open(t)
@@ -53,7 +52,7 @@ func TestUserStickerSetReportQuotaSerializesConcurrentReports(t *testing.T) {
 		t.Fatalf("concurrent reports rate-limited %d calls, want one", rateLimited)
 	}
 	var count int
-	if err := store.StorePool(s).QueryRow(ctx, `SELECT count(*) FROM user_sticker_set_reports WHERE reporter_id = $1`, reporter.ID).Scan(&count); err != nil {
+	if err := store.StoreDBTXForTest(s).QueryRow(ctx, `SELECT count(*) FROM user_sticker_set_reports WHERE reporter_id = $1`, reporter.ID).Scan(&count); err != nil {
 		t.Fatalf("count reports after concurrent requests: %v", err)
 	}
 	if count != store.UserStickerSetReportsPerHour {
@@ -62,7 +61,6 @@ func TestUserStickerSetReportQuotaSerializesConcurrentReports(t *testing.T) {
 }
 
 func TestUserStickerSetReportsDeduplicateOnlyIdenticalOpenReports(t *testing.T) {
-	pgtest.SkipSQLite(t, "calls SQLite PENDING query StickerFilesForOwner")
 	t.Parallel()
 	ctx := context.Background()
 	s := open(t)
@@ -82,7 +80,7 @@ func TestUserStickerSetReportsDeduplicateOnlyIdenticalOpenReports(t *testing.T) 
 	count := func() int {
 		t.Helper()
 		var reports int
-		if err := store.StorePool(s).QueryRow(ctx, `
+		if err := store.StoreDBTXForTest(s).QueryRow(ctx, `
 			SELECT count(*) FROM user_sticker_set_reports WHERE reporter_id = $1 AND set_id = $2
 		`, reporter.ID, setID).Scan(&reports); err != nil {
 			t.Fatalf("count reports: %v", err)
@@ -102,7 +100,7 @@ func TestUserStickerSetReportsDeduplicateOnlyIdenticalOpenReports(t *testing.T) 
 	}
 
 	var dismissedID int64
-	if err := store.StorePool(s).QueryRow(ctx, `
+	if err := store.StoreDBTXForTest(s).QueryRow(ctx, `
 		SELECT id FROM user_sticker_set_reports
 		WHERE reporter_id = $1 AND set_id = $2 AND message_id = $3 AND reason = 'copyright'
 	`, reporter.ID, setID, first).Scan(&dismissedID); err != nil {
@@ -116,7 +114,7 @@ func TestUserStickerSetReportsDeduplicateOnlyIdenticalOpenReports(t *testing.T) 
 		t.Fatalf("reports after resubmission of dismissed report = %d, want four", got)
 	}
 	var openReports, dismissedReports int
-	if err := store.StorePool(s).QueryRow(ctx, `
+	if err := store.StoreDBTXForTest(s).QueryRow(ctx, `
 		SELECT count(*) FILTER (WHERE status = 'open'), count(*) FILTER (WHERE status = 'dismissed')
 		FROM user_sticker_set_reports WHERE reporter_id = $1 AND set_id = $2
 	`, reporter.ID, setID).Scan(&openReports, &dismissedReports); err != nil {
@@ -175,7 +173,6 @@ func TestSweepExpiredUserStickerSetReportsUsesClosedAtAnd180DayRetention(t *test
 }
 
 func TestTakedownActionsOpenStickerSetReports(t *testing.T) {
-	pgtest.SkipSQLite(t, "calls SQLite PENDING query StickerFilesForOwner")
 	t.Parallel()
 	ctx := context.Background()
 	s := open(t)
@@ -194,7 +191,7 @@ func TestTakedownActionsOpenStickerSetReports(t *testing.T) {
 		t.Fatalf("take down reported set: %v", err)
 	}
 	var status string
-	if err := store.StorePool(s).QueryRow(ctx, `SELECT status FROM user_sticker_set_reports WHERE reporter_id = $1`, reporter.ID).Scan(&status); err != nil {
+	if err := store.StoreDBTXForTest(s).QueryRow(ctx, `SELECT status FROM user_sticker_set_reports WHERE reporter_id = $1`, reporter.ID).Scan(&status); err != nil {
 		t.Fatalf("read report after takedown: %v", err)
 	}
 	if status != "actioned" {
@@ -206,7 +203,6 @@ func TestTakedownActionsOpenStickerSetReports(t *testing.T) {
 // the reporter with a completed flow and no stored report. That is intended:
 // the set is already unavailable, so there is nothing left to action.
 func TestCreateUserStickerSetReportsSkipsSetTakenDownBeforeInsert(t *testing.T) {
-	pgtest.SkipSQLite(t, "calls SQLite PENDING query StickerFilesForOwner")
 	t.Parallel()
 	ctx := context.Background()
 	s := open(t)
@@ -231,7 +227,7 @@ func TestCreateUserStickerSetReportsSkipsSetTakenDownBeforeInsert(t *testing.T) 
 		t.Fatalf("report after takedown = visible %t, err %v; want a nil error", visible, err)
 	}
 	var count int
-	if err := store.StorePool(s).QueryRow(ctx, `SELECT count(*) FROM user_sticker_set_reports`).Scan(&count); err != nil {
+	if err := store.StoreDBTXForTest(s).QueryRow(ctx, `SELECT count(*) FROM user_sticker_set_reports`).Scan(&count); err != nil {
 		t.Fatalf("count reports after takedown: %v", err)
 	}
 	if count != 0 {
@@ -240,7 +236,6 @@ func TestCreateUserStickerSetReportsSkipsSetTakenDownBeforeInsert(t *testing.T) 
 }
 
 func TestCreateUserStickerSetReportsIgnoresMessagesOutsideReporterSpace(t *testing.T) {
-	pgtest.SkipSQLite(t, "calls SQLite PENDING query StickerFilesForOwner")
 	t.Parallel()
 	ctx := context.Background()
 	s := open(t)
@@ -263,7 +258,7 @@ func TestCreateUserStickerSetReportsIgnoresMessagesOutsideReporterSpace(t *testi
 		}
 	}
 	var count int
-	if err := store.StorePool(s).QueryRow(ctx, `SELECT count(*) FROM user_sticker_set_reports`).Scan(&count); err != nil {
+	if err := store.StoreDBTXForTest(s).QueryRow(ctx, `SELECT count(*) FROM user_sticker_set_reports`).Scan(&count); err != nil {
 		t.Fatalf("count reports: %v", err)
 	}
 	if count != 0 {

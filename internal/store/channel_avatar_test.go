@@ -3,6 +3,7 @@ package store_test
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -24,7 +25,7 @@ func channelAvatarStoreHistoryCount(t *testing.T, s *store.Store, channelID int6
 }
 
 func TestChannelPhotoAttachmentInterlocksMediaErasure(t *testing.T) {
-	pgtest.SkipSQLite(t, "requires SQLite transaction savepoints and PostgreSQL media locks")
+	pgtest.SkipSQLite(t, "observes a PostgreSQL row-lock wait through pg_stat_activity")
 	t.Parallel()
 	ctx := context.Background()
 	s := open(t)
@@ -129,7 +130,6 @@ func TestChannelPhotoAttachmentInterlocksMediaErasure(t *testing.T) {
 }
 
 func TestChannelPhotoEventFailureRollsBackSelectionVersionAndPTS(t *testing.T) {
-	pgtest.SkipSQLite(t, "requires SQLite transaction savepoints for a channel fixture")
 	t.Parallel()
 	ctx := context.Background()
 	s := open(t)
@@ -148,19 +148,21 @@ func TestChannelPhotoEventFailureRollsBackSelectionVersionAndPTS(t *testing.T) {
 		t.Fatalf("load channel pts before injected failure: %v", err)
 	}
 	beforeHistory := channelAvatarStoreHistoryCount(t, s, channel.ID)
-	_, err = store.StorePool(s).Exec(ctx, `
+	if err := store.StoreExecDialectSQLForTest(ctx, s, `
 		CREATE FUNCTION reject_channel_photo_event() RETURNS trigger LANGUAGE plpgsql AS $$
 		BEGIN RAISE EXCEPTION 'injected channel photo event failure'; END;
 		$$;
 		CREATE TRIGGER reject_channel_photo_event BEFORE INSERT ON channel_events
 		FOR EACH ROW EXECUTE FUNCTION reject_channel_photo_event();
-	`)
-	if err != nil {
+	`, `
+		CREATE TRIGGER reject_channel_photo_event BEFORE INSERT ON channel_events
+		BEGIN SELECT RAISE(ABORT, 'injected channel photo event failure'); END
+	`); err != nil {
 		t.Fatalf("install channel event failure trigger: %v", err)
 	}
 
-	if _, _, _, _, err := s.SetChannelPhoto(ctx, channel.ID, creator.ID, photo.ID); err == nil {
-		t.Fatal("photo mutation succeeded despite channel event insert failure")
+	if _, _, _, _, err := s.SetChannelPhoto(ctx, channel.ID, creator.ID, photo.ID); err == nil || !strings.Contains(err.Error(), "injected channel photo event failure") {
+		t.Fatalf("photo mutation = %v, want the injected channel event failure", err)
 	}
 	after, ok, err := s.ChannelByID(ctx, channel.ID)
 	if err != nil || !ok {

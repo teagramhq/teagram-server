@@ -31,6 +31,33 @@ func (q *Queries) InstallStickerSet(ctx context.Context, arg InstallStickerSetPa
 	return result.RowsAffected()
 }
 
+const setInstalledStickerSetPositions = `-- name: SetInstalledStickerSetPositions :execrows
+WITH requested AS MATERIALIZED (
+    SELECT CAST(value AS INTEGER) AS set_id, CAST(key AS INTEGER) + 1 AS position
+    FROM json_each(?2)
+)
+UPDATE user_sticker_sets AS u
+SET sort_position = requested.position
+FROM requested
+WHERE u.user_id = ?1
+  AND u.set_id = requested.set_id;
+`
+
+type SetInstalledStickerSetPositionsParams struct {
+	UserID int64
+	SetIds []int64
+}
+
+// SetInstalledStickerSetPositions gives each listed set its 1-based position in
+// the array order. The caller passes every installed set id in one statement.
+func (q *Queries) SetInstalledStickerSetPositions(ctx context.Context, arg SetInstalledStickerSetPositionsParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, setInstalledStickerSetPositions, arg.UserID, arg.SetIds)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
 const stickerSetsByOwner = `-- name: StickerSetsByOwner :many
 SELECT set_id, installed_at
 FROM user_sticker_sets

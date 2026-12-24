@@ -5,7 +5,6 @@ import (
 	"errors"
 	"testing"
 
-	"github.com/teagramhq/teagram-server/internal/pgtest"
 	"github.com/teagramhq/teagram-server/internal/store"
 )
 
@@ -101,7 +100,6 @@ func assertPollCustomEmojiDownloads(t *testing.T, s *store.Store, ownerID int64,
 }
 
 func TestPollDescriptionCustomEmojiFollowsPrivateMessageVisibility(t *testing.T) {
-	pgtest.SkipSQLite(t, "calls SQLite PENDING query StickerFilesForOwner")
 	t.Parallel()
 	ctx := context.Background()
 	s := open(t)
@@ -148,7 +146,6 @@ func TestPollDescriptionCustomEmojiFollowsPrivateMessageVisibility(t *testing.T)
 }
 
 func TestPollDescriptionCustomEmojiFollowsChannelVisibility(t *testing.T) {
-	pgtest.SkipSQLite(t, "calls SQLite PENDING query StickerFilesForOwner")
 	t.Parallel()
 	ctx := context.Background()
 	s := open(t)
@@ -215,7 +212,6 @@ func TestPollDescriptionCustomEmojiFollowsChannelVisibility(t *testing.T) {
 }
 
 func TestChannelCustomEmojiReferencesRespectMemberHistoryFloor(t *testing.T) {
-	pgtest.SkipSQLite(t, "calls SQLite PENDING query StickerFilesForOwner")
 	t.Parallel()
 	ctx := context.Background()
 	s := open(t)
@@ -277,14 +273,14 @@ func TestChannelCustomEmojiReferencesRespectMemberHistoryFloor(t *testing.T) {
 		t.Fatalf("delete second custom emoji set: %v", err)
 	}
 
-	if _, err = store.StorePool(s).Exec(ctx,
+	if _, err = store.StoreDBTXForTest(s).Exec(ctx,
 		`UPDATE channel_participants SET available_min_id=$1 WHERE channel_id=$2 AND user_id=$3`,
 		barrier.LocalID, channel.ID, member.ID,
 	); err != nil {
 		t.Fatalf("raise member history floor: %v", err)
 	}
 	var secondChannelFloor int64
-	if err = store.StorePool(s).QueryRow(ctx,
+	if err = store.StoreDBTXForTest(s).QueryRow(ctx,
 		`SELECT available_min_id FROM channel_participants WHERE channel_id=$1 AND user_id=$2`,
 		secondChannel.ID, member.ID,
 	).Scan(&secondChannelFloor); err != nil {
@@ -324,7 +320,6 @@ func TestChannelCustomEmojiReferencesRespectMemberHistoryFloor(t *testing.T) {
 }
 
 func TestHistoricalCustomEmojiChannelMessagesRespectHistoryFloor(t *testing.T) {
-	pgtest.SkipSQLite(t, "calls SQLite PENDING query StickerFilesForOwner")
 	t.Parallel()
 	ctx := context.Background()
 	s := open(t)
@@ -404,7 +399,6 @@ func assertNoPollCustomEmojiReferences(t *testing.T, s *store.Store, ownerID int
 }
 
 func TestRemoveStickerSetThumbnailItemClearsReferenceAndChangesHash(t *testing.T) {
-	pgtest.SkipSQLite(t, "calls SQLite PENDING query StickerFilesForOwner")
 	t.Parallel()
 	ctx := context.Background()
 	s := open(t)
@@ -454,7 +448,6 @@ func TestRemoveStickerSetThumbnailItemClearsReferenceAndChangesHash(t *testing.T
 }
 
 func TestRemovedCustomEmojiCannotBeReferencedByMessagesOrChannelPosts(t *testing.T) {
-	pgtest.SkipSQLite(t, "calls SQLite PENDING query StickerFilesForOwner")
 	t.Parallel()
 	ctx := context.Background()
 	s := open(t)
@@ -509,7 +502,6 @@ func TestRemovedCustomEmojiCannotBeReferencedByMessagesOrChannelPosts(t *testing
 // The sticker_document_id and file_id download branches never see these
 // references, so FileForDownload must find them in the entities themselves.
 func TestCustomEmojiEntityKeepsRemovedDocumentDownloadable(t *testing.T) {
-	pgtest.SkipSQLite(t, "calls SQLite PENDING query StickerFilesForOwner")
 	t.Parallel()
 	ctx := context.Background()
 	s := open(t)
@@ -588,7 +580,6 @@ func TestCustomEmojiEntityKeepsRemovedDocumentDownloadable(t *testing.T) {
 }
 
 func TestMessageEditsRejectOnlyNewRemovedCustomEmojiReferences(t *testing.T) {
-	pgtest.SkipSQLite(t, "calls SQLite PENDING query StickerFilesForOwner")
 	t.Parallel()
 	ctx := context.Background()
 	s := open(t)

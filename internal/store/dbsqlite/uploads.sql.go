@@ -355,6 +355,75 @@ func (q *Queries) UploadPartsSummary(ctx context.Context, arg UploadPartsSummary
 	return i, err
 }
 
+const upsertUploadPart = `-- name: UpsertUploadPart :one
+WITH superseded AS MATERIALIZED (
+    SELECT COALESCE((
+        SELECT prev.blob_key
+        FROM upload_parts AS prev
+        WHERE prev.user_id = ?1
+          AND prev.file_id = ?2
+          AND prev.part_index = ?3
+    ), '') AS blob_key
+)
+INSERT INTO upload_parts (user_id, file_id, part_index, size, blob_key)
+SELECT ?1, ?2, ?3,
+       ?4, ?5
+FROM superseded
+WHERE true
+ON CONFLICT (user_id, file_id, part_index)
+DO UPDATE SET size = excluded.size, blob_key = excluded.blob_key
+RETURNING (SELECT superseded.blob_key FROM superseded) AS superseded_key;
+`
+
+type UpsertUploadPartParams struct {
+	UserID    int64
+	FileID    int64
+	PartIndex int32
+	Size      int64
+	BlobKey   string
+}
+
+// UpsertUploadPart writes one part's accounting row. The bytes live in the
+// blob store under blob_key; the row names the key and the server-measured
+// size, and nothing in the row is client-declared.
+//
+// Re-saving the same part is legal — a client retries a failed part — so this
+// is an upsert, and the caller re-reads the sums afterwards rather than
+// tracking a delta.
+//
+// The conflict clause is the size rule: the recorded size describes the object
+// the row currently names, and nothing else. Every save draws a fresh key, so
+// the size and the key move together — a row can never claim a size the object
+// it names does not have. Holding a superseded larger size instead would
+// describe an object that is about to be deleted, and the fail-closed read at
+// assembly would then reject a perfectly well-formed upload.
+//
+// The superseded key is what this returns, empty when the part is new. The
+// object it names is unreachable from any row the moment this commits, so the
+// caller deletes it: without that, a client looping saveFilePart on one part
+// grows stored bytes without bound while the row-based caps stay flat.
+//
+// The pre-conflict read is a plain CTE, so it runs against the statement's
+// snapshot and sees the row as it was before the upsert. The INSERT is a
+// data-modifying CTE and executes exactly once whether or not the final SELECT
+// references it.
+//
+// date is deliberately NOT refreshed on conflict: it is what the TTL sweep
+// measures from, so a re-save that moved it would let an account hold an
+// outstanding set alive forever by touching each part every TTL/2.
+func (q *Queries) UpsertUploadPart(ctx context.Context, arg UpsertUploadPartParams) (string, error) {
+	row := q.WriteQueryRowContext(ctx, upsertUploadPart,
+		arg.UserID,
+		arg.FileID,
+		arg.PartIndex,
+		arg.Size,
+		arg.BlobKey,
+	)
+	var superseded_key string
+	err := row.Scan(&superseded_key)
+	return superseded_key, err
+}
+
 const userOutstanding = `-- name: UserOutstanding :one
 SELECT CAST(count(*) AS INTEGER) AS parts,
        CAST(coalesce(sum(size), 0) AS INTEGER) AS total_bytes

@@ -1,28 +1,13 @@
 # Queries intentionally unavailable in SQLite mode. This list may only shrink.
-AlbumPhotoFilesForUpload	unnest
-AllocatedFileIDCeiling	PostgreSQL function pg_sequence_last_value
 ChannelHistoryUsersForViewer	unnest
 ChannelMessageReactionListForMember	MATERIALIZED CTE
 CloudDraftsForPeers	unnest
-ConsumeUploadGrants	unnest
-ContactsWithUsers	MATERIALIZED CTE
 DialogUnreadMarksForPeers	unnest
-ExistingOpenUserStickerSetReportTargets	unnest
 HistoryPageAround	MATERIALIZED CTE
-LiveProfilePhotosForDeletion	cast to bigint[]
-MarkPhotoFileStored	cast to text[]
 MessageReactionListForOwner	MATERIALIZED CTE
 PollVotersPage	PostgreSQL string aggregate
-ProfilePhotosByOwner	MATERIALIZED CTE
-RemoveProfilePhotoStateEntries	cast to bigint[]
 SearchResultsCalendarCount	cast to text[]
 SearchResultsCalendarPage	cast to text[]
 SearchResultsCalendarPeriods	cast to text[]
 SetChannelAvailableReactions	cast to text[]
 SetChatAvailableReactions	cast to text[]
-SetInstalledStickerSetPositions	unnest
-StickerFilesForOwner	unnest
-StickerFilesForUserSet	unnest
-UpsertUploadPart	PostgreSQL data-modifying CTE
-UserCreatedStickerSetsBySearchCandidates	unnest
-UserStickerSetOccupiedShortNames	cast to text[]
