@@ -1006,6 +1006,11 @@ func (c webSocketDrainConn) preserveReadDeadlineForDrain() error {
 	return c.readDeadline.preserveReadDeadlineForDrain()
 }
 
+func (c webSocketDrainConn) atNextWrite(hook func()) bool {
+	starter, ok := c.Conn.(writeStarter)
+	return ok && starter.atNextWrite(hook)
+}
+
 func (c webSocketDrainConn) Close() error {
 	if c.shutdown.draining() {
 		return c.socket.CloseNow()

@@ -477,6 +477,111 @@ func TestFrameReadBeforeAnswerWriteReturnsIsNotQueued(t *testing.T) {
 	}
 }
 
+// blockedWriteFrameConn holds a Send before it writes anything, as a transport
+// waiting for its write lock does.
+type blockedWriteFrameConn struct {
+	*afterAnswerFrameConn
+
+	beforeWrite func()
+	atWrite     func()
+}
+
+func (c *blockedWriteFrameConn) atNextWrite(hook func()) bool {
+	c.atWrite = hook
+	return true
+}
+
+func (c *blockedWriteFrameConn) Send(ctx context.Context, b *bin.Buffer) error {
+	if wait := c.beforeWrite; wait != nil {
+		c.beforeWrite = nil
+		wait()
+	}
+	if hook := c.atWrite; hook != nil {
+		c.atWrite = nil
+		hook()
+	}
+	return c.afterAnswerFrameConn.Send(ctx, b)
+}
+
+// A frame received while the answer still waits to be written cannot have been
+// sent in reply to it, so it stays behind the revocation.
+func TestFrameReadBeforeAnswerWriteStartsIsQueued(t *testing.T) {
+	t.Parallel()
+	for name, resendSameID := range map[string]bool{"same message ID": true, "new message ID": false} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				key := ackTestKey()
+				store := &logoutReadAheadAckStore{key: key}
+				store.user.Store(7)
+				const logoutID int64 = 1 << 32
+				resendID := logoutID
+				var resend bin.Encoder = &tg.AuthLogOutRequest{}
+				if !resendSameID {
+					resendID, resend = logoutID+4, &tg.HelpGetConfigRequest{}
+				}
+				frames := &blockedWriteFrameConn{afterAnswerFrameConn: &afterAnswerFrameConn{
+					heldEOFRegistrationFrameConn: newHeldEOFRegistrationFrameConn(
+						ackTestFrame(t, key, logoutID, &tg.AuthLogOutRequest{}),
+						ackTestFrame(t, key, resendID, resend),
+					),
+					answerWritten:   make(chan struct{}),
+					secondFrameRead: make(chan struct{}),
+				}}
+				var later atomic.Int32
+				dispatcher := NewDispatcher()
+				dispatcher.HandleFunc(tg.AuthLogOutRequestTypeID, func(c *Conn, req *Request) error {
+					store.user.Store(0)
+					frames.beforeWrite = func() {
+						// Deliver the second frame while this write has not started.
+						time.Sleep(time.Nanosecond)
+						frames.markAnswerWritten()
+						<-frames.secondFrameRead
+						time.Sleep(time.Nanosecond)
+					}
+					return c.SendResult(req, &tg.BoolTrue{})
+				})
+				dispatcher.Fallback(HandlerFunc(func(c *Conn, req *Request) error {
+					later.Add(1)
+					return c.SendErr(req, tgerr.New(401, "AUTH_KEY_UNREGISTERED"))
+				}))
+				server := New(exchange.PrivateKey{}, 2, store, UnpackInvoke(dispatcher), nil)
+				served := make(chan error, 1)
+				go func() {
+					served <- server.serveConnModeWithDiagnostics(
+						t.Context(), t.Context(), frames, netip.Addr{}, nil, nil, true, server.handler, nil,
+					)
+				}()
+				time.Sleep(time.Second)
+				synctest.Wait()
+
+				if !frames.closed.Load() {
+					t.Error("socket kept for a frame received before the logout answer was written")
+				}
+				answers := 0
+				for _, body := range frames.sentBodies(t, key) {
+					var result proto.Result
+					if result.Decode(&bin.Buffer{Buf: body}) == nil && result.RequestMessageID == resendID {
+						answers++
+					}
+				}
+				wantAnswers := 0
+				if resendSameID {
+					wantAnswers = 1 // the logOut's own answer
+				}
+				if answers != wantAnswers || later.Load() != 0 {
+					t.Errorf("answers = %d, later calls = %d, want %d and 0", answers, later.Load(), wantAnswers)
+				}
+
+				frames.releaseEOF()
+				if err := <-served; err != nil {
+					t.Errorf("serve = %v, want nil", err)
+				}
+			})
+		})
+	}
+}
+
 func TestFrameBetweenLogoutAnswersUsesFirstBoundary(t *testing.T) {
 	t.Parallel()
 	for _, tt := range []struct {
