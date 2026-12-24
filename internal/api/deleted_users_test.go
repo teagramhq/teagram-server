@@ -101,24 +101,20 @@ func TestRenameChatDeletedMemberMatchesReplay(t *testing.T) {
 	}
 }
 
-func TestDeletedUserProfilePhotoReply(t *testing.T) {
+// A deleted account's gallery is closed to everyone, itself included, so it
+// cannot select one of its old photos.
+func TestDeletedUserCannotSelectProfilePhoto(t *testing.T) {
 	t.Parallel()
 	f := newGalleryFixture(t, "+15551509219", "+15551509220")
 	f.selectCurrentPhoto(t, f.owner, f.photoID)
 	if _, err := f.writer().Exec(t.Context(), "UPDATE users SET deleted_at = now() WHERE id = $1", f.owner); err != nil {
 		t.Fatal(err)
 	}
-	result, err := api.UpdateProfilePhotoForTest(f.s, f.owner, &tg.PhotosUpdateProfilePhotoRequest{
+	_, err := api.UpdateProfilePhotoForTest(f.s, f.owner, &tg.PhotosUpdateProfilePhotoRequest{
 		ID: &tg.InputPhoto{ID: f.photoID, AccessHash: f.credential(f.owner, f.owner, f.photoID)},
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	reply, ok := result.(*tg.PhotosPhoto)
-	if !ok || len(reply.Users) != 1 || !reflect.DeepEqual(reply.Users[0], &tg.User{
-		ID: f.owner, AccessHash: api.DeriveUserHash(f.owner, f.owner), Deleted: true,
-	}) {
-		t.Errorf("profile response = %+v", result)
+	if got := rpcMessage(t, err); got != "PHOTO_ID_INVALID" {
+		t.Errorf("updateProfilePhoto error = %s, want PHOTO_ID_INVALID", got)
 	}
 }
 

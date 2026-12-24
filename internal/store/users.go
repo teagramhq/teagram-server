@@ -318,6 +318,33 @@ func (s *Store) UsersByID(ctx context.Context, ids []int64) (map[int64]User, err
 	return out, nil
 }
 
+// UsersByIDForViewer is UsersByID plus, in the same query, the current profile
+// photo id viewerID may see for each user. A user with no visible photo has no
+// entry in the second map.
+func (s *Store) UsersByIDForViewer(ctx context.Context, ids []int64, viewerID int64) (map[int64]User, map[int64]int64, error) {
+	if len(ids) == 0 {
+		return map[int64]User{}, map[int64]int64{}, nil
+	}
+	statusSnapshot := s.userStatusSnapshotFor(ids)
+	rows, err := s.q.UsersByIDForViewer(ctx, db.UsersByIDForViewerParams{Ids: ids, ViewerID: viewerID})
+	if err != nil {
+		return nil, nil, fmt.Errorf("users by id for viewer: %w", err)
+	}
+	users := make(map[int64]User, len(rows))
+	photos := make(map[int64]int64, len(rows))
+	for _, r := range rows {
+		users[r.ID] = s.userFromDB(db.UserByIDRow{
+			ID: r.ID, Phone: r.Phone, FirstName: r.FirstName, LastName: r.LastName,
+			CreatedAt: r.CreatedAt, IsOnline: r.IsOnline, LastSeenAt: r.LastSeenAt, DeletedAt: r.DeletedAt,
+			Username: r.Username, Kind: r.Kind, EmojiStatusDocumentID: r.EmojiStatusDocumentID,
+		}, statusSnapshot)
+		if r.PhotoFileID != nil {
+			photos[r.ID] = *r.PhotoFileID
+		}
+	}
+	return users, photos, nil
+}
+
 // EntitledUserIDs returns the subset of ids the viewer is entitled to see
 // live, in one query. An id is entitled iff any of the four live edges holds:
 // the id is the viewer, the two share a 1:1 dialog row, both are current

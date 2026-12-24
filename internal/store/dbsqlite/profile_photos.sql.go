@@ -551,6 +551,7 @@ WITH visible AS MATERIALIZED (
     JOIN files AS f ON f.id = up.file_id AND f.uploader_id = up.user_id
     LEFT JOIN photo_derivatives AS d ON d.file_id = f.id
     WHERE up.user_id = ?1
+      AND u.deleted_at IS NULL
       AND f.stored = true
       AND f.media_kind = 'photo'
       AND NOT EXISTS (

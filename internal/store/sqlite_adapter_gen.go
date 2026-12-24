@@ -15124,6 +15124,28 @@ func (q *sqliteQuerier) UsersByID(ctx context.Context, ids []int64) ([]db.UsersB
 	return convertedResult, nil
 }
 
+func (q *sqliteQuerier) UsersByIDForViewer(ctx context.Context, arg db.UsersByIDForViewerParams) ([]db.UsersByIDForViewerRow, error) {
+	sqliteArg0, err := sqliteConvert[dbsqlite.UsersByIDForViewerParams](arg)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []db.UsersByIDForViewerRow
+		return zero, err
+	}
+	sqliteResult, err := q.queries.UsersByIDForViewer(ctx, sqliteArg0)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []db.UsersByIDForViewerRow
+		return zero, err
+	}
+	convertedResult, err := sqliteConvert[[]db.UsersByIDForViewerRow](sqliteResult)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []db.UsersByIDForViewerRow
+		return zero, err
+	}
+	return convertedResult, nil
+}
+
 func sqliteConvert[T any](source any) (T, error) {
 	var zero T
 	if source == nil {

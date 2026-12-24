@@ -296,7 +296,12 @@ func (h *handlers) handleCheckPasswordWithConn(c *mtproto.Conn, r *mtproto.Reque
 		h.log.Error("check password: load user", "user_id", userID, "ok", found, "err", err)
 		return nil, errInternal
 	}
-	return &tg.AuthAuthorization{User: h.userTL(user)}, nil
+	self := h.userTL(user)
+	if err := h.attachCurrentProfilePhotos(r.Ctx, userID, []store.User{user}, []*tg.User{self}); err != nil {
+		h.log.Error("check password: load profile photo", "user_id", userID, "err", err)
+		return nil, errInternal
+	}
+	return &tg.AuthAuthorization{User: self}, nil
 }
 
 // resolvePendingLogin returns the currently authorized user or the active

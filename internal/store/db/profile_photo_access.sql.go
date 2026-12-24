@@ -16,6 +16,7 @@ JOIN user_photos up ON up.user_id = s.user_id AND up.file_id = s.current_file_id
 JOIN files f ON f.id = up.file_id AND f.uploader_id = up.user_id
 WHERE s.user_id = $1::bigint
   AND s.current_file_id = $2::bigint
+  AND u.deleted_at IS NULL
   AND f.stored = true
   AND f.media_kind = 'photo'
   AND NOT EXISTS (
@@ -65,6 +66,7 @@ JOIN user_photos up ON up.user_id = s.user_id AND up.file_id = s.current_file_id
 JOIN files f ON f.id = up.file_id AND f.uploader_id = up.user_id
 WHERE s.user_id = ANY($1::bigint[])
   AND s.current_file_id IS NOT NULL
+  AND u.deleted_at IS NULL
   AND f.stored = true
   AND f.media_kind = 'photo'
   AND NOT EXISTS (
@@ -114,6 +116,7 @@ JOIN files f ON f.id = up.file_id AND f.uploader_id = up.user_id
 JOIN photo_derivatives d ON d.file_id = f.id
 WHERE up.user_id = $3::bigint
   AND up.file_id = $4::bigint
+  AND u.deleted_at IS NULL
   AND f.stored = true
   AND f.media_kind = 'photo'
   AND d.m_size IS NOT NULL
@@ -156,6 +159,7 @@ JOIN files f ON f.id = up.file_id AND f.uploader_id = up.user_id
 JOIN photo_derivatives d ON d.file_id = f.id
 WHERE up.user_id = $1::bigint
   AND up.file_id = $2::bigint
+  AND u.deleted_at IS NULL
   AND f.stored = true
   AND f.media_kind = 'photo'
   AND d.m_size IS NOT NULL
@@ -200,6 +204,7 @@ JOIN users u ON u.id = up.user_id
 JOIN files f ON f.id = up.file_id AND f.uploader_id = up.user_id
 WHERE up.user_id = $1::bigint
   AND up.file_id = $2::bigint
+  AND u.deleted_at IS NULL
   AND f.stored = true
   AND f.media_kind = 'photo'
   AND NOT EXISTS (
@@ -227,11 +232,13 @@ type ProfilePhotoForDownloadParams struct {
 //
 // The four facts, in the order the joins read them:
 //
-//	owner existence   the account whose gallery names the file is an account.
-//	                  user_photos' foreign key to users makes this structural,
-//	                  and the join states it in the statement anyway: a gate
-//	                  that answers "who is this photo's owner" out of a foreign
-//	                  key a later migration could relax is not a gate.
+//	owner existence   the account whose gallery names the file is an account,
+//	                  and not a deleted one. user_photos' foreign key to users
+//	                  makes the first half structural, and the join states it in
+//	                  the statement anyway: a gate that answers "who is this
+//	                  photo's owner" out of a foreign key a later migration
+//	                  could relax is not a gate. deleted_at is checked here
+//	                  because a deleted account keeps its gallery rows.
 //	ownership         the gallery entry is (this owner, this file), and the files
 //	                  row's uploader is that same owner. user_photos' composite
 //	                  foreign key to files (id, uploader_id) makes the pair

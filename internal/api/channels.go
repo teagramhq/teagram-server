@@ -1495,6 +1495,9 @@ func (h *handlers) channelHistoryUsers(ctx context.Context, ids map[int64]bool, 
 			pageUser.Visibility,
 		))
 	}
+	if err := h.attachUserListPhotos(ctx, viewerID, result); err != nil {
+		return nil, err
+	}
 	return result, nil
 }
 

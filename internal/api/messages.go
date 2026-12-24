@@ -1041,6 +1041,9 @@ func renderMessagesReadUsers(ctx context.Context, snapshot store.MessagesReadSna
 		}
 		users = append(users, h.userToTL(user, viewerID, id == viewerID, snapshot.Contacts[id], visibility[id]))
 	}
+	if err := h.attachUserListPhotos(ctx, viewerID, users); err != nil {
+		return nil, err
+	}
 	return users, nil
 }
 
@@ -1146,7 +1149,7 @@ func (h *handlers) chatHistory(r *mtproto.Request, snapshot store.ChatHistorySna
 			tlMsgs[i] = h.messageToTL(m, createUsers, files, nil, reactionsByMsg[m.LocalID], h.dcID)
 		}
 	}
-	users, err := h.renderUsers(r.Ctx, snapshot.Users, r.UserID, snapshot.EntitledUsers, nil)
+	users, err := h.renderUsers(r.Ctx, snapshot.Users, r.UserID, snapshot.EntitledUsers, nil, nil)
 	if err != nil {
 		h.log.Error("get history users", "err", err)
 		return nil, errInternal

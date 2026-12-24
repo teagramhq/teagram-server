@@ -1098,7 +1098,7 @@ func (h *handlers) loadUsersWithAuthorizedIDs(ctx context.Context, ids map[int64
 	for id := range ids {
 		list = append(list, id)
 	}
-	users, err := h.store.UsersByID(ctx, list)
+	users, profilePhotoIDs, err := h.store.UsersByIDForViewer(ctx, list, viewerID)
 	if err != nil {
 		return nil, err
 	}
@@ -1119,10 +1119,12 @@ func (h *handlers) loadUsersWithAuthorizedIDs(ctx context.Context, ids map[int64
 			return nil, err
 		}
 	}
-	return h.renderUsers(ctx, users, viewerID, entitled, authorizedIDs)
+	return h.renderUsers(ctx, users, viewerID, entitled, authorizedIDs, profilePhotoIDs)
 }
 
-func (h *handlers) renderUsers(ctx context.Context, users map[int64]store.User, viewerID int64, entitled, authorizedIDs map[int64]bool) ([]tg.UserClass, error) {
+// renderUsers renders users for viewerID. profilePhotoIDs carries the visible
+// photos when they were loaded with the users; nil looks them up here.
+func (h *handlers) renderUsers(ctx context.Context, users map[int64]store.User, viewerID int64, entitled, authorizedIDs map[int64]bool, profilePhotoIDs map[int64]int64) ([]tg.UserClass, error) {
 	visibleIDs := make([]int64, 0, len(users))
 	for id := range users {
 		if id == viewerID || entitled[id] || authorizedIDs[id] {
@@ -1151,7 +1153,14 @@ func (h *handlers) renderUsers(ctx context.Context, users map[int64]store.User, 
 			out = append(out, &tg.UserEmpty{ID: id})
 			continue
 		}
-		out = append(out, h.userToTL(u, viewerID, id == viewerID, contactStates[id], visibility[id]))
+		user := h.userToTL(u, viewerID, id == viewerID, contactStates[id], visibility[id])
+		setUserProfilePhoto(user, profilePhotoIDs[id], h.dcID)
+		out = append(out, user)
+	}
+	if profilePhotoIDs == nil {
+		if err := h.attachUserListPhotos(ctx, viewerID, out); err != nil {
+			return nil, err
+		}
 	}
 	return out, nil
 }

@@ -71,6 +71,10 @@ func (h *handlers) handleGetPeerSettings(r *mtproto.Request) (bin.Encoder, error
 		}
 		result.Settings = userPeerSettingsBar(snapshot, r.UserID, peerID)
 		result.Users = append(result.Users, h.userToTL(snapshot.User, r.UserID, peerID == r.UserID, viewerContactEdge(snapshot, peerID), visibility[peerID]))
+		if err := h.attachUserListPhotos(r.Ctx, r.UserID, result.Users); err != nil {
+			h.log.Error("get peer settings: load profile photo", "user_id", r.UserID, "peer_id", peerID, "err", err)
+			return nil, errInternal
+		}
 	case store.PeerTypeChat:
 		wireChat, err := h.chatToTL(r.Ctx, snapshot.Chat, int(snapshot.ChatParticipantCount), r.UserID)
 		if err != nil {

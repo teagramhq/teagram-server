@@ -133,6 +133,20 @@ func setUserProfilePhoto(user *tg.User, photoID int64, dcID int) {
 	}
 }
 
+// attachUserListPhotos adds the current profile photo viewerID may see to every
+// full user in rendered. userEmpty entries stay empty.
+func (h *handlers) attachUserListPhotos(ctx context.Context, viewerID int64, rendered []tg.UserClass) error {
+	owners := make([]store.User, 0, len(rendered))
+	users := make([]*tg.User, 0, len(rendered))
+	for _, class := range rendered {
+		if user, ok := class.(*tg.User); ok {
+			owners = append(owners, store.User{ID: user.ID})
+			users = append(users, user)
+		}
+	}
+	return h.attachCurrentProfilePhotos(ctx, viewerID, owners, users)
+}
+
 func (h *handlers) attachCurrentProfilePhotos(ctx context.Context, viewerID int64, owners []store.User, rendered []*tg.User) error {
 	if len(owners) != len(rendered) {
 		return errors.New("profile photo hydration: owners and users have different lengths")

@@ -1333,6 +1333,17 @@ func TestHighFrequencyStatusOverlayCoversUserHydrationPaths(t *testing.T) {
 			}
 			return user, nil
 		}},
+		{name: "UsersByIDForViewer", sqliteSupported: true, read: func() (User, error) {
+			users, _, err := s.UsersByIDForViewer(ctx, []int64{target.ID}, owner.ID)
+			if err != nil {
+				return User{}, err
+			}
+			user, ok := users[target.ID]
+			if !ok {
+				return User{}, fmt.Errorf("user %d was not found", target.ID)
+			}
+			return user, nil
+		}},
 		{name: "UserByPhone", sqliteSupported: true, read: func() (User, error) {
 			user, ok, err := s.UserByPhone(ctx, target.Phone)
 			if err != nil {

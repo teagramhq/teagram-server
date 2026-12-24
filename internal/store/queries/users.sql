@@ -58,6 +58,36 @@ FROM users u
 LEFT JOIN usernames un ON un.owner_type = 'user' AND un.owner_id = u.id
 WHERE u.id = ANY(sqlc.arg(ids)::bigint[]);
 
+-- UsersByID plus the current profile photo viewer_id may see. Some answers have
+-- no room in their statement budget for a separate photo lookup, so the photo
+-- comes with the users. visible_photos repeats every condition of
+-- CurrentProfilePhotoIDsForViewer and must change with it.
+-- name: UsersByIDForViewer :many
+WITH visible_photos AS (
+    SELECT s.user_id, s.current_file_id
+    FROM profile_photo_state s
+    JOIN users owner ON owner.id = s.user_id
+    JOIN user_photos up ON up.user_id = s.user_id AND up.file_id = s.current_file_id
+    JOIN files f ON f.id = up.file_id AND f.uploader_id = up.user_id
+    WHERE s.user_id = ANY(sqlc.arg(ids)::bigint[])
+      AND s.current_file_id IS NOT NULL
+      AND owner.deleted_at IS NULL
+      AND f.stored = true
+      AND f.media_kind = 'photo'
+      AND NOT EXISTS (
+          SELECT 1 FROM blocked_users bu
+          WHERE bu.blocker_id = up.user_id AND bu.blocked_id = sqlc.arg(viewer_id)::bigint
+      )
+)
+SELECT u.id, u.phone, u.first_name, u.last_name, u.created_at, u.is_online, u.last_seen_at, u.deleted_at,
+       un.handle AS username, u.kind,
+       COALESCE(u.emoji_status_document_id, 0::bigint) AS emoji_status_document_id,
+       visible_photos.current_file_id AS photo_file_id
+FROM users u
+LEFT JOIN usernames un ON un.owner_type = 'user' AND un.owner_id = u.id
+LEFT JOIN visible_photos ON visible_photos.user_id = u.id
+WHERE u.id = ANY(sqlc.arg(ids)::bigint[]);
+
 -- Channel history always returns the same profile query shape regardless of
 -- the number of distinct authors in its page. Entitlement, contacts and last
 -- seen privacy are evaluated together so a page written by the viewer does

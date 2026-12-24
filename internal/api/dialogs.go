@@ -538,6 +538,9 @@ func (h *handlers) peerDialogsToTL(ctx context.Context, snapshot store.PeerDialo
 		}
 		users = append(users, h.userToTL(user, viewerID, id == viewerID, contactStates[id], visibility[id]))
 	}
+	if err := h.attachUserListPhotos(ctx, viewerID, users); err != nil {
+		return nil, err
+	}
 
 	chats := make([]tg.ChatClass, 0, len(chatIDs)+len(channelIDs))
 	for _, chatID := range chatIDs {
