@@ -206,3 +206,21 @@ func TestForwardKeepsAlbumsGroupedForEveryDestination(t *testing.T) {
 		}
 	}
 }
+
+// Two album items under one random_id store one message, which is no album.
+func TestForwardAlbumUnderOneRandomIDStaysUngrouped(t *testing.T) {
+	t.Parallel()
+	s := open(t)
+	me := mustUser(t, s, "+15555642031")
+	source := forwardSourceOf(send(t, s, me, me, "item", 5642041))
+	source.GroupedID = 5642042
+
+	_, sent, err := s.ForwardMessages(context.Background(), me.ID, store.PeerTypeUser, me.ID,
+		[]store.ForwardSource{source, source}, []int64{5642043, 5642043})
+	if err != nil || len(sent) != 2 {
+		t.Fatalf("sent=%d err=%v", len(sent), err)
+	}
+	if sent[0].Message.GroupedID != nil || !sent[1].Duplicate || sent[1].Message.LocalID != sent[0].Message.LocalID {
+		t.Fatalf("sent = %+v, want one ungrouped message and its repeat", sent)
+	}
+}

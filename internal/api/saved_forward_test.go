@@ -330,6 +330,13 @@ func TestForwardMessagesToSelfFromEverySource(t *testing.T) {
 			if len(messages) != 6 {
 				t.Fatalf("source messages = %d, want 6", len(messages))
 			}
+			// The expected album below is read off the source, so pin the
+			// source's own grouping first.
+			firstItem, _ := messages[4].GetGroupedID()
+			secondItem, _ := messages[5].GetGroupedID()
+			if firstItem == 0 || firstItem != secondItem {
+				t.Fatalf("source album grouped ids = %d, %d, want one shared id", firstItem, secondItem)
+			}
 			var ids []int
 			stickers := 0
 			for _, m := range messages {
@@ -415,6 +422,65 @@ func TestForwardMessagesToSelfFromEverySource(t *testing.T) {
 			}
 		}
 	})
+}
+
+// An item already stored does not count towards a new album: the one new item
+// beside it is an ordinary message.
+func TestForwardAlbumBesideAStoredItemStaysUngrouped(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	s := openStore(t)
+	me := mustUser(t, s, "+15555642111")
+	other := mustUser(t, s, "+15555642112")
+	if _, err := s.SendUserAlbum(ctx, me.ID, savedForwardAlbum(t, s, other.ID, 400)); err != nil {
+		t.Fatalf("send album: %v", err)
+	}
+	from := api.InputPeerUser(me.ID, other.ID)
+	source := oldestFirstHistory(t, s, me.ID, from)
+	if len(source) != 2 {
+		t.Fatalf("source messages = %d, want the two album items", len(source))
+	}
+	forward := func(ids []int, randomIDs []int64) {
+		t.Helper()
+		if _, err := api.ForwardMessagesForTest(s, me.ID, &tg.MessagesForwardMessagesRequest{
+			FromPeer: from, ID: ids, RandomID: randomIDs, ToPeer: &tg.InputPeerSelf{},
+		}); err != nil {
+			t.Fatalf("forward %v: %v", ids, err)
+		}
+	}
+
+	forward([]int{source[0].ID}, []int64{5642201})
+	stored := oldestFirstHistory(t, s, me.ID, &tg.InputPeerSelf{})
+	if len(stored) != 1 {
+		t.Fatalf("saved history = %d messages, want 1", len(stored))
+	}
+	before := ownerUpdateState(t, s, me.ID)
+	forward([]int{source[0].ID, source[1].ID}, []int64{5642201, 5642202})
+
+	history := oldestFirstHistory(t, s, me.ID, &tg.InputPeerSelf{})
+	if len(history) != 2 || history[0].ID != stored[0].ID || messageContent(t, history[0]) != messageContent(t, stored[0]) {
+		t.Fatalf("saved history = %+v, want the stored copy and one new one", history)
+	}
+	for i, m := range history {
+		if groupedID, ok := m.GetGroupedID(); ok {
+			t.Fatalf("history message %d is grouped as %d, want no group", i, groupedID)
+		}
+	}
+	enc, err := api.GetDifferenceForTest(s, me.ID, &tg.UpdatesGetDifferenceRequest{Pts: before.Pts, Date: before.Date})
+	if err != nil {
+		t.Fatalf("difference: %v", err)
+	}
+	diff, ok := enc.(*tg.UpdatesDifference)
+	if !ok || len(diff.NewMessages) != 1 {
+		t.Fatalf("difference = %+v, want one new message", enc)
+	}
+	added, ok := diff.NewMessages[0].(*tg.Message)
+	if !ok || added.ID != history[1].ID {
+		t.Fatalf("difference message = %+v, want %d", diff.NewMessages[0], history[1].ID)
+	}
+	if groupedID, ok := added.GetGroupedID(); ok {
+		t.Fatalf("difference message is grouped as %d, want no group", groupedID)
+	}
 }
 
 func ownerUpdateState(t *testing.T, s *store.Store, ownerID int64) store.State {

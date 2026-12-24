@@ -2195,8 +2195,23 @@ func (s *Store) ForwardMessages(ctx context.Context, fromID int64, destPeerType 
 	if err = lockChannelForwardSources(ctx, qtx, fromID, sources); err != nil {
 		return nil, nil, err
 	}
+	// Rows already held under this batch's random_ids, read under the sender's
+	// owner lock and before the albums, which count only new items.
+	held := make(map[int64]db.Message)
+	for _, randomID := range randomIDs {
+		if randomID == 0 {
+			continue
+		}
+		row, e := messageRowByRandomID(ctx, qtx, fromID, randomID)
+		switch {
+		case e == nil:
+			held[randomID] = row
+		case !errors.Is(e, pgx.ErrNoRows):
+			return nil, nil, fmt.Errorf("random_id lookup: %w", e)
+		}
+	}
 	// After the channel snapshot, which is what names a channel source's album.
-	albumIDs, err := forwardAlbumIDs(sources)
+	albumIDs, err := forwardAlbumIDs(sources, randomIDs, held)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -2266,25 +2281,19 @@ func (s *Store) ForwardMessages(ctx context.Context, fromID int64, destPeerType 
 
 		// Dedup: check if this random_id was already used for a forward to this
 		// destination by this sender.
-		if randomID != 0 {
-			existing, e := messageRowByRandomID(ctx, qtx, fromID, randomID)
-			switch {
-			case e == nil:
-				if stickerDocumentID != nil && (existing.StickerDocumentID == nil || *existing.StickerDocumentID != *stickerDocumentID) {
-					return nil, nil, ErrMediaInvalid
-				}
-				// Already forwarded — return the existing message at the pts it
-				// occupies, never the sender's current one, for the reason
-				// SendMessage's dedup branch records.
-				pts, e2 := newMessagePts(ctx, qtx, fromID, existing.LocalID)
-				if e2 != nil {
-					return nil, nil, e2
-				}
-				sentMsgs = append(sentMsgs, ForwardedMessage{Message: messageFromRow(existing), Pts: pts, Duplicate: true})
-				continue
-			case !errors.Is(e, pgx.ErrNoRows):
-				return nil, nil, fmt.Errorf("random_id lookup: %w", e)
+		if existing, ok := held[randomID]; ok {
+			if stickerDocumentID != nil && (existing.StickerDocumentID == nil || *existing.StickerDocumentID != *stickerDocumentID) {
+				return nil, nil, ErrMediaInvalid
 			}
+			// Already forwarded — return the existing message at the pts it
+			// occupies, never the sender's current one, for the reason
+			// SendMessage's dedup branch records.
+			pts, e := newMessagePts(ctx, qtx, fromID, existing.LocalID)
+			if e != nil {
+				return nil, nil, e
+			}
+			sentMsgs = append(sentMsgs, ForwardedMessage{Message: messageFromRow(existing), Pts: pts, Duplicate: true})
+			continue
 		}
 		if destPeerType == PeerTypeUser && !blockChecked {
 			if withhold, err = withholdDirectSend(ctx, qtx, fromID, destPeerID); err != nil {
@@ -2389,6 +2398,9 @@ func (s *Store) ForwardMessages(ctx context.Context, fromID int64, destPeerType 
 			sentMsgs = append(sentMsgs, ForwardedMessage{
 				Message: messageFromRow(stored), Pts: int(sb.Pts), RecipientPts: recipientPts,
 			})
+			if randomID != 0 {
+				held[randomID] = stored
+			}
 		} else {
 			// Chat forward: fan out to all members.
 			fanoutID, err := qtx.NextFanoutID(ctx)
@@ -2436,6 +2448,9 @@ func (s *Store) ForwardMessages(ctx context.Context, fromID int64, destPeerType 
 					return nil, nil, fmt.Errorf("reload sender forward: %w", err)
 				}
 				sentMsgs = append(sentMsgs, ForwardedMessage{Message: messageFromRow(stored), Pts: int(senderPts)})
+				if randomID != 0 {
+					held[randomID] = stored
+				}
 			}
 		}
 	}
@@ -2446,13 +2461,22 @@ func (s *Store) ForwardMessages(ctx context.Context, fromID int64, destPeerType 
 	return perOwner, sentMsgs, nil
 }
 
-// forwardAlbumIDs draws a fresh grouped id for each album the batch carries at
+// forwardAlbumIDs draws a fresh grouped id for each album the batch inserts at
 // least two items of, keyed by the source's grouped id. A lone item forwards as
-// a plain message.
-func forwardAlbumIDs(sources []ForwardSource) (map[int64]int64, error) {
+// a plain message. An item whose random_id is held, or repeats an earlier one in
+// the batch, inserts nothing and does not count.
+func forwardAlbumIDs(sources []ForwardSource, randomIDs []int64, held map[int64]db.Message) (map[int64]int64, error) {
 	items := make(map[int64]int)
 	ids := make(map[int64]int64)
-	for _, src := range sources {
+	seen := make(map[int64]bool)
+	for i, src := range sources {
+		randomID := randomIDs[i]
+		if _, ok := held[randomID]; ok || seen[randomID] {
+			continue
+		}
+		if randomID != 0 {
+			seen[randomID] = true
+		}
 		if src.GroupedID == 0 {
 			continue
 		}
