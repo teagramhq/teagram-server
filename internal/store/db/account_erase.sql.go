@@ -166,12 +166,24 @@ func (q *Queries) MessageLocalIDsForOwner(ctx context.Context, ownerID int64) ([
 	return items, nil
 }
 
+const revokeErasedUserRegistrationInvites = `-- name: RevokeErasedUserRegistrationInvites :exec
+UPDATE registration_invites
+SET state = 'revoked', revoked_at = clock_timestamp()
+WHERE inviter_user_id = $1::bigint
+  AND state = 'issued'
+`
+
+// Erase revokes every issued row, past its expiry or not.
+func (q *Queries) RevokeErasedUserRegistrationInvites(ctx context.Context, inviterUserID int64) error {
+	_, err := q.db.Exec(ctx, revokeErasedUserRegistrationInvites, inviterUserID)
+	return err
+}
+
 const revokeHandleRegistrationInvites = `-- name: RevokeHandleRegistrationInvites :exec
 UPDATE registration_invites
 SET state = 'revoked', revoked_at = clock_timestamp()
 WHERE handle = lower($1)
   AND state = 'issued'
-  AND expires_at > clock_timestamp()
 `
 
 func (q *Queries) RevokeHandleRegistrationInvites(ctx context.Context, handle string) error {

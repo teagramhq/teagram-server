@@ -328,6 +328,27 @@ func TestEraseAccount(t *testing.T) {
 	sendChat(t, s, store.FanOut{ChatID: w.chat.ID, FromID: w.a.ID, Text: "still works"})
 }
 
+// An invite past its expiry stays issued until something retires it, so it is
+// still unconsumed.
+func TestEraseAccountRevokesExpiredInvites(t *testing.T) {
+	t.Parallel()
+	w := newEraseWorld(t)
+	s := w.s
+	if err := store.StoreExecDialectSQLForTest(t.Context(), s,
+		"UPDATE registration_invites SET issued_at = now() - interval '2 days', expires_at = now() - interval '1 day'",
+		"UPDATE registration_invites SET issued_at = 1700000000000000, expires_at = 1700000000000001"); err != nil {
+		t.Fatal(err)
+	}
+
+	eraseAccount(t, s, w.b.ID, time.Now())
+
+	for name, id := range map[string]int64{"user": w.userInvite, "handle-bound": w.handleInv} {
+		if n := countRows(t, s, "registration_invites WHERE id = $1 AND state = 'revoked'", id); n != 1 {
+			t.Errorf("expired %s invite not revoked", name)
+		}
+	}
+}
+
 func TestEraseAccountIsIdempotent(t *testing.T) {
 	t.Parallel()
 	w := newEraseWorld(t)

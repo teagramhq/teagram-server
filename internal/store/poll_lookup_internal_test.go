@@ -15,6 +15,7 @@ type pollLookupRecorder struct {
 
 	comparisons int64
 	locked      []int64
+	lockQueries int
 }
 
 func (q *pollLookupRecorder) PollIDsForMessageCopies(ctx context.Context, arg db.PollIDsForMessageCopiesParams) ([]int64, error) {
@@ -22,9 +23,71 @@ func (q *pollLookupRecorder) PollIDsForMessageCopies(ctx context.Context, arg db
 	return q.Querier.PollIDsForMessageCopies(ctx, arg)
 }
 
-func (q *pollLookupRecorder) PollByIDForUpdate(ctx context.Context, id int64) (db.Poll, error) {
-	q.locked = append(q.locked, id)
-	return q.Querier.PollByIDForUpdate(ctx, id)
+func (q *pollLookupRecorder) PollsByIDsForUpdate(ctx context.Context, ids []int64) ([]int64, error) {
+	q.lockQueries++
+	locked, err := q.Querier.PollsByIDsForUpdate(ctx, ids)
+	q.locked = append(q.locked, locked...)
+	return locked, err
+}
+
+// Erasing an account locks every poll in its history while holding the owner
+// lock, so the locks must not cost one round trip each.
+func TestPollLocksTakeOneQuery(t *testing.T) {
+	t.Parallel()
+	s, err := Open(t.Context(), pgtest.DSN(t), pgtest.EncKey(), WithoutBlobStore())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := s.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	ctx := t.Context()
+	owner, err := s.CreateUser(ctx, "+15551509172")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const polls = 3
+	refs := make([]messageCopyRef, 0, polls)
+	want := make([]int64, 0, polls)
+	for i := range int64(polls) {
+		msg, _, _, _, err := s.SendMessage(ctx, owner.ID, owner.ID, "poll", i+1, 0, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		poll, _, err := s.CreatePoll(ctx, owner.ID, PollMessageRef{PeerType: PeerTypeUser, PeerID: owner.ID, LocalID: msg.LocalID}, PollDraft{
+			Question: []byte("Choose one"),
+			Answers:  []PollAnswer{{Option: []byte("a"), Text: []byte("A")}, {Option: []byte("b"), Text: []byte("B")}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		want = append(want, poll.ID)
+		refs = append(refs, messageCopyRef{ownerID: owner.ID, localID: msg.LocalID})
+	}
+	slices.Sort(want)
+	slices.Reverse(refs)
+
+	tx, err := s.begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := tx.Rollback(t.Context()); err != nil {
+			t.Error(err)
+		}
+	}()
+	if err := lockOwners(ctx, tx, owner.ID); err != nil {
+		t.Fatal(err)
+	}
+	q := &pollLookupRecorder{Querier: s.queriesForTx(tx)}
+	if err := s.lockPollsForDeletedMessageCopies(ctx, q, refs); err != nil {
+		t.Fatal(err)
+	}
+	if q.lockQueries != 1 || !slices.Equal(q.locked, want) {
+		t.Errorf("locked %v in %d queries, want %v in 1", q.locked, q.lockQueries, want)
+	}
 }
 
 // A full basic chat with 250 messages has 50,000 copies. A nested scan of

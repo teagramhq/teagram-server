@@ -65,9 +65,8 @@ func (q *Queries) DeleteEncryptedSendAnswersForRecipient(ctx context.Context, re
 const deletePrivacyRulesForOwner = `-- name: DeletePrivacyRulesForOwner :exec
 DELETE FROM user_privacy_rules WHERE owner_id = CAST(?1 AS INTEGER);
 
-`
 
-// The per-viewer exceptions cascade with their rule.
+` // The per-viewer exceptions cascade with their rule.
 func (q *Queries) DeletePrivacyRulesForOwner(ctx context.Context, ownerID int64) error {
 	_, err := q.db.ExecContext(ctx, deletePrivacyRulesForOwner, ownerID)
 	return err
@@ -186,12 +185,25 @@ func (q *Queries) MessageLocalIDsForOwner(ctx context.Context, ownerID int64) ([
 	return items, nil
 }
 
+const revokeErasedUserRegistrationInvites = `-- name: RevokeErasedUserRegistrationInvites :exec
+UPDATE registration_invites
+SET state = 'revoked', revoked_at = sqlite_now_unix_micros()
+WHERE inviter_user_id = CAST(?1 AS INTEGER)
+  AND state = 'issued';
+
+`
+
+// Erase revokes every issued row, past its expiry or not.
+func (q *Queries) RevokeErasedUserRegistrationInvites(ctx context.Context, inviterUserID int64) error {
+	_, err := q.db.ExecContext(ctx, revokeErasedUserRegistrationInvites, inviterUserID)
+	return err
+}
+
 const revokeHandleRegistrationInvites = `-- name: RevokeHandleRegistrationInvites :exec
 UPDATE registration_invites
 SET state = 'revoked', revoked_at = sqlite_now_unix_micros()
 WHERE handle = lower(?1)
-  AND state = 'issued'
-  AND expires_at > sqlite_now_unix_micros();
+  AND state = 'issued';
 `
 
 func (q *Queries) RevokeHandleRegistrationInvites(ctx context.Context, handle string) error {

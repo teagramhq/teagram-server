@@ -239,8 +239,6 @@ const pollByIDForUpdate = `-- name: PollByIDForUpdate :one
 SELECT * FROM polls WHERE id = ?1;
 
 
-
-
 `
 
 func (q *Queries) PollByIDForUpdate(ctx context.Context, id int64) (Poll, error) {
@@ -595,4 +593,33 @@ func (q *Queries) PollVoterCountForOption(ctx context.Context, arg PollVoterCoun
 	var column_1 int64
 	err := row.Scan(&column_1)
 	return column_1, err
+}
+
+const pollsByIDsForUpdate = `-- name: PollsByIDsForUpdate :many
+SELECT id FROM polls WHERE id IN (SELECT value FROM json_each(CAST(?1 AS TEXT))) ORDER BY id;
+
+
+
+
+`
+
+// Rows lock in id order, the order every batch must share.
+func (q *Queries) PollsByIDsForUpdate(ctx context.Context, ids []int64) ([]int64, error) {
+	rows, err := q.db.QueryContext(ctx, pollsByIDsForUpdate, ids)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []int64
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		items = append(items, id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
 }

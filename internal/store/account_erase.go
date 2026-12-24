@@ -99,7 +99,7 @@ func (s *Store) EraseAccount(ctx context.Context, userID int64, deletedAt time.T
 	}
 	// Invites are written last. Redemption locks only the invite row, so it
 	// finishes or waits without holding anything taken above.
-	if _, err := qtx.RevokeUserRegistrationInvites(ctx, userID); err != nil {
+	if err := qtx.RevokeErasedUserRegistrationInvites(ctx, userID); err != nil {
 		return fmt.Errorf("erase account: revoke invites: %w", err)
 	}
 	for _, handle := range handles {

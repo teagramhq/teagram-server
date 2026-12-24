@@ -41,6 +41,10 @@ WHERE c.owner_id = $1 AND c.poll_id = $2 AND m.deleted = false
 -- name: PollByIDForUpdate :one
 SELECT * FROM polls WHERE id = $1 FOR UPDATE;
 
+-- Rows lock in id order, the order every batch must share.
+-- name: PollsByIDsForUpdate :many
+SELECT id FROM polls WHERE id = ANY(sqlc.arg(ids)::bigint[]) ORDER BY id FOR UPDATE;
+
 -- PollIDsForMessageCopies finds every canonical poll row a message batch will
 -- touch. The caller locks the returned IDs in order before changing any message
 -- rows, so per-copy cleanup triggers already hold the same locks when they run.

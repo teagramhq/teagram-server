@@ -618,6 +618,7 @@ type Querier interface {
 	PollByChannelMessage(ctx context.Context, arg db.PollByChannelMessageParams) (db.Poll, error)
 	PollByCreatorRandomID(ctx context.Context, arg db.PollByCreatorRandomIDParams) (db.Poll, error)
 	PollByIDForUpdate(ctx context.Context, id int64) (db.Poll, error)
+	PollsByIDsForUpdate(ctx context.Context, ids []int64) ([]int64, error)
 	PollByMessage(ctx context.Context, arg db.PollByMessageParams) (db.Poll, error)
 	PollChannelMessageForViewer(ctx context.Context, arg db.PollChannelMessageForViewerParams) (db.PollChannelMessageForViewerRow, error)
 	PollIDsForMessageCopies(ctx context.Context, arg db.PollIDsForMessageCopiesParams) ([]int64, error)
@@ -660,6 +661,7 @@ type Querier interface {
 	RevokeAllChannelInvites(ctx context.Context, channelID int64) (int64, error)
 	RevokeBotToken(ctx context.Context, userID int64) (int64, error)
 	RevokeChannelInvite(ctx context.Context, arg db.RevokeChannelInviteParams) (int64, error)
+	RevokeErasedUserRegistrationInvites(ctx context.Context, inviterUserID int64) error
 	RevokeHandleRegistrationInvites(ctx context.Context, handle string) error
 	RevokeRegistrationInvite(ctx context.Context, id int64) (int64, error)
 	RevokeUserRegistrationInvite(ctx context.Context, arg db.RevokeUserRegistrationInviteParams) (int64, error)

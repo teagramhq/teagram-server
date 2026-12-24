@@ -68,9 +68,15 @@ DELETE FROM blocked_users WHERE blocker_id = sqlc.arg(blocker_id)::bigint;
 -- name: DeletePrivacyRulesForOwner :exec
 DELETE FROM user_privacy_rules WHERE owner_id = sqlc.arg(owner_id)::bigint;
 
+-- Erase revokes every issued row, past its expiry or not.
+-- name: RevokeErasedUserRegistrationInvites :exec
+UPDATE registration_invites
+SET state = 'revoked', revoked_at = clock_timestamp()
+WHERE inviter_user_id = sqlc.arg(inviter_user_id)::bigint
+  AND state = 'issued';
+
 -- name: RevokeHandleRegistrationInvites :exec
 UPDATE registration_invites
 SET state = 'revoked', revoked_at = clock_timestamp()
 WHERE handle = lower(sqlc.arg(handle))
-  AND state = 'issued'
-  AND expires_at > clock_timestamp();
+  AND state = 'issued';

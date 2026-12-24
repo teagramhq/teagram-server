@@ -10777,6 +10777,28 @@ func (q *sqliteQuerier) PollByIDForUpdate(ctx context.Context, id int64) (db.Pol
 	return convertedResult, nil
 }
 
+func (q *sqliteQuerier) PollsByIDsForUpdate(ctx context.Context, ids []int64) ([]int64, error) {
+	sqliteArg0, err := sqliteConvert[[]int64](ids)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []int64
+		return zero, err
+	}
+	sqliteResult, err := q.queries.PollsByIDsForUpdate(ctx, sqliteArg0)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []int64
+		return zero, err
+	}
+	convertedResult, err := sqliteConvert[[]int64](sqliteResult)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []int64
+		return zero, err
+	}
+	return convertedResult, nil
+}
+
 func (q *sqliteQuerier) PollByMessage(ctx context.Context, arg db.PollByMessageParams) (db.Poll, error) {
 	sqliteArg0, err := sqliteConvert[dbsqlite.PollByMessageParams](arg)
 	if err != nil {
@@ -11600,6 +11622,16 @@ func (q *sqliteQuerier) RevokeChannelInvite(ctx context.Context, arg db.RevokeCh
 		return zero, err
 	}
 	return convertedResult, nil
+}
+
+func (q *sqliteQuerier) RevokeErasedUserRegistrationInvites(ctx context.Context, inviterUserID int64) error {
+	sqliteArg0, err := sqliteConvert[int64](inviterUserID)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		return err
+	}
+	err = q.queries.RevokeErasedUserRegistrationInvites(ctx, sqliteArg0)
+	return normalizeSQLiteQueryError(err)
 }
 
 func (q *sqliteQuerier) RevokeHandleRegistrationInvites(ctx context.Context, handle string) error {

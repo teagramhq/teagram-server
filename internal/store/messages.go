@@ -1251,8 +1251,8 @@ func lockMessageSearchPostingBucketsForOwners(ctx context.Context, qtx Querier, 
 }
 
 // lockPollsForDeletedMessageCopies locks every canonical poll referenced by
-// the message rows a delete batch will update. The IDs are sorted before taking
-// row locks so concurrent batches with different message orders share one lock
+// the message rows a delete batch will update. One query locks them in id order
+// so concurrent batches with different message orders share one lock
 // order, and callers must already hold the complete owner-lock set.
 func (s *Store) lockPollsForDeletedMessageCopies(ctx context.Context, qtx Querier, refs []messageCopyRef) error {
 	if len(refs) == 0 {
@@ -1281,16 +1281,14 @@ func (s *Store) lockPollsForDeletedMessageCopies(ctx context.Context, qtx Querie
 		}
 		pollIDs = append(pollIDs, ids...)
 	}
+	if len(pollIDs) == 0 {
+		return nil
+	}
 	slices.Sort(pollIDs)
-	pollIDs = slices.Compact(pollIDs)
-	for _, pollID := range pollIDs {
-		if _, err := qtx.PollByIDForUpdate(ctx, pollID); errors.Is(err, pgx.ErrNoRows) {
-			// A concurrent final-copy cleanup may have removed the poll after the
-			// reference query. The corresponding trigger then has no row to lock.
-			continue
-		} else if err != nil {
-			return fmt.Errorf("lock poll %d for delete batch: %w", pollID, err)
-		}
+	// A poll a concurrent final-copy cleanup removed after the reference query
+	// returns no row, and the corresponding trigger then has none to lock.
+	if _, err := qtx.PollsByIDsForUpdate(ctx, slices.Compact(pollIDs)); err != nil {
+		return fmt.Errorf("lock polls for delete batch: %w", err)
 	}
 	return nil
 }
