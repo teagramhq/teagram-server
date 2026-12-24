@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"path/filepath"
 	"testing"
 	"time"
@@ -139,7 +140,7 @@ func TestPendingLoginCrossReplicaLeaseAndExpiry(t *testing.T) {
 
 	clientB = newClient(portB, sess)
 	var proof *tg.InputCheckPasswordSRP
-	if err := clientB.Run(ctx, func(ctx context.Context) error {
+	if err := runToServerClose(ctx, clientB.Run, func(ctx context.Context) error {
 		if err := stageUsernameLogin(ctx, clientB.API(), username, codes); err != nil {
 			return err
 		}
@@ -181,7 +182,7 @@ func TestPendingLoginCrossReplicaLeaseAndExpiry(t *testing.T) {
 	}
 
 	clientB = newClient(portB, sess)
-	if err := clientB.Run(ctx, func(ctx context.Context) error {
+	if err := runToServerClose(ctx, clientB.Run, func(ctx context.Context) error {
 		if err := stageUsernameLogin(ctx, clientB.API(), username, codes); err != nil {
 			return err
 		}
@@ -202,6 +203,57 @@ func TestPendingLoginCrossReplicaLeaseAndExpiry(t *testing.T) {
 	if err != nil || !ok || cleared.UserID != 0 || cleared.PendingUserID != 0 || !cleared.PendingStartedAt.IsZero() {
 		t.Fatalf("expired getPassword state = %+v, ok=%v err=%v; want unbound and cleared", cleared, ok, err)
 	}
+}
+
+// runToServerClose is run for a callback whose last request makes the server
+// close the connection. When that close races the callback's return, gotd can
+// report it from Run, so a callback that succeeded decides the result.
+func runToServerClose(ctx context.Context, run func(context.Context, func(context.Context) error) error, f func(context.Context) error) error {
+	succeeded := false
+	err := run(ctx, func(ctx context.Context) error {
+		err := f(ctx)
+		succeeded = err == nil
+		return err
+	})
+	if succeeded {
+		return nil
+	}
+	return err
+}
+
+func TestRunToServerClose(t *testing.T) {
+	t.Parallel()
+	callbackErr := errors.New("callback failed")
+	for _, tc := range []struct {
+		name     string
+		callback error
+		want     error
+	}{
+		{name: "close after success", callback: nil, want: nil},
+		{name: "close after failure", callback: callbackErr, want: callbackErr},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			run := func(ctx context.Context, f func(context.Context) error) error {
+				if err := f(ctx); err != nil {
+					return err
+				}
+				return io.EOF
+			}
+			err := runToServerClose(context.Background(), run, func(context.Context) error { return tc.callback })
+			if !errors.Is(err, tc.want) {
+				t.Fatalf("runToServerClose = %v, want %v", err, tc.want)
+			}
+		})
+	}
+	t.Run("close before the callback", func(t *testing.T) {
+		t.Parallel()
+		run := func(context.Context, func(context.Context) error) error { return io.EOF }
+		err := runToServerClose(context.Background(), run, func(context.Context) error { return nil })
+		if !errors.Is(err, io.EOF) {
+			t.Fatalf("runToServerClose = %v, want EOF", err)
+		}
+	})
 }
 
 func stageUsernameLogin(ctx context.Context, api *tg.Client, username string, codes *codeSink) error {
