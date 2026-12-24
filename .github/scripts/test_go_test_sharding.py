@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import collections
+import os
 import re
 import subprocess
 import sys
@@ -132,6 +133,39 @@ func {test_name}(t *testing.T) {{
                 continue
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertIn("runs 0 of 1 eligible test entrypoints", result.stdout)
+
+    def test_sqlite_lane_leaves_the_sharded_package_to_its_shards(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            fake_go = Path(temporary) / "go"
+            fake_go.write_text(
+                "#!/bin/sh\n"
+                'if [ "$1" = list ]; then\n'
+                "  printf '%s\\n' m/internal/store m/internal/store/dbsqlite m/internal/store/sqlite\n"
+                "else\n"
+                '  echo "$@"\n'
+                "fi\n",
+                encoding="utf-8",
+            )
+            fake_go.chmod(0o755)
+            result = subprocess.run(
+                ["make", "--no-print-directory", "-s", "test-sqlite"],
+                cwd=REPO_ROOT,
+                env={**os.environ, "PATH": f"{temporary}{os.pathsep}{os.environ['PATH']}"},
+                capture_output=True,
+                text=True,
+                timeout=60,
+                check=False,
+            )
+
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(
+            result.stdout.split(),
+            ["test", "-race", "-count=1", "m/internal/store", "m/internal/store/dbsqlite"],
+        )
+        # The excluded package must stay covered by the shard matrix.
+        workflow = (REPO_ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+        self.assertIn("package: [store, sqlite]", workflow)
+        self.assertIn("|| './internal/store/sqlite' }}", workflow)
 
     def test_run_pattern_selects_only_assigned_top_level_tests(self) -> None:
         names = ["TestStoreRead", "TestStoreWrite"]
