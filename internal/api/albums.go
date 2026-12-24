@@ -2,11 +2,8 @@ package api
 
 import (
 	"context"
-	"crypto/rand"
-	"encoding/binary"
 	"encoding/hex"
 	"errors"
-	"fmt"
 
 	"github.com/gotd/td/bin"
 	"github.com/gotd/td/tg"
@@ -160,7 +157,7 @@ func (h *handlers) handleSendMultiMediaAfterReplyOnConn(c *mtproto.Conn, r *mtpr
 			demoGeneralChatRateLimitCharges = h.demoGeneralChatRateLimitCharges(r, texts, len(items), mediaIdentities...)
 		}
 	}
-	groupedID, err := newGroupedID()
+	groupedID, err := store.NewGroupedID()
 	if err != nil {
 		h.log.Error("album grouped id", "err", err)
 		return nil, nil, nil, errInternal
@@ -345,19 +342,6 @@ func (h *handlers) demoGeneralChatAlbumPhotoIdentities(ctx context.Context, owne
 		identities[i] = "photo:" + hex.EncodeToString(file.ContentSHA256)
 	}
 	return identities, nil
-}
-
-// newGroupedID draws a non-zero album id from crypto/rand.
-func newGroupedID() (int64, error) {
-	var b [8]byte
-	for {
-		if _, err := rand.Read(b[:]); err != nil {
-			return 0, fmt.Errorf("read random grouped id: %w", err)
-		}
-		if id := int64(binary.BigEndian.Uint64(b[:])); id != 0 { //nolint:gosec // G115: opaque 64-bit id, sign irrelevant
-			return id, nil
-		}
-	}
 }
 
 func (h *handlers) channelAlbumError(r *mtproto.Request, channelID int64, err error) error {

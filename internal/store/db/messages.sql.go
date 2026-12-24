@@ -1069,9 +1069,9 @@ const insertMessage = `-- name: InsertMessage :exec
 INSERT INTO messages (owner_id, local_id, peer_type, peer_id, from_id, message, out, random_id, peer_local_id,
                       fanout_id, action_type, action_user_id, file_id, sticker_document_id, reply_to_msg_id,
                       fwd_from_id, fwd_date, fwd_channel_id, fwd_channel_post,
-                      fwd_post_author, reply_to_trusted, ttl_period, entities)
+                      fwd_post_author, reply_to_trusted, ttl_period, entities, grouped_id)
 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22,
-        NULLIF($23::text, '')::jsonb)
+        NULLIF($23::text, '')::jsonb, $24::bigint)
 `
 
 type InsertMessageParams struct {
@@ -1098,6 +1098,7 @@ type InsertMessageParams struct {
 	ReplyToTrusted    bool
 	TtlPeriod         int32
 	Entities          string
+	GroupedID         *int64
 }
 
 func (q *Queries) InsertMessage(ctx context.Context, arg InsertMessageParams) error {
@@ -1125,6 +1126,7 @@ func (q *Queries) InsertMessage(ctx context.Context, arg InsertMessageParams) er
 		arg.ReplyToTrusted,
 		arg.TtlPeriod,
 		arg.Entities,
+		arg.GroupedID,
 	)
 	return err
 }
