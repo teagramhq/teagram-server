@@ -89,7 +89,7 @@ func (s *Store) SweepExpiredMessageCopies(ctx context.Context, batchSize int) (i
 	if err = s.lockPollsForDeletedMessageCopies(ctx, qtx, refs); err != nil {
 		return 0, false, err
 	}
-	if err = lockMessageCopiesForSearchPostings(ctx, qtx, refs); err != nil {
+	if err = s.lockMessageCopiesForSearchPostings(ctx, qtx, refs); err != nil {
 		return 0, false, err
 	}
 

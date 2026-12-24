@@ -990,7 +990,7 @@ func (s *Store) EditMessageWithEntities(ctx context.Context, ownerID, localID in
 	}
 	peerID = pre.PeerID
 	if PeerType(pre.PeerType) == PeerTypeChat {
-		if newPts, err = editChatMessage(ctx, tx, qtx, pre, text, entityData, entities); err != nil {
+		if newPts, err = s.editChatMessage(ctx, tx, qtx, pre, text, entityData, entities); err != nil {
 			return 0, 0, err
 		}
 		if err = tx.Commit(ctx); err != nil {
@@ -1029,7 +1029,7 @@ func (s *Store) EditMessageWithEntities(ctx context.Context, ownerID, localID in
 	if mirrored {
 		refs = append(refs, messageCopyRef{ownerID: peerID, localID: msg.PeerLocalID})
 	}
-	if err = lockMessageCopiesForSearchPostings(ctx, qtx, refs); err != nil {
+	if err = s.lockMessageCopiesForSearchPostings(ctx, qtx, refs); err != nil {
 		return 0, 0, err
 	}
 	if err = qtx.SetEditedTextWithEntities(ctx, db.SetEditedTextWithEntitiesParams{OwnerID: ownerID, LocalID: localID, Message: text, Entities: entityData}); err != nil {
@@ -1163,7 +1163,12 @@ type messageDeleteDialog struct {
 // set in the helper's stable bucket order. The initializer uses the same
 // message-row-before-bucket order for each chunk, so a writer never holds a
 // bucket while waiting for a row the initializer has locked.
-func lockMessageCopiesForSearchPostings(ctx context.Context, qtx Querier, refs []messageCopyRef) error {
+func (s *Store) lockMessageCopiesForSearchPostings(ctx context.Context, qtx Querier, refs []messageCopyRef) error {
+	// SQLite has one writer and no row or bucket locks, and its ID pairing
+	// scans one array per element of the other.
+	if s.isSQLite() {
+		return nil
+	}
 	if len(refs) == 0 {
 		return nil
 	}
@@ -1246,8 +1251,8 @@ func lockMessageSearchPostingBucketsForOwners(ctx context.Context, qtx Querier, 
 }
 
 // lockPollsForDeletedMessageCopies locks every canonical poll referenced by
-// the message rows a delete batch will update. The IDs are sorted before taking
-// row locks so concurrent batches with different message orders share one lock
+// the message rows a delete batch will update. One query locks them in id order
+// so concurrent batches with different message orders share one lock
 // order, and callers must already hold the complete owner-lock set.
 func (s *Store) lockPollsForDeletedMessageCopies(ctx context.Context, qtx Querier, refs []messageCopyRef) error {
 	if len(refs) == 0 {
@@ -1276,16 +1281,14 @@ func (s *Store) lockPollsForDeletedMessageCopies(ctx context.Context, qtx Querie
 		}
 		pollIDs = append(pollIDs, ids...)
 	}
+	if len(pollIDs) == 0 {
+		return nil
+	}
 	slices.Sort(pollIDs)
-	pollIDs = slices.Compact(pollIDs)
-	for _, pollID := range pollIDs {
-		if _, err := qtx.PollByIDForUpdate(ctx, pollID); errors.Is(err, pgx.ErrNoRows) {
-			// A concurrent final-copy cleanup may have removed the poll after the
-			// reference query. The corresponding trigger then has no row to lock.
-			continue
-		} else if err != nil {
-			return fmt.Errorf("lock poll %d for delete batch: %w", pollID, err)
-		}
+	// A poll a concurrent final-copy cleanup removed after the reference query
+	// returns no row, and the corresponding trigger then has none to lock.
+	if _, err := qtx.PollsByIDsForUpdate(ctx, slices.Compact(pollIDs)); err != nil {
+		return fmt.Errorf("lock polls for delete batch: %w", err)
 	}
 	return nil
 }
@@ -1302,7 +1305,7 @@ func (s *Store) lockPollsForDeletedMessageCopies(ctx context.Context, qtx Querie
 // as the chats row lock here. Leaving the chats row out is what lets
 // DeleteMessages accept a batch spanning several chats without breaking the
 // one-chats-row-per-transaction rule.
-func editChatMessage(ctx context.Context, tx Tx, qtx Querier, pre db.Message, text, entityData string, entities []PollDescriptionEntity) (int, error) {
+func (s *Store) editChatMessage(ctx context.Context, tx Tx, qtx Querier, pre db.Message, text, entityData string, entities []PollDescriptionEntity) (int, error) {
 	copies, err := chatCopies(ctx, qtx, pre)
 	if err != nil {
 		return 0, err
@@ -1349,7 +1352,7 @@ func editChatMessage(ctx context.Context, tx Tx, qtx Querier, pre db.Message, te
 			refs = append(refs, messageCopyRef{ownerID: c.OwnerID, localID: c.LocalID})
 		}
 	}
-	if err = lockMessageCopiesForSearchPostings(ctx, qtx, refs); err != nil {
+	if err = s.lockMessageCopiesForSearchPostings(ctx, qtx, refs); err != nil {
 		return 0, err
 	}
 
@@ -1484,7 +1487,7 @@ func (s *Store) DeleteHistoryBatch(
 	if err = s.lockPollsForDeletedMessageCopies(ctx, qtx, pollRefs); err != nil {
 		return DeleteHistoryResult{}, err
 	}
-	if err = lockMessageCopiesForSearchPostings(ctx, qtx, pollRefs); err != nil {
+	if err = s.lockMessageCopiesForSearchPostings(ctx, qtx, pollRefs); err != nil {
 		return DeleteHistoryResult{}, err
 	}
 
@@ -1830,7 +1833,7 @@ func (s *Store) deleteMessagesWithReceipt(
 	if err = s.lockPollsForDeletedMessageCopies(ctx, qtx, pollRefs); err != nil {
 		return nil, err
 	}
-	if err = lockMessageCopiesForSearchPostings(ctx, qtx, pollRefs); err != nil {
+	if err = s.lockMessageCopiesForSearchPostings(ctx, qtx, pollRefs); err != nil {
 		return nil, err
 	}
 

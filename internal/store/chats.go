@@ -173,7 +173,7 @@ func (s *Store) CreateChat(ctx context.Context, creatorID int64, title string, m
 	}
 	// Lock only block-eligible accounts, in user ID order. A tombstone
 	// either wins before this read or waits for the membership commit.
-	members, err = qtx.LockChatCreationUsers(ctx, filtered)
+	members, err = qtx.LockLiveUsers(ctx, filtered)
 	if err != nil {
 		return Chat{}, fmt.Errorf("lock initial chat members: %w", err)
 	}
@@ -821,7 +821,7 @@ func (s *Store) DeleteChat(ctx context.Context, chatID, callerID int64) (ChatDel
 	// Lock the complete existing copy set before removeParticipant can fan out
 	// service messages or the deletion loop reaches individual copies. This
 	// keeps DeleteChat in the initializer's message-row-before-bucket order.
-	if err := lockMessageCopiesForSearchPostings(ctx, qtx, refs); err != nil {
+	if err := s.lockMessageCopiesForSearchPostings(ctx, qtx, refs); err != nil {
 		return ChatDeletion{}, err
 	}
 

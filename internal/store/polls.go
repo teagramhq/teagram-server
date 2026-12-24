@@ -868,7 +868,7 @@ func (s *Store) ClosePollWithUpdates(ctx context.Context, callerID int64, ref Po
 			for _, messageCopy := range copies {
 				postingRefs = append(postingRefs, messageCopyRef{ownerID: messageCopy.OwnerID, localID: messageCopy.LocalID})
 			}
-			if err = lockMessageCopiesForSearchPostings(ctx, qtx, postingRefs); err != nil {
+			if err = s.lockMessageCopiesForSearchPostings(ctx, qtx, postingRefs); err != nil {
 				return false, nil, err
 			}
 			for _, messageCopy := range copies {

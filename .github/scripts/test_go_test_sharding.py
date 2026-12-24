@@ -160,7 +160,7 @@ func {test_name}(t *testing.T) {{
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(
             result.stdout.split(),
-            ["test", "-race", "-count=1", "m/internal/store", "m/internal/store/dbsqlite"],
+            ["test", "-race", "-count=1", "-timeout", "20m", "m/internal/store", "m/internal/store/dbsqlite"],
         )
         # The excluded package must stay covered by the shard matrix.
         workflow = (REPO_ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")

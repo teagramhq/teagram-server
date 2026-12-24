@@ -299,6 +299,9 @@ func (s *Store) SetLastSeenPrivacy(ctx context.Context, ownerID int64, rule Last
 		return err
 	}
 	qtx := s.queriesForTx(tx)
+	if err := requireLiveUsers(ctx, qtx, ErrUserDeleted, ownerID); err != nil {
+		return err
+	}
 	oldRule, _, err := getLastSeenPrivacy(ctx, qtx, ownerID)
 	if err != nil {
 		return err

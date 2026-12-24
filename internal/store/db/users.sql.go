@@ -411,17 +411,17 @@ func (q *Queries) LiveUserIDs(ctx context.Context, ids []int64) ([]int64, error)
 	return items, nil
 }
 
-const lockChatCreationUsers = `-- name: LockChatCreationUsers :many
+const lockLiveUsers = `-- name: LockLiveUsers :many
 SELECT id FROM users
 WHERE id = ANY($1::bigint[]) AND deleted_at IS NULL
 ORDER BY id
 FOR SHARE
 `
 
-// Initial membership has no owner locks. Hold the selected rows until the
-// participants commit so a concurrent tombstone cannot overtake the insert.
-func (q *Queries) LockChatCreationUsers(ctx context.Context, ids []int64) ([]int64, error) {
-	rows, err := q.db.Query(ctx, lockChatCreationUsers, ids)
+// Initial membership and key binding take no owner lock. Hold the selected rows
+// until the write commits so a concurrent tombstone cannot overtake it.
+func (q *Queries) LockLiveUsers(ctx context.Context, ids []int64) ([]int64, error) {
+	rows, err := q.db.Query(ctx, lockLiveUsers, ids)
 	if err != nil {
 		return nil, err
 	}
@@ -648,7 +648,7 @@ func (q *Queries) TouchAccountActivity(ctx context.Context, userID int64) (int64
 }
 
 const updateUserAbout = `-- name: UpdateUserAbout :execrows
-UPDATE users SET about = $1 WHERE id = $2
+UPDATE users SET about = $1 WHERE id = $2 AND deleted_at IS NULL
 `
 
 type UpdateUserAboutParams struct {
@@ -668,7 +668,7 @@ const updateUserProfile = `-- name: UpdateUserProfile :execrows
 UPDATE users
 SET first_name = COALESCE($1, first_name),
     last_name = COALESCE($2, last_name)
-WHERE id = $3
+WHERE id = $3 AND deleted_at IS NULL
 `
 
 type UpdateUserProfileParams struct {

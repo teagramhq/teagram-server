@@ -50,6 +50,9 @@ func (s *Store) BlockUser(ctx context.Context, blockerID, blockedID int64) (chan
 		return false, err
 	}
 	qtx := s.queriesForTx(tx)
+	if err := requireLiveUsers(ctx, qtx, ErrUserDeleted, blockerID); err != nil {
+		return false, err
+	}
 	inputsByViewer, err := lastSeenPrivacyInputsForViewers(ctx, qtx, blockerID, []int64{blockedID})
 	if err != nil {
 		return false, fmt.Errorf("evaluate status access before blocking user: %w", err)
