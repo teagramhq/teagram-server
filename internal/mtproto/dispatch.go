@@ -120,6 +120,8 @@ type Request struct {
 	contentRPCAdmitted bool
 	// selfRevocation is captured before a revocation handler consumes its body.
 	selfRevocation bool
+	// offServeLoop marks a request running beside the serve loop.
+	offServeLoop bool
 	// signedInUserID is the user this request signed in, 0 if it signed none in.
 	signedInUserID int64
 	// sessionCreatedBarrier keeps pushes queued until an accepted layer
@@ -468,8 +470,9 @@ func requestBindsAuthorizationAtMessage(body *bin.Buffer, authorizationID, messa
 
 // authorizationChange is one request that can change the authorization.
 type authorizationChange struct {
-	msgID int64
-	after int64 // the invokeAfterMsg dependency, 0 when there is none
+	msgID   int64
+	after   int64 // the invokeAfterMsg dependency, 0 when there is none
+	running bool  // taken up by dispatch, so no longer bound by the msg_id window
 }
 
 // walkAuthorizationChanges visits every request in body that can change the

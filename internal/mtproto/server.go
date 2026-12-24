@@ -1993,13 +1993,18 @@ func (s *Server) serveConnModeWithDiagnostics(readCtx, requestCtx context.Contex
 		// The peer reader also receives frames while the serve loop is idle.
 		// Those can resync an unbound key. A frame queued behind an earlier
 		// request must not run as unbound even if logout suppressed its ACK.
-		// When the preceding request removed the user, as a logOut or a staged
-		// password login does, its answer's write time is the boundary; a
-		// read-ahead frame can arrive before this loop starts its next read.
-		frameReceivedBeforeAnswer := conn.frameReceivedAt.Before(readStarted)
-		if userRemovedAt := conn.lastUserRemovedResultAt.Load(); userRemovedAt != 0 {
-			frameReceivedBeforeAnswer = conn.frameReceivedAt.UnixNano() < userRemovedAt
+		// The write of the answer ahead of it is the boundary, not this loop's
+		// read: a read-ahead frame can arrive between the two. When that request
+		// removed the user, as a logOut or a staged password login does, its own
+		// answer is the boundary. With nothing answered yet, the read is.
+		boundary := readStarted.UnixNano()
+		if repliedAt := conn.serveReplyAt.Load(); repliedAt != 0 {
+			boundary = repliedAt
 		}
+		if userRemovedAt := conn.lastUserRemovedResultAt.Load(); userRemovedAt != 0 {
+			boundary = userRemovedAt
+		}
+		frameReceivedBeforeAnswer := conn.frameReceivedAt.UnixNano() < boundary
 		if frameReceivedBeforeAnswer && registeredUser != 0 && resolved.userID == 0 &&
 			conn.CipherAuthKeyID() == AuthKeyIDInt64(authKeyID) {
 			attrs := connectionIDLogAttrs(closeDiagnostics)

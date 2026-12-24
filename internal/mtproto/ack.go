@@ -397,6 +397,10 @@ type frameHold struct {
 	// too deeply to list its changes. Guarded by writeMu.
 	kept     bool
 	released atomic.Bool // read by the peer reader, which must not take writeMu
+	// lapses is the newest pending msg_id while no pending change runs, else 0.
+	// Once it is too old to execute, so are the others. Read by the peer reader.
+	lapses        atomic.Int64
+	oldestMsgTime func() time.Time
 }
 
 // active returns h while it still holds acknowledgements, else nil.
@@ -404,19 +408,36 @@ func (h *frameHold) active() *frameHold {
 	if h == nil || h.released.Load() {
 		return nil
 	}
+	if msgID := h.lapses.Load(); msgID != 0 && msgIDTime(msgID).Before(h.oldestMsgTime()) {
+		return nil
+	}
 	return h
+}
+
+// updateLapseLocked publishes lapses after pending or kept changed.
+func (h *frameHold) updateLapseLocked() {
+	var newest int64
+	for _, change := range h.pending {
+		if h.kept || change.running {
+			newest = 0
+			break
+		}
+		newest = max(newest, change.msgID)
+	}
+	h.lapses.Store(newest)
 }
 
 // holdFrameAcks returns the hold of an admitted frame, nil when nothing in it
 // can change the authorization. It classifies under writeMu so that no answer
 // falls between reading the answered requests and publishing the hold.
-func (c *Conn) holdFrameAcks(req *Request, allowReCaptcha bool, oldest time.Time) *frameHold {
+func (c *Conn) holdFrameAcks(req *Request, allowReCaptcha bool, oldestMsgTime func() time.Time) *frameHold {
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
-	hold := &frameHold{session: c.sessionID}
+	hold := &frameHold{session: c.sessionID, oldestMsgTime: oldestMsgTime}
 	hold.kept = walkAuthorizationChanges(req.Buf, c.AuthKeyID(), req.MsgID, 0, allowReCaptcha, c.signUpClosed,
-		req.KeyKind, oldest, c.rpcReplay.answeredIn(c.authKey.IntID(), c.sessionID),
+		req.KeyKind, oldestMsgTime(), c.rpcReplay.answeredIn(c.authKey.IntID(), c.sessionID),
 		func(change authorizationChange) { hold.pending = append(hold.pending, change) })
+	hold.updateLapseLocked()
 	if !hold.kept && len(hold.pending) == 0 {
 		hold = nil
 	}
@@ -424,13 +445,31 @@ func (c *Conn) holdFrameAcks(req *Request, allowReCaptcha bool, oldest time.Time
 	return hold
 }
 
-// releaseRefusedLocked applies one request's outcome to the admitted frame's
-// hold; an empty result means it was refused without an rpc_result. A refused
-// request changes nothing, and neither does one waiting on a request that
-// failed. writeMu must be held.
-func (c *Conn) releaseRefusedLocked(session, msgID int64, result RPCResultClass) {
+// startHeldChange keeps the hold past the msg_id window once dispatch takes up
+// a change it holds for.
+func (c *Conn) startHeldChange(req *Request) {
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
 	hold := c.frameHold
-	if hold.active() == nil || hold.session != session {
+	if hold == nil || hold.session != req.SessionID {
+		return
+	}
+	for i := range hold.pending {
+		if hold.pending[i].msgID == req.MsgID {
+			hold.pending[i].running = true
+		}
+	}
+	hold.updateLapseLocked()
+}
+
+// settleHeldLocked applies one request's outcome to the admitted frame's hold.
+// An empty result means the request changed no authorization without having
+// failed: it got no rpc_result, or one that binds nothing. A refused request
+// changes nothing either, nor does one waiting on a request that failed.
+// writeMu must be held.
+func (c *Conn) settleHeldLocked(session, msgID int64, result RPCResultClass) {
+	hold := c.frameHold
+	if hold == nil || hold.released.Load() || hold.session != session {
 		return
 	}
 	failed := result != "" && result != RPCResultSuccess
@@ -451,6 +490,7 @@ func (c *Conn) releaseRefusedLocked(session, msgID int64, result RPCResultClass)
 			return false
 		}
 	})
+	hold.updateLapseLocked()
 	if hold.kept || len(hold.pending) != 0 {
 		return
 	}
@@ -462,7 +502,7 @@ func (c *Conn) releaseRefusedLocked(session, msgID int64, result RPCResultClass)
 func (c *Conn) releaseUnanswered(req *Request) {
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
-	c.releaseRefusedLocked(req.SessionID, req.MsgID, "")
+	c.settleHeldLocked(req.SessionID, req.MsgID, "")
 }
 
 // signalAnswer wakes the peer reader without waiting for it.

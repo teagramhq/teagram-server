@@ -852,3 +852,99 @@ func TestFrameAroundPasswordNeededAnswer(t *testing.T) {
 		})
 	}
 }
+
+// blockedTouchStore holds the serve loop between a reply and its next read.
+type blockedTouchStore struct {
+	*logoutReadAheadAckStore
+
+	release chan struct{}
+}
+
+func (s *blockedTouchStore) Touch(context.Context, [8]byte) error {
+	<-s.release
+	return nil
+}
+
+// Another connection can remove the key's user while the serve loop is still
+// finishing an answered request. A frame received after that answer was written
+// is dispatched with no user; one received before it was queued behind it.
+func TestFrameBoundaryIsTheSerialReplyWrite(t *testing.T) {
+	t.Parallel()
+	for _, tt := range []struct {
+		name        string
+		first       bin.Encoder
+		beforeReply bool // the frame arrives while the first request still runs
+		ackBetween  bool // a msgs_ack, which gets no answer, arrives first
+		wantClosed  bool
+	}{
+		{name: "after an rpc_result", first: &tg.HelpGetConfigRequest{}},
+		{name: "after an rpc_result and a msgs_ack", first: &tg.HelpGetConfigRequest{}, ackBetween: true},
+		{name: "after a pong", first: &mt.PingRequest{PingID: 1}},
+		{name: "before the rpc_result", first: &tg.HelpGetConfigRequest{}, beforeReply: true, wantClosed: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				const firstID, ackID, nextID = 1 << 32, 2 << 32, 3 << 32
+				store := &blockedTouchStore{
+					logoutReadAheadAckStore: &logoutReadAheadAckStore{key: ackTestKey()},
+					release:                 make(chan struct{}),
+				}
+				store.user.Store(7)
+				reply := make(chan struct{})
+				if !tt.beforeReply {
+					close(reply)
+				}
+				var nextCalls atomic.Int32
+				var nextUser atomic.Int64
+				s := serveStoreHoldRelease(t, store.key, store, HandlerFunc(func(c *Conn, req *Request) error {
+					switch req.MsgID {
+					case firstID:
+						<-reply
+					case nextID:
+						nextCalls.Add(1)
+						nextUser.Store(req.UserID)
+					}
+					return c.SendResult(req, &tg.BoolTrue{})
+				}))
+
+				s.send(firstID, tt.first)
+				time.Sleep(time.Nanosecond)
+				if tt.ackBetween {
+					s.send(ackID, &mt.MsgsAck{MsgIDs: []int64{1}})
+				}
+				// Another connection unbinds the key; no eviction reaches this one.
+				store.user.Store(0)
+				s.send(nextID, &tg.HelpGetConfigRequest{})
+				time.Sleep(time.Nanosecond)
+				if tt.beforeReply {
+					close(reply)
+					synctest.Wait()
+				}
+				close(store.release)
+				synctest.Wait()
+
+				if got := s.wire.closed.Load(); got != tt.wantClosed {
+					t.Errorf("socket closed = %t, want %t", got, tt.wantClosed)
+				}
+				close(s.wire.in)
+				err := <-s.served
+				if tt.wantClosed {
+					if err != nil {
+						t.Errorf("serve = %v, want a silent close", err)
+					}
+					if got := nextCalls.Load(); got != 0 {
+						t.Errorf("queued frame ran %d times, want 0", got)
+					}
+					return
+				}
+				if !isClientCloseError(err) {
+					t.Errorf("serve = %v, want clean EOF", err)
+				}
+				if got, user := nextCalls.Load(), nextUser.Load(); got != 1 || user != 0 {
+					t.Errorf("next frame calls/user = %d/%d, want 1/0", got, user)
+				}
+			})
+		})
+	}
+}

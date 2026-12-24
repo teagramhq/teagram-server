@@ -192,6 +192,7 @@ func concurrentRPCMethodName(req *Request) string {
 }
 
 func (s *Server) runConcurrentRPC(c *Conn, req *Request, handler Handler, release func()) {
+	req.offServeLoop = true
 	err := s.handleWithHandler(c, req, handler)
 	if req.contextCanceled || errors.Is(err, errServerDraining) || errors.Is(err, errPeerDisconnected) {
 		err = nil

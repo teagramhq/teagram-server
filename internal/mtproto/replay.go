@@ -520,7 +520,7 @@ func (c *Conn) admitContentRPC(req *Request) (bool, error) {
 				return false, fmt.Errorf("re-encode duplicate result for declared layer %d: %w", layer, sendErr)
 			}
 		}
-		sendErr = c.sendLocked(writeCtx, proto.MessageServerResponse, &bin.Buffer{Buf: slices.Clone(wire)})
+		sendErr = c.sendLockedWithWriteTime(writeCtx, proto.MessageServerResponse, &bin.Buffer{Buf: slices.Clone(wire)}, c.replyStamp(req))
 	case rpcReplayTooLow:
 		b, err := encodeBadMsgTooLow(req)
 		if err != nil {
@@ -528,7 +528,7 @@ func (c *Conn) admitContentRPC(req *Request) (bool, error) {
 			return false, err
 		}
 		c.answeredLocked(req.MsgID)
-		sendErr = c.sendLocked(writeCtx, proto.MessageServerResponse, &b)
+		sendErr = c.sendLockedWithWriteTime(writeCtx, proto.MessageServerResponse, &b, c.replyStamp(req))
 	case rpcReplayRateLimited:
 		wait := c.rpcReplay.retryAfter(time.Now())
 		seconds := int((wait + time.Second - 1) / time.Second)

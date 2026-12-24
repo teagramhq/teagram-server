@@ -75,7 +75,13 @@ func (r *peerFrameReader) run() {
 	var receiving <-chan peerFrameResult
 	// Receipts wait on the frame the serve loop has taken, or on a queued one.
 	var loopHold *frameHold
-	queueHold := false
+	// Recheck the queued frames unless the taken one still holds them: a request
+	// may have been answered, or have grown too old to execute.
+	recheck := func() {
+		if loopHold = loopHold.active(); loopHold == nil {
+			r.resumeHeldAcks(queue)
+		}
+	}
 	enabled, requested, ended := false, false, false
 	for {
 		if receiving == nil && !ended && (enabled || requested) && len(queue) < peerQueueFrames && buffered < peerQueueBytes {
@@ -125,19 +131,15 @@ func (r *peerFrameReader) run() {
 				<-receiving
 			}
 			return
-		case hold := <-r.prefetchMode:
+		case loopHold = <-r.prefetchMode:
 			enabled = true
 			// Every request in it may already have been refused.
-			if loopHold = hold.active(); loopHold == nil {
-				queueHold = r.resumeHeldAcks(queue)
-			}
+			recheck()
 		case <-r.conn.answerSignal:
 			// A concurrent answer can end a queued frame's wait, or refuse what
 			// the taken frame held for, while no frame is due to arrive or be
 			// admitted.
-			if loopHold = loopHold.active(); loopHold == nil {
-				queueHold = r.resumeHeldAcks(queue)
-			}
+			recheck()
 		case <-r.demand:
 			requested = true
 		case result := <-receiving:
@@ -148,9 +150,7 @@ func (r *peerFrameReader) run() {
 			r.adoptReceipts(result.ackAdmission, queue)
 			queue = append(queue, result)
 			buffered += result.frame.Len()
-			if loopHold == nil && !queueHold {
-				queueHold = r.resumeHeldAcks(queue)
-			}
+			recheck()
 		case output <- first:
 			r.taken = first.ackAdmission
 			// The hold leaves the queue with its frame: no answer may lift it
@@ -167,9 +167,9 @@ func (r *peerFrameReader) run() {
 }
 
 // A receive can overlap admission. Recheck frames classified under another
-// session, and held ones, whose wait an answer may have ended. Stop at the
-// first switch or unresolved authorization change. The reader keeps later
-// arrivals on hold until that frame is resolved.
+// session, and held ones, whose wait may have ended. Stop at the first switch
+// or unresolved authorization change, and report whether one keeps later frames
+// on hold.
 func (r *peerFrameReader) resumeHeldAcks(queue []peerFrameResult) bool {
 	binding := r.conn.ackBinding.Load()
 	var ready []queuedAck

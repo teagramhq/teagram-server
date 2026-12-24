@@ -22,6 +22,7 @@ import (
 	"github.com/gotd/td/mt"
 	"github.com/gotd/td/mtproto"
 	"github.com/gotd/td/proto"
+	"github.com/gotd/td/tg"
 	"github.com/gotd/td/tgerr"
 	"github.com/gotd/td/transport"
 
@@ -270,6 +271,9 @@ type Conn struct {
 	// that took the key's user away: a self-revocation or a staged password
 	// login. Other RPC results cannot move this boundary.
 	lastUserRemovedResultAt atomic.Int64
+	// serveReplyAt is the write time of the latest answer the serve loop gave. A
+	// frame received before it waited behind the request it answers.
+	serveReplyAt atomic.Int64
 
 	// pendingAcks holds the client content messages still owed an
 	// acknowledgement, with their RPC constructor for failure diagnostics, and
@@ -1309,12 +1313,13 @@ func (c *Conn) RPCDependencyOutcome(session, dependency, current int64) (found, 
 // The encrypt+write and the session-state reads it depends on are serialized by
 // writeMu so reply and Push writes never interleave on one socket.
 func (c *Conn) send(ctx context.Context, t proto.MessageType, message bin.Encoder) error {
-	return c.sendAnswer(ctx, t, message, 0)
+	return c.sendAnswer(ctx, t, message, 0, nil)
 }
 
 // sendAnswer is send for a response to the client message answered, which the
-// response acknowledges; 0 answers nothing.
-func (c *Conn) sendAnswer(ctx context.Context, t proto.MessageType, message bin.Encoder, answered int64) error {
+// response acknowledges; 0 answers nothing. onWrite, when set, gets the write
+// time.
+func (c *Conn) sendAnswer(ctx context.Context, t proto.MessageType, message bin.Encoder, answered int64, onWrite func(time.Time)) error {
 	ctx, cancel := c.boundedWriteContext(ctx)
 	defer cancel()
 
@@ -1328,7 +1333,16 @@ func (c *Conn) sendAnswer(ctx context.Context, t proto.MessageType, message bin.
 	if answered != 0 {
 		c.answeredLocked(answered)
 	}
-	return c.sendLocked(ctx, t, &b)
+	return c.sendLockedWithWriteTime(ctx, t, &b, onWrite)
+}
+
+// replyStamp records the write of an answer the serve loop gives req. It is nil
+// for one written off the loop, which no frame waits behind.
+func (c *Conn) replyStamp(req *Request) func(time.Time) {
+	if req.offServeLoop {
+		return nil
+	}
+	return func(writtenAt time.Time) { c.serveReplyAt.Store(writtenAt.UnixNano()) }
 }
 
 // sendLocked encrypts an already-encoded body under the session key and writes
@@ -2034,6 +2048,9 @@ func (c *Conn) sendResult(req *Request, msg bin.Encoder, onSuccess func()) error
 				if removedUser {
 					c.lastUserRemovedResultAt.CompareAndSwap(0, writtenAt.UnixNano())
 				}
+				if stamp := c.replyStamp(req); stamp != nil {
+					stamp(writtenAt)
+				}
 			})
 			if sendErr != nil {
 				req.rpcResult = RPCResultTransportFailure
@@ -2052,7 +2069,11 @@ func (c *Conn) sendResult(req *Request, msg bin.Encoder, onSuccess func()) error
 				failed:      req.rpcResult != RPCResultSuccess,
 			})
 			c.recordRPCOutcome(req.MsgID, req.SessionID, req.rpcResult == RPCResultSuccess)
-			c.releaseRefusedLocked(req.SessionID, req.MsgID, req.rpcResult)
+			held := req.rpcResult
+			if _, ok := source.(*tg.AuthAuthorizationSignUpRequired); ok && held == RPCResultSuccess {
+				held = "" // the sign-in bound no user to the key
+			}
+			c.settleHeldLocked(req.SessionID, req.MsgID, held)
 			c.signalAnswer()
 			if onSuccess != nil {
 				onSuccess()
@@ -2117,7 +2138,7 @@ func (c *Conn) sendPong(req *Request, pingID int64) error {
 	if err := c.sendAnswer(context.WithoutCancel(req.Ctx), proto.MessageServerResponse, &mt.Pong{
 		MsgID:  req.MsgID,
 		PingID: pingID,
-	}, req.MsgID); err != nil {
+	}, req.MsgID, c.replyStamp(req)); err != nil {
 		return fmt.Errorf("send pong: %w", err)
 	}
 	return nil
@@ -2134,7 +2155,7 @@ func (c *Conn) sendEternalSalt(req *Request) error {
 			ValidUntil: math.MaxInt32,
 			Salt:       10,
 		}},
-	}, req.MsgID); err != nil {
+	}, req.MsgID, c.replyStamp(req)); err != nil {
 		return fmt.Errorf("send future salts: %w", err)
 	}
 	return nil
@@ -2160,7 +2181,7 @@ func (c *Conn) sendMsgsStateInfo(req *Request, msgIDs []int64) error {
 	if err := c.sendAnswer(context.WithoutCancel(req.Ctx), proto.MessageServerResponse, &mt.MsgsStateInfo{
 		ReqMsgID: req.MsgID,
 		Info:     info,
-	}, req.MsgID); err != nil {
+	}, req.MsgID, c.replyStamp(req)); err != nil {
 		return fmt.Errorf("send msgs_state_info: %w", err)
 	}
 	return nil
@@ -2170,11 +2191,11 @@ func (c *Conn) sendMsgsStateInfo(req *Request, msgIDs []int64) error {
 // Its envelope msg_id comes from the server clock, which lets a client correct
 // its own clock from it.
 func (c *Conn) sendBadMsgNotification(req *Request, code int) error {
-	if err := c.send(context.WithoutCancel(req.Ctx), proto.MessageServerResponse, &mt.BadMsgNotification{
+	if err := c.sendAnswer(context.WithoutCancel(req.Ctx), proto.MessageServerResponse, &mt.BadMsgNotification{
 		BadMsgID:    req.MsgID,
 		BadMsgSeqno: req.seqNo,
 		ErrorCode:   code,
-	}); err != nil {
+	}, 0, c.replyStamp(req)); err != nil {
 		return fmt.Errorf("send bad_msg_notification: %w", err)
 	}
 	return nil

@@ -309,8 +309,9 @@ func TestConcurrentDependencyFailureReleasesHeldAcks(t *testing.T) {
 }
 
 // A container holds later ACKs only while one of its entries can still change
-// the authorization. A refused entry no longer can; one that succeeded, asked
-// for the password or failed with an unknown outcome still may have.
+// the authorization. A refused entry no longer can, nor can a sign-in answered
+// with signUpRequired; one that succeeded otherwise, asked for the password or
+// failed with an unknown outcome still may have.
 func TestRefusedContainerEntryReleasesHeldAcks(t *testing.T) {
 	t.Parallel()
 	signIn := &tg.AuthSignInRequest{}
@@ -318,12 +319,14 @@ func TestRefusedContainerEntryReleasesHeldAcks(t *testing.T) {
 	for _, test := range []struct {
 		name    string
 		answer  *tgerr.Error // nil answers the sign-in with a result
+		result  bin.Encoder  // nil answers boolTrue
 		second  bin.Encoder
 		wantAck bool
 	}{
 		{name: "refused", answer: invalid, second: &tg.HelpGetConfigRequest{}, wantAck: true},
 		{name: "rate limited", answer: tgerr.New(420, "FLOOD_WAIT_30"), second: &tg.HelpGetConfigRequest{}, wantAck: true},
 		{name: "succeeded", second: &tg.HelpGetConfigRequest{}},
+		{name: "sign up required", result: &tg.AuthAuthorizationSignUpRequired{}, second: &tg.HelpGetConfigRequest{}, wantAck: true},
 		{name: "password required", answer: tgerr.New(401, "SESSION_PASSWORD_NEEDED"), second: &tg.HelpGetConfigRequest{}},
 		{name: "internal error", answer: tgerr.New(500, "INTERNAL"), second: &tg.HelpGetConfigRequest{}},
 		{name: "refused before another change", answer: invalid, second: &tg.AuthLogOutRequest{}},
@@ -338,6 +341,9 @@ func TestRefusedContainerEntryReleasesHeldAcks(t *testing.T) {
 					case signInID:
 						if test.answer != nil {
 							return c.SendErr(req, test.answer)
+						}
+						if test.result != nil {
+							return c.SendResult(req, test.result)
 						}
 					case secondID:
 						<-second
@@ -404,6 +410,94 @@ func TestExpiredContainerEntryReleasesHeldAcks(t *testing.T) {
 			t.Errorf("signIn ran %d times, want 0", got)
 		}
 	})
+}
+
+// An authorization change that grows too old to execute holds nothing from
+// then on: the next arrival is acknowledged though nothing has been refused yet.
+// One already running keeps its hold.
+func TestExpiredAuthorizationChangeReleasesHeldAcks(t *testing.T) {
+	t.Parallel()
+	for _, test := range []struct {
+		name string
+		// frames are sent in order; the request running through the expiry is
+		// the one blockedID names.
+		frames    func(t *testing.T, slowID, logOutID int64) []sentFrame
+		blockLog  bool // block the logOut itself instead of the slow request
+		wantAck   bool
+		wantCalls int32
+	}{
+		{
+			name: "queued frame",
+			frames: func(_ *testing.T, slowID, logOutID int64) []sentFrame {
+				return []sentFrame{{slowID, &tg.HelpGetConfigRequest{}}, {logOutID, &tg.AuthLogOutRequest{}}}
+			},
+			wantAck: true,
+		},
+		{
+			name: "later container entry",
+			frames: func(t *testing.T, slowID, logOutID int64) []sentFrame {
+				t.Helper()
+				return []sentFrame{{slowID + 4, &proto.MessageContainer{Messages: []proto.Message{
+					containerMessage(t, slowID, &tg.HelpGetConfigRequest{}),
+					containerMessage(t, logOutID, &tg.AuthLogOutRequest{}),
+				}}}}
+			},
+			wantAck: true,
+		},
+		{
+			name: "running change",
+			frames: func(_ *testing.T, _, logOutID int64) []sentFrame {
+				return []sentFrame{{logOutID, &tg.AuthLogOutRequest{}}}
+			},
+			blockLog:  true,
+			wantCalls: 1,
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				// The logOut has a second left when it arrives.
+				slowID := time.Now().Unix() << 32
+				logOutID := time.Now().Add(-msgIDMaxPast+time.Second).Unix()<<32 + 4
+				lastID := slowID + 2<<32 + 8
+				block := make(chan struct{})
+				var logOuts atomic.Int32
+				store := &logoutReadAheadAckStore{key: ackTestKey()}
+				s := serveCheckedHoldRelease(t, store.key, store, HandlerFunc(func(c *Conn, req *Request) error {
+					switch req.MsgID {
+					case logOutID:
+						logOuts.Add(1)
+						if test.blockLog {
+							<-block
+						}
+					case slowID:
+						<-block
+					}
+					return c.SendResult(req, &tg.BoolTrue{})
+				}))
+
+				for _, frame := range test.frames(t, slowID, logOutID) {
+					s.send(frame.msgID, frame.body)
+				}
+				time.Sleep(2 * time.Second)
+				s.send(lastID, &tg.HelpGetConfigRequest{})
+				if got := s.ackedAtDeadline(lastID); got != test.wantAck {
+					t.Errorf("acknowledged after the logOut expired = %t, want %t", got, test.wantAck)
+				}
+
+				close(block)
+				s.close()
+				if got := logOuts.Load(); got != test.wantCalls {
+					t.Errorf("logOut ran %d times, want %d", got, test.wantCalls)
+				}
+			})
+		})
+	}
+}
+
+type sentFrame struct {
+	msgID int64
+	body  bin.Encoder
 }
 
 // A concurrent answer must not end the hold of an authorization change that

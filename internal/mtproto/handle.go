@@ -383,7 +383,7 @@ func (s *Server) rpcHandle(ctx context.Context, c *Conn, b *bin.Buffer, userID i
 		handler = s.handler
 	}
 	if c.onFrameAdmitted != nil {
-		c.onFrameAdmitted(c.holdFrameAcks(req, handlerAllowsInvokeWithReCaptcha(handler), s.oldestExecutableMsgTime()))
+		c.onFrameAdmitted(c.holdFrameAcks(req, handlerAllowsInvokeWithReCaptcha(handler), s.oldestExecutableMsgTime))
 	}
 	if scheduled, err := s.dispatchConcurrentRPC(c, req, handler); scheduled {
 		if completeErr := req.completeSessionCreatedBarrier(c, err); completeErr != nil {
@@ -476,6 +476,10 @@ func (s *Server) handleWithHandler(c *Conn, req *Request, handler Handler) (err 
 	switch id {
 	case proto.MessageContainerTypeID, mt.MsgsAckTypeID, mt.MsgsAllInfoTypeID:
 	default:
+		// Before the time check: a change that passes it must not lapse.
+		if c != nil {
+			c.startHeldChange(req)
+		}
 		if !s.checkMsgIDTime || req.msgIDTimeChecked {
 			break
 		}
