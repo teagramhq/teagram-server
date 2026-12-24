@@ -151,8 +151,9 @@ func (r *peerFrameReader) run() {
 }
 
 // A receive can overlap admission. Recheck frames classified under another
-// session and stop at the first switch or unresolved authorization change.
-// The reader keeps later arrivals on hold until that frame is resolved.
+// session, and held ones, whose wait an answer may have ended. Stop at the
+// first switch or unresolved authorization change. The reader keeps later
+// arrivals on hold until that frame is resolved.
 func (r *peerFrameReader) resumeHeldAcks(queue []peerFrameResult) bool {
 	binding := r.conn.ackBinding.Load()
 	var ready []queuedAck
@@ -163,7 +164,7 @@ func (r *peerFrameReader) resumeHeldAcks(queue []peerFrameResult) bool {
 		if a == nil || a.missingBinding {
 			continue
 		}
-		if a.binding != binding {
+		if a.binding != binding || a.authBinding {
 			// Dispatch must see the original receipt and refuse the
 			// frame if its acknowledged identity has changed.
 			if a.acknowledged() {

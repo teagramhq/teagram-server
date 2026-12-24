@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"sync/atomic"
 	"time"
 
 	"github.com/gotd/td/bin"
@@ -185,6 +186,47 @@ type rpcReplayCache struct {
 	// resend of a forgotten request; recentlyEvicted distinguishes it from an
 	// unseen msg_id that should receive bad_msg_notification 16.
 	lowWater int64
+	// answered is shared with the ACK bindings of this scope. reset drops it
+	// with the results.
+	answered *answeredRequests
+}
+
+// answeredRequests lists the latest requests answered in one cipher key and
+// session, and which of them got an rpc_error. A copy of one is never run
+// again. It is written under writeMu and read by the peer reader, which must
+// not wait for that lock. A nil list holds nothing.
+type answeredRequests struct {
+	all, errored msgIDRing
+}
+
+func (a *answeredRequests) contains(msgID int64) bool {
+	return a != nil && a.all.contains(msgID)
+}
+
+func (a *answeredRequests) failed(msgID int64) bool {
+	return a != nil && a.errored.contains(msgID)
+}
+
+type msgIDRing struct {
+	ids  [rpcReplayMaxEntries]atomic.Int64
+	next int // guarded by writeMu
+}
+
+func (r *msgIDRing) add(msgID int64) {
+	r.ids[r.next].Store(msgID)
+	r.next = (r.next + 1) % len(r.ids)
+}
+
+func (r *msgIDRing) contains(msgID int64) bool {
+	if msgID == 0 {
+		return false
+	}
+	for i := range r.ids {
+		if r.ids[i].Load() == msgID {
+			return true
+		}
+	}
+	return false
 }
 
 type rpcReplayExpiryBatch struct {
@@ -201,6 +243,7 @@ type rpcReplayResult struct {
 	// the key.
 	userID      int64
 	removedUser bool
+	failed      bool // the result is an rpc_error
 }
 
 // answers reports whether the result may be sent again to a request from
@@ -263,13 +306,30 @@ func (r *rpcReplayCache) awaiting(authKey, session, msgID int64) bool {
 	return ok && result == nil
 }
 
+// answeredIn returns the answered requests of the scope, or nil when the cache
+// holds another one.
+func (r *rpcReplayCache) answeredIn(authKey, session int64) *answeredRequests {
+	if r.authKey != authKey || r.session != session {
+		return nil
+	}
+	if r.answered == nil {
+		r.answered = new(answeredRequests)
+	}
+	return r.answered
+}
+
 // record stores the encoded rpc_result sent for msgID. A result over the
-// per-entry cap stays unrecorded, leaving the request answered without a body.
+// per-entry cap is not stored, leaving the request answered without a body.
 func (r *rpcReplayCache) record(authKey, session, msgID int64, result rpcReplayResult) {
-	if !r.awaiting(authKey, session, msgID) || len(result.wire) > rpcReplayMaxEntryBytes {
+	if !r.awaiting(authKey, session, msgID) {
 		return
 	}
-	if len(result.wire) == 0 {
+	answered := r.answeredIn(authKey, session)
+	answered.all.add(msgID)
+	if result.failed {
+		answered.errored.add(msgID)
+	}
+	if len(result.wire) == 0 || len(result.wire) > rpcReplayMaxEntryBytes {
 		return
 	}
 	r.results[msgID] = &result

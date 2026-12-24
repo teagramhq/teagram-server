@@ -2039,16 +2039,13 @@ func (c *Conn) sendResult(req *Request, msg bin.Encoder, onSuccess func()) error
 				req.rpcResult = RPCResultSuccess
 			}
 			answeredUser := cmp.Or(req.SignedInUser(), req.UserID)
-			if b := c.ackBinding.Load(); b != nil && b.key.IntID() == authKeyID && b.session == req.SessionID &&
-				c.rpcReplay.awaiting(authKeyID, req.SessionID, req.MsgID) {
-				b.recordAnswered(req.MsgID)
-			}
 			c.rpcReplay.record(authKeyID, req.SessionID, req.MsgID, rpcReplayResult{
 				wire:        replay,
 				message:     source,
 				legacyLayer: layercompat.NeedsLegacyConstructors(layer, known),
 				userID:      answeredUser,
 				removedUser: removedUser,
+				failed:      req.rpcResult != RPCResultSuccess,
 			})
 			c.recordRPCOutcome(req.MsgID, req.SessionID, req.rpcResult == RPCResultSuccess)
 			if onSuccess != nil {

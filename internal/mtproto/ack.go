@@ -359,43 +359,28 @@ type readAheadAckBinding struct {
 	oldestMsgTime   func() time.Time
 	keys            AuthKeyStore
 	pendingLifetime time.Duration
-	// answered holds the msg_ids of the latest requests answered under this
-	// admission. Written under writeMu and read by the peer reader, which must
-	// not wait for that lock.
-	answered     [rpcReplayMaxEntries]atomic.Int64
-	answeredNext int // guarded by writeMu
+	// answered outlives this admission: registering the socket replaces the
+	// binding but not the replay cache.
+	answered *answeredRequests
 }
 
-// recordAnswered must be called with writeMu held.
-func (b *readAheadAckBinding) recordAnswered(msgID int64) {
-	b.answered[b.answeredNext].Store(msgID)
-	b.answeredNext = (b.answeredNext + 1) % len(b.answered)
-}
-
-// wasAnswered reports whether msgID already has its answer. A copy of it is
-// never run again, so it cannot change the authorization.
-func (b *readAheadAckBinding) wasAnswered(msgID int64) bool {
-	if b == nil || msgID == 0 {
-		return false
+func (b *readAheadAckBinding) answeredRequests() *answeredRequests {
+	if b == nil {
+		return nil
 	}
-	for i := range b.answered {
-		if b.answered[i].Load() == msgID {
-			return true
-		}
-	}
-	return false
+	return b.answered
 }
 
 func (b *readAheadAckBinding) matches(r AuthKeyResolution) bool {
 	return b.key == r.key && b.authorizationID == AuthKeyIDInt64(r.AuthorizationKeyID()) && b.userID == r.userID
 }
 
-// admitAckBinding reports whether the reader has a new admission to use.
-func (c *Conn) admitAckBinding(s *Server) bool {
+// admitAckBinding publishes the reader's admission unless one is current.
+func (c *Conn) admitAckBinding(s *Server) {
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
 	if c.ackBinding.Load() != nil {
-		return false
+		return
 	}
 	// The reader reclassifies queued frames under the new admission. An
 	// obsolete receipt for the same ID would mask its replacement.
@@ -406,8 +391,8 @@ func (c *Conn) admitAckBinding(s *Server) bool {
 		key: c.authKey, authorizationID: c.AuthKeyID(), userID: c.owner, session: c.sessionID,
 		keyKind: c.keyKind(), oldestMsgTime: s.oldestExecutableMsgTime,
 		keys: s.keys, pendingLifetime: s.pendingLoginLifetime,
+		answered: c.rpcReplay.answeredIn(c.authKey.IntID(), c.sessionID),
 	})
-	return true
 }
 
 // Only the reader can release these receipts, in socket order. Keep the
@@ -431,7 +416,7 @@ func (c *Conn) classifyReadAheadAcks(frame []byte, binding *readAheadAckBinding,
 		return admission
 	}
 	if requestBindsAuthorizationAtMessage(body, binding.authorizationID, msg.MessageID, 0, allowReCaptcha,
-		c.signUpClosed, binding.keyKind, binding.oldestMsgTime(), binding.wasAnswered) {
+		c.signUpClosed, binding.keyKind, binding.oldestMsgTime(), binding.answered) {
 		admission.authBinding = true
 		return admission
 	}

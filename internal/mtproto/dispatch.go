@@ -457,9 +457,9 @@ func requestBindsAuthorizationWithPolicy(body *bin.Buffer, authorizationID int64
 // keyKind is the kind of the key the frame was encrypted with; AuthKeyUnknown
 // counts every change. A msg_id older than oldest is refused unexecuted, so it
 // changes nothing; oldest is zero when msg_id time is not checked. So does one
-// that answered reports, and answered may be nil. With
+// in answered, or one waiting on a request that failed. With
 // signUpClosed the listener refuses every auth.signUp.
-func requestBindsAuthorizationAtMessage(body *bin.Buffer, authorizationID, messageID int64, depth int, allowReCaptcha, signUpClosed bool, keyKind AuthKeyKind, oldest time.Time, answered func(messageID int64) bool) bool {
+func requestBindsAuthorizationAtMessage(body *bin.Buffer, authorizationID, messageID int64, depth int, allowReCaptcha, signUpClosed bool, keyKind AuthKeyKind, oldest time.Time, answered *answeredRequests) bool {
 	if body == nil {
 		return false
 	}
@@ -493,11 +493,11 @@ func requestBindsAuthorizationAtMessage(body *bin.Buffer, authorizationID, messa
 		return false
 	default:
 		var alwaysRefused bool
-		id, alwaysRefused, err = enclosedInvokeMethodID(b, id, allowReCaptcha, messageID)
+		id, alwaysRefused, err = enclosedInvokeMethodID(b, id, allowReCaptcha, messageID, answered)
 		if err != nil || alwaysRefused || (!oldest.IsZero() && msgIDTime(messageID).Before(oldest)) {
 			return false
 		}
-		if answered != nil && answered(messageID) {
+		if answered.contains(messageID) {
 			return false
 		}
 		// An unbound temporary key can bind and nothing else here. Every other
@@ -557,7 +557,7 @@ func requestIsSelfRevocation(req *Request) bool {
 	if err != nil {
 		return false
 	}
-	id, _, err = enclosedInvokeMethodID(b, id, true, req.MsgID)
+	id, _, err = enclosedInvokeMethodID(b, id, true, req.MsgID, nil)
 	if err != nil || (req.rpcTypeIDSet && req.rpcTypeID != id) {
 		return false
 	}
@@ -954,7 +954,7 @@ func (h *invokeAfterMsgHandler) onMessage(c *Conn, req *Request) error {
 	refuseUnsupported := func(innerID uint32) error {
 		if isInvokeWrapper(innerID) {
 			var err error
-			innerID, _, err = enclosedInvokeMethodID(req.BodyBuffer(), innerID, allowReCaptcha, req.MsgID)
+			innerID, _, err = enclosedInvokeMethodID(req.BodyBuffer(), innerID, allowReCaptcha, req.MsgID, nil)
 			if err != nil {
 				return err
 			}
@@ -1086,7 +1086,7 @@ func (h *invokeAfterMsgHandler) onMessage(c *Conn, req *Request) error {
 // them, returning the leaf constructor for refusal accounting. In particular,
 // a nested folder mutation must still spend its attempt budget and repair only
 // its requester even though the wrapper form itself is unsupported.
-func enclosedInvokeMethodID(b *bin.Buffer, id uint32, allowReCaptcha bool, messageID int64) (uint32, bool, error) {
+func enclosedInvokeMethodID(b *bin.Buffer, id uint32, allowReCaptcha bool, messageID int64, answered *answeredRequests) (uint32, bool, error) {
 	obj := &peekIDObject{}
 	alwaysRefused := false
 	for isInvokeWrapper(id) {
@@ -1127,7 +1127,8 @@ func enclosedInvokeMethodID(b *bin.Buffer, id uint32, allowReCaptcha bool, messa
 		id = obj.TypeID
 		switch wrapperID {
 		case tg.InvokeAfterMsgRequestTypeID:
-			alwaysRefused = alwaysRefused || !invokeAfterMsgDependencyValid(invokeAfter.MsgID, messageID) || isInvokeWrapper(id)
+			alwaysRefused = alwaysRefused || !invokeAfterMsgDependencyValid(invokeAfter.MsgID, messageID) ||
+				answered.failed(invokeAfter.MsgID) || isInvokeWrapper(id)
 		case tg.InvokeWithReCaptchaRequestTypeID:
 			alwaysRefused = alwaysRefused || !allowReCaptcha || (id != tg.AuthSendCodeRequestTypeID && id != tg.AuthCheckPasswordRequestTypeID && id != tg.AuthSignUpRequestTypeID)
 		}
