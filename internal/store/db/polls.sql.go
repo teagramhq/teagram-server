@@ -636,3 +636,28 @@ func (q *Queries) PollVotersPage(ctx context.Context, arg PollVotersPageParams) 
 	}
 	return items, nil
 }
+
+const pollsByIDsForUpdate = `-- name: PollsByIDsForUpdate :many
+SELECT id FROM polls WHERE id = ANY($1::bigint[]) ORDER BY id FOR UPDATE
+`
+
+// Rows lock in id order, the order every batch must share.
+func (q *Queries) PollsByIDsForUpdate(ctx context.Context, ids []int64) ([]int64, error) {
+	rows, err := q.db.Query(ctx, pollsByIDsForUpdate, ids)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []int64
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		items = append(items, id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}

@@ -26,7 +26,8 @@ type SRPChallenge struct {
 
 // IssueSRPChallenge stores one challenge for the auth key and user. A fresh
 // challenge replaces the prior one for that pair; challenges on other auth
-// keys remain independent. The secret is sealed before it is written.
+// keys remain independent. The secret is sealed before it is written. It
+// returns ErrUserDeleted for an erased account.
 func (s *Store) IssueSRPChallenge(ctx context.Context, authKeyID int64, challenge SRPChallenge, ttl time.Duration) (int64, error) {
 	if ttl <= 0 {
 		return 0, errors.New("issue SRP challenge: ttl must be positive")
@@ -40,13 +41,16 @@ func (s *Store) IssueSRPChallenge(ctx context.Context, authKeyID int64, challeng
 		if err != nil {
 			return 0, err
 		}
-		err = s.q.UpsertSRPChallenge(ctx, db.UpsertSRPChallengeParams{
-			SrpID:     id,
-			AuthKeyID: authKeyID,
-			UserID:    challenge.UserID,
-			BSecret:   sealedSecret,
-			BPublic:   challenge.BPublic,
-			TtlUs:     ttl.Microseconds(),
+		// One transaction per id: a collision aborts it.
+		err = s.whileUserLive(ctx, challenge.UserID, func(q Querier) error {
+			return q.UpsertSRPChallenge(ctx, db.UpsertSRPChallengeParams{
+				SrpID:     id,
+				AuthKeyID: authKeyID,
+				UserID:    challenge.UserID,
+				BSecret:   sealedSecret,
+				BPublic:   challenge.BPublic,
+				TtlUs:     ttl.Microseconds(),
+			})
 		})
 		if err == nil {
 			return id, nil

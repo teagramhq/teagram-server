@@ -123,8 +123,10 @@ SQLITE_TEST_PACKAGES := $(shell cat internal/pgtest/sqlite-test-packages.txt)
 
 # Keep this suite aligned with the committed package list; CI's SQLite job calls
 # the same target so it never pulls in the Postgres-only package matrix.
+# -timeout 20m: internal/store/sqlite alone can exceed go test's 10m default
+# on a slow runner.
 test-sqlite:
-	TG_DIALECT=sqlite go test -race -count=1 $(SQLITE_TEST_PACKAGES)
+	TG_DIALECT=sqlite go test -race -count=1 -timeout 20m $(SQLITE_TEST_PACKAGES)
 
 check-sqlite-opt-outs:
 	./tools/check-sqlite-opt-outs.sh $${SQLITE_OPT_OUTS_BASE:-origin/main}

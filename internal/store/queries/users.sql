@@ -258,9 +258,9 @@ SELECT id FROM users
 WHERE id = ANY(sqlc.arg(ids)::bigint[]) AND deleted_at IS NULL
 ORDER BY id;
 
--- Initial membership has no owner locks. Hold the selected rows until the
--- participants commit so a concurrent tombstone cannot overtake the insert.
--- name: LockChatCreationUsers :many
+-- Initial membership and key binding take no owner lock. Hold the selected rows
+-- until the write commits so a concurrent tombstone cannot overtake it.
+-- name: LockLiveUsers :many
 SELECT id FROM users
 WHERE id = ANY(sqlc.arg(ids)::bigint[]) AND deleted_at IS NULL
 ORDER BY id
@@ -284,10 +284,10 @@ WHERE id = sqlc.arg(id);
 UPDATE users
 SET first_name = COALESCE(sqlc.narg('first_name'), first_name),
     last_name = COALESCE(sqlc.narg('last_name'), last_name)
-WHERE id = sqlc.arg('id');
+WHERE id = sqlc.arg('id') AND deleted_at IS NULL;
 
 -- name: UpdateUserAbout :execrows
-UPDATE users SET about = sqlc.arg(about) WHERE id = sqlc.arg(id);
+UPDATE users SET about = sqlc.arg(about) WHERE id = sqlc.arg(id) AND deleted_at IS NULL;
 
 -- name: UserAboutByID :one
 SELECT about FROM users WHERE id = sqlc.arg(id);
