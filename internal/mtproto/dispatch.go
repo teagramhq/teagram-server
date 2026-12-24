@@ -462,10 +462,20 @@ func requestBindsAuthorizationWithPolicy(body *bin.Buffer, authorizationID int64
 // in answered, or one waiting on a request that failed. With
 // signUpClosed the listener refuses every auth.signUp.
 func requestBindsAuthorizationAtMessage(body *bin.Buffer, authorizationID, messageID int64, depth int, allowReCaptcha, signUpClosed bool, keyKind AuthKeyKind, oldest time.Time, answered *answeredRequests) bool {
-	found := false
+	binds, _ := newestAuthorizationChange(body, authorizationID, messageID, depth, allowReCaptcha, signUpClosed, keyKind, oldest, answered)
+	return binds
+}
+
+// newestAuthorizationChange also reports the newest msg_id among the changes,
+// 0 when there is none or body nests too deeply to list them.
+func newestAuthorizationChange(body *bin.Buffer, authorizationID, messageID int64, depth int, allowReCaptcha, signUpClosed bool, keyKind AuthKeyKind, oldest time.Time, answered *answeredRequests) (bool, int64) {
+	found, newest := false, int64(0)
 	tooDeep := walkAuthorizationChanges(body, authorizationID, messageID, depth, allowReCaptcha, signUpClosed, keyKind, oldest, answered,
-		func(authorizationChange) { found = true })
-	return found || tooDeep
+		func(change authorizationChange) { found, newest = true, max(newest, change.msgID) })
+	if tooDeep {
+		return true, 0
+	}
+	return found, newest
 }
 
 // authorizationChange is one request that can change the authorization.

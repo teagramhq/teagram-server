@@ -56,6 +56,9 @@ type readAheadAckAdmission struct {
 	held           []queuedAck // owned by the peer reader until the preceding hold clears
 	// One per held entry. Owned by the peer reader until dispatch takes the frame.
 	receipts []*readAheadReceipt
+	// lapses is the newest msg_id of the changes behind authBinding, 0 when
+	// age alone cannot end that hold.
+	lapses int64
 }
 
 // readAheadReceipt is the early acknowledgement of one msg_id under one
@@ -408,7 +411,9 @@ func (h *frameHold) active() *frameHold {
 	if h == nil || h.released.Load() {
 		return nil
 	}
-	if msgID := h.lapses.Load(); msgID != 0 && msgIDTime(msgID).Before(h.oldestMsgTime()) {
+	// Reload after sampling the clock: dispatch may have taken up a change in
+	// between, before it grew too old.
+	if msgID := h.lapses.Load(); msgID != 0 && msgIDTime(msgID).Before(h.oldestMsgTime()) && h.lapses.Load() == msgID {
 		return nil
 	}
 	return h
@@ -491,10 +496,10 @@ func (c *Conn) settleHeldLocked(session, msgID int64, result RPCResultClass) {
 		}
 	})
 	hold.updateLapseLocked()
-	if hold.kept || len(hold.pending) != 0 {
-		return
+	if !hold.kept && len(hold.pending) == 0 {
+		hold.released.Store(true)
 	}
-	hold.released.Store(true)
+	// Even a hold that stays may now lapse by age, which the reader schedules.
 	c.signalAnswer()
 }
 
@@ -533,9 +538,9 @@ func (c *Conn) classifyReadAheadAcks(frame []byte, binding *readAheadAckBinding,
 	if err != nil {
 		return admission
 	}
-	if requestBindsAuthorizationAtMessage(body, binding.authorizationID, msg.MessageID, 0, allowReCaptcha,
-		c.signUpClosed, binding.keyKind, binding.oldestMsgTime(), binding.answered) {
-		admission.authBinding = true
+	if binds, newest := newestAuthorizationChange(body, binding.authorizationID, msg.MessageID, 0, allowReCaptcha,
+		c.signUpClosed, binding.keyKind, binding.oldestMsgTime(), binding.answered); binds {
+		admission.authBinding, admission.lapses = true, newest
 		return admission
 	}
 	if typeID == proto.MessageContainerTypeID {

@@ -2073,6 +2073,9 @@ func (c *Conn) sendResult(req *Request, msg bin.Encoder, onSuccess func()) error
 			if _, ok := source.(*tg.AuthAuthorizationSignUpRequired); ok && held == RPCResultSuccess {
 				held = "" // the sign-in bound no user to the key
 			}
+			if held == RPCResultSuccess && req.UserID != 0 && req.SignedInUser() == req.UserID {
+				held = "" // the key already had this user
+			}
 			c.settleHeldLocked(req.SessionID, req.MsgID, held)
 			c.signalAnswer()
 			if onSuccess != nil {

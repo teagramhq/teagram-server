@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/gotd/td/bin"
+	"github.com/gotd/td/clock"
 	"github.com/gotd/td/transport"
 )
 
@@ -40,6 +41,9 @@ type peerFrameReader struct {
 	// taken is the admission of the frame last handed out, which dispatch may
 	// still be running. Owned by run.
 	taken *readAheadAckAdmission
+	// queuedLapse is the msg_id whose expiry ends the wait on a queued frame,
+	// 0 if none does. Owned by run.
+	queuedLapse int64
 }
 
 func (r *peerFrameReader) start() {
@@ -83,6 +87,16 @@ func (r *peerFrameReader) run() {
 		}
 	}
 	enabled, requested, ended := false, false, false
+	// Nothing need arrive or be answered when a change grows too old to
+	// execute, so its expiry is scheduled.
+	var lapseTimer clock.Timer
+	stopLapseTimer := func() {
+		if lapseTimer != nil {
+			lapseTimer.Stop()
+			lapseTimer = nil
+		}
+	}
+	defer stopLapseTimer()
 	for {
 		if receiving == nil && !ended && (enabled || requested) && len(queue) < peerQueueFrames && buffered < peerQueueBytes {
 			result := make(chan peerFrameResult, 1)
@@ -124,7 +138,20 @@ func (r *peerFrameReader) run() {
 		if len(queue) > 0 {
 			output, first = r.frames, queue[0]
 		}
+		stopLapseTimer()
+		var lapsed <-chan time.Time
+		lapses := r.queuedLapse
+		if loopHold != nil {
+			lapses = loopHold.lapses.Load()
+		}
+		if lapses != 0 && r.server.checkMsgIDTime {
+			// One tick past the window: a msg_id exactly that old still runs.
+			lapseTimer = r.server.clock.Timer(msgIDTime(lapses).Add(msgIDMaxPast).Sub(r.server.clock.Now()) + time.Nanosecond)
+			lapsed = lapseTimer.C()
+		}
 		select {
+		case <-lapsed:
+			recheck()
 		case <-r.stop:
 			cancelLookups()
 			if receiving != nil {
@@ -174,6 +201,7 @@ func (r *peerFrameReader) resumeHeldAcks(queue []peerFrameResult) bool {
 	binding := r.conn.ackBinding.Load()
 	var ready []queuedAck
 	hold := false
+	r.queuedLapse = 0
 	for i := range queue {
 		frame := &queue[i]
 		a := frame.ackAdmission
@@ -191,7 +219,7 @@ func (r *peerFrameReader) resumeHeldAcks(queue []peerFrameResult) bool {
 			frame.ackAdmission = a
 		}
 		if a.authBinding {
-			hold = true
+			hold, r.queuedLapse = true, a.lapses
 			break
 		}
 		r.adoptReceipts(a, queue[:i])

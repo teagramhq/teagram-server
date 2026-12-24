@@ -495,6 +495,204 @@ func TestExpiredAuthorizationChangeReleasesHeldAcks(t *testing.T) {
 	}
 }
 
+// Dispatch can take up a change between the reader loading the pending msg_id
+// and sampling the clock. A running change keeps its hold however old it is.
+func TestChangeStartedDuringExpiryCheckKeepsHold(t *testing.T) {
+	t.Parallel()
+	const session = 42
+	key := ackTestKey()
+	c := NewTestConn(newRegistrationTestFrameConn(), key)
+	c.setSession(session)
+	now := time.Unix(1<<30, 0)
+	var whileSampling func()
+	oldest := func() time.Time {
+		if run := whileSampling; run != nil {
+			whileSampling = nil
+			run()
+		}
+		return now.Add(-msgIDMaxPast)
+	}
+	msgID := now.Add(-msgIDMaxPast+time.Second).Unix() << 32
+	req := &Request{SessionID: session, MsgID: msgID, Buf: encodedBody(t, &tg.AuthLogOutRequest{})}
+	hold := c.holdFrameAcks(req, true, oldest)
+
+	whileSampling = func() {
+		c.startHeldChange(req)
+		now = now.Add(2 * time.Second)
+	}
+	if hold.active() == nil {
+		t.Fatal("released the hold of a logOut that started while the expiry was checked")
+	}
+}
+
+// Refusing a running change can leave only changes that lapse by age, so the
+// reader must be woken to schedule that.
+func TestRefusingOneOfSeveralChangesWakesReader(t *testing.T) {
+	t.Parallel()
+	const session, signInID, logOutID = 42, 1 << 32, 2 << 32
+	c := NewTestConn(newRegistrationTestFrameConn(), ackTestKey())
+	c.setSession(session)
+	body := encodedBody(t, &proto.MessageContainer{Messages: []proto.Message{
+		containerMessage(t, signInID, &tg.AuthSignInRequest{}),
+		containerMessage(t, logOutID, &tg.AuthLogOutRequest{}),
+	}})
+	c.holdFrameAcks(&Request{SessionID: session, MsgID: 3 << 32, Buf: body}, true, func() time.Time { return time.Time{} })
+	signIn := &Request{SessionID: session, MsgID: signInID}
+	c.startHeldChange(signIn)
+	c.releaseUnanswered(signIn)
+
+	select {
+	case <-c.answerSignal:
+	default:
+		t.Fatal("reader was not woken for the remaining change")
+	}
+}
+
+// With nothing else arriving, the expiry of a change is what ends its hold.
+func TestExpiryAloneReleasesHeldAcks(t *testing.T) {
+	t.Parallel()
+	const left = 3 * time.Second
+	for _, test := range []struct {
+		name string
+		// frames are sent in order; the slow request blocks and the last frame
+		// is the one whose acknowledgement is checked.
+		frames func(t *testing.T, slowID, logOutID, lastID int64) []sentFrame
+	}{
+		{
+			name: "queued frames",
+			frames: func(_ *testing.T, slowID, logOutID, lastID int64) []sentFrame {
+				return []sentFrame{
+					{slowID, &tg.HelpGetConfigRequest{}},
+					{logOutID, &tg.AuthLogOutRequest{}},
+					{lastID, &tg.HelpGetConfigRequest{}},
+				}
+			},
+		},
+		{
+			name: "queued container",
+			frames: func(t *testing.T, slowID, logOutID, lastID int64) []sentFrame {
+				t.Helper()
+				return []sentFrame{
+					{slowID, &tg.HelpGetConfigRequest{}},
+					{slowID + 4, &proto.MessageContainer{Messages: []proto.Message{
+						containerMessage(t, logOutID, &tg.AuthLogOutRequest{}),
+					}}},
+					{lastID, &tg.HelpGetConfigRequest{}},
+				}
+			},
+		},
+		{
+			name: "container entries",
+			frames: func(t *testing.T, slowID, logOutID, lastID int64) []sentFrame {
+				t.Helper()
+				return []sentFrame{
+					{slowID + 4, &proto.MessageContainer{Messages: []proto.Message{
+						containerMessage(t, slowID, &tg.HelpGetConfigRequest{}),
+						containerMessage(t, logOutID, &tg.AuthLogOutRequest{}),
+					}}},
+					{lastID, &tg.HelpGetConfigRequest{}},
+				}
+			},
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				slowID := time.Now().Unix() << 32
+				logOutID := time.Now().Add(-msgIDMaxPast+left).Unix()<<32 + 4
+				lastID := slowID + 8
+				slow := make(chan struct{})
+				store := &logoutReadAheadAckStore{key: ackTestKey()}
+				var logOuts atomic.Int32
+				s := serveCheckedHoldRelease(t, store.key, store, HandlerFunc(func(c *Conn, req *Request) error {
+					switch req.MsgID {
+					case slowID:
+						<-slow
+					case logOutID:
+						logOuts.Add(1)
+					}
+					return c.SendResult(req, &tg.BoolTrue{})
+				}))
+
+				for _, frame := range test.frames(t, slowID, logOutID, lastID) {
+					s.send(frame.msgID, frame.body)
+				}
+				time.Sleep(left - time.Millisecond)
+				synctest.Wait()
+				if hasAckMessageID(t, s.wire.registrationTestFrameConn, s.key, lastID) {
+					t.Error("acknowledged behind a logOut that could still run")
+				}
+				time.Sleep(ackDelay + 2*time.Millisecond)
+				synctest.Wait()
+				if !hasAckMessageID(t, s.wire.registrationTestFrameConn, s.key, lastID) {
+					t.Error("not acknowledged within ackDelay of the logOut expiring")
+				}
+
+				close(slow)
+				s.close()
+				if got := logOuts.Load(); got != 0 {
+					t.Errorf("logOut ran %d times, want 0", got)
+				}
+			})
+		})
+	}
+}
+
+// Repeating the password check for the user already on the key binds nothing
+// new, so it stops holding ACKs once answered. Any other success keeps them.
+func TestSameUserPasswordCheckReleasesHeldAcks(t *testing.T) {
+	t.Parallel()
+	const user = 7
+	for name, test := range map[string]struct {
+		signedIn int64
+		wantAck  bool
+	}{
+		"same user":    {signedIn: user, wantAck: true},
+		"another user": {signedIn: user + 1},
+		"unrecorded":   {},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				const passwordID, slowID, containerID, lastID = 1 << 32, 2 << 32, 3 << 32, 4 << 32
+				slow := make(chan struct{})
+				store := &logoutReadAheadAckStore{key: ackTestKey()}
+				store.user.Store(user)
+				s := serveHoldRelease(t, store, HandlerFunc(func(c *Conn, req *Request) error {
+					switch req.MsgID {
+					case passwordID:
+						req.RecordSignedInUser(test.signedIn)
+					case slowID:
+						<-slow
+					}
+					return c.SendResult(req, &tg.BoolTrue{})
+				}))
+
+				s.send(containerID, &proto.MessageContainer{Messages: []proto.Message{
+					containerMessage(t, passwordID, &tg.AuthCheckPasswordRequest{Password: &tg.InputCheckPasswordSRP{}}),
+					containerMessage(t, slowID, &tg.HelpGetConfigRequest{}),
+				}})
+				s.send(lastID, &tg.HelpGetConfigRequest{})
+				if got := s.ackedAtDeadline(lastID); got != test.wantAck {
+					t.Errorf("acknowledged behind the password check = %t, want %t", got, test.wantAck)
+				}
+
+				close(slow)
+				s.close()
+			})
+		})
+	}
+}
+
+func encodedBody(t *testing.T, body bin.Encoder) *bin.Buffer {
+	t.Helper()
+	var b bin.Buffer
+	if err := body.Encode(&b); err != nil {
+		t.Fatalf("encode body: %v", err)
+	}
+	return &b
+}
+
 type sentFrame struct {
 	msgID int64
 	body  bin.Encoder
