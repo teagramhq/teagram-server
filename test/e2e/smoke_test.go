@@ -171,6 +171,9 @@ func TestSmoke(t *testing.T) {
 		t.Parallel()
 		testSmokeSavedGIFs(t)
 	})
+	t.Run("video-preview", func(t *testing.T) {
+		testSmokeVideoPreview(t)
+	})
 	t.Run("saved-gifs-client-request-fixtures", func(t *testing.T) {
 		t.Parallel()
 		testSmokeSavedGIFRequestFixtures(t)

@@ -302,6 +302,16 @@ SELECT file_id, m_width, m_height, m_size, stripped
 FROM photo_derivatives
 WHERE file_id = ANY(sqlc.arg(ids)::bigint[]);
 
+-- DocumentPreviewChunk reads one slice of a document's preview. It carries no
+-- entitlement predicate on purpose: the caller runs FileForDownload for the
+-- same request first, so a preview is readable exactly when its document is,
+-- including the sticker-set rules.
+-- name: DocumentPreviewChunk :one
+SELECT substring(m_bytes FROM sqlc.arg(byte_offset)::integer + 1 FOR sqlc.arg(lim)::integer)::bytea AS bytes
+FROM photo_derivatives
+WHERE file_id = sqlc.arg(file_id)::bigint
+  AND m_size IS NOT NULL;
+
 -- CurrentChatPhotoForDownload is the live basic-group photo entitlement for
 -- InputPhotoFileLocation, which carries the file id and access hash but no peer.
 -- Membership and current selection are checked in this one statement so the

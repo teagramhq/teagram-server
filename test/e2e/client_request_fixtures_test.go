@@ -556,6 +556,7 @@ func TestSmokeClientRequestFixturesHaveRecordedShapes(t *testing.T) {
 		"messages_sendMedia.4",
 		"messages_sendMedia.sticker.1",
 		"messages_sendMedia.gif.1",
+		"messages_sendMedia.video.1",
 		"stickers_createStickerSet.1",
 		"messages_getCustomEmojiDocuments.1",
 		"messages_report.userStickerSet.1",

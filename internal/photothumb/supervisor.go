@@ -331,6 +331,17 @@ func (lease *Lease) Close() {
 // has been stored and structurally validated. A failure returns no bytes and
 // only a fixed reason code.
 func (lease *Lease) Process(ctx context.Context, input []byte, width, height int) (Derivatives, FailureReason) {
+	return lease.process(ctx, input, width, height, false)
+}
+
+// ProcessDocumentThumbnail is Process for a document's client thumbnail. A
+// successful result always carries m, at the input's size when that is 320 px
+// or less.
+func (lease *Lease) ProcessDocumentThumbnail(ctx context.Context, input []byte, width, height int) (Derivatives, FailureReason) {
+	return lease.process(ctx, input, width, height, true)
+}
+
+func (lease *Lease) process(ctx context.Context, input []byte, width, height int, document bool) (Derivatives, FailureReason) {
 	if lease == nil || lease.supervisor == nil {
 		return Derivatives{}, FailureInvalidInput
 	}
@@ -357,7 +368,7 @@ func (lease *Lease) Process(ctx context.Context, input []byte, width, height int
 	if err := ctx.Err(); err != nil {
 		return Derivatives{}, lease.supervisor.record(FailureCanceled)
 	}
-	result, reason := lease.supervisor.run(ctx, input, width, height)
+	result, reason := lease.supervisor.run(ctx, input, width, height, document)
 	if reason != FailureNone {
 		lease.supervisor.record(reason)
 		return Derivatives{}, reason
@@ -468,10 +479,13 @@ func (worker *workerProcess) cleanupAndWait() (waitErr, cleanupErr error) {
 	return waitErr, cleanupErr
 }
 
-func (s *Supervisor) run(ctx context.Context, input []byte, width, height int) (Derivatives, FailureReason) {
+func (s *Supervisor) run(ctx context.Context, input []byte, width, height int, document bool) (Derivatives, FailureReason) {
 	totalTimer := time.NewTimer(s.totalLimit)
 	defer totalTimer.Stop()
 	args := formatWorkerArgs(input, width, height)
+	if document {
+		args[0] = "document"
+	}
 	cmd := exec.CommandContext(ctx, s.workerPath, args...) // #nosec G204 -- verified fixed executable and bounded numeric arguments.
 	cmd.Dir = "/"
 	cmd.Env = []string{workerEnvironmentProcs, workerMemoryEnvironment()}
@@ -618,7 +632,7 @@ func (s *Supervisor) run(ctx context.Context, input []byte, width, height int) (
 			if output.err != nil || stderrErr != nil || len(output.data) > maxFrameBytes {
 				return finish(Derivatives{}, FailureOutput)
 			}
-			result, reason := parseFrame(output.data, width, height)
+			result, reason := parseFrame(output.data, width, height, document)
 			return finish(result, reason)
 		}
 
@@ -741,7 +755,7 @@ func (buffer *boundedBuffer) Write(value []byte) (int, error) {
 	return len(value), nil
 }
 
-func parseFrame(frame []byte, inputWidth, inputHeight int) (Derivatives, FailureReason) {
+func parseFrame(frame []byte, inputWidth, inputHeight int, document bool) (Derivatives, FailureReason) {
 	if len(frame) < 16 || len(frame) > maxFrameBytes || string(frame[:4]) != "PTD1" || frame[4] != 1 || frame[5]&^byte(3) != 0 {
 		return Derivatives{}, FailureOutput
 	}
@@ -766,7 +780,8 @@ func parseFrame(frame []byte, inputWidth, inputHeight int) (Derivatives, Failure
 	stripped := frame[position:]
 
 	hasM := flags&1 != 0
-	wantsM := max(inputWidth, inputHeight) > thumbnailLongSide
+	wantsM := document || max(inputWidth, inputHeight) > thumbnailLongSide
+	mLongSide := min(max(inputWidth, inputHeight), thumbnailLongSide)
 	if hasM != wantsM {
 		return Derivatives{}, FailureOutput
 	}
@@ -776,7 +791,7 @@ func parseFrame(frame []byte, inputWidth, inputHeight int) (Derivatives, Failure
 		}
 		mBytes = nil
 	} else {
-		if mLength < 1 || !scaledDimensionsMatch(inputWidth, inputHeight, mWidth, mHeight, thumbnailLongSide) {
+		if mLength < 1 || !scaledDimensionsMatch(inputWidth, inputHeight, mWidth, mHeight, mLongSide) {
 			return Derivatives{}, FailureValidation
 		}
 		if err := validateDerivativeJPEG(mBytes, mWidth, mHeight); err != nil {

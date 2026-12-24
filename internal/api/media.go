@@ -11,6 +11,7 @@ import (
 	"sort"
 	"strings"
 	"sync/atomic"
+	"time"
 
 	"github.com/gotd/td/bin"
 	"github.com/gotd/td/tg"
@@ -340,6 +341,9 @@ func (h *handlers) handleSendMediaAfterReplyOnConn(c *mtproto.Conn, r *mtproto.R
 	if _, ok := req.Media.(*tg.InputMediaPhoto); ok {
 		return nil, nil, nil, errMediaInvalid
 	}
+	if viewOnceDocument(req.Media) {
+		return nil, nil, nil, errMediaInvalid
+	}
 	var stickerInput *tg.InputDocument
 	var stickerDocumentID int64
 	var stickerIdentity string
@@ -604,11 +608,6 @@ func (h *handlers) handleSendMediaAfterReplyOnConn(c *mtproto.Conn, r *mtproto.R
 		if !isDocument {
 			return nil, nil, nil, errMediaInvalid
 		}
-		// M5 stores no thumbnails, so a thumbnail is a second file body this
-		// handler has nowhere to put.
-		if _, ok := documentMedia.GetThumb(); ok {
-			return nil, nil, nil, errMediaInvalid
-		}
 		mediaRights = documentSubtypeRights(documentMedia.Attributes)
 	}
 	// Committed retries returned above. Charge new sends before checking chat
@@ -717,7 +716,25 @@ func (h *handlers) handleSendMediaAfterReplyOnConn(c *mtproto.Conn, r *mtproto.R
 				file, aerr = h.assemblePhotoFile(r.Ctx, r.UserID, clientFileID, parts, name, photoChecksum)
 			}
 		} else {
-			file, aerr = h.assembleFile(r.Ctx, r.UserID, clientFileID, parts, name, documentMedia.MimeType, documentSubtypeRights(documentMedia.Attributes))
+			thumb := documentThumb(documentMedia)
+			previewThumb := thumb
+			// The send transaction refuses a blocked recipient, and a refused
+			// send must not cost a worker run.
+			if thumb != nil && peerType == store.PeerTypeUser {
+				blocked, err := h.store.IsBlocked(r.Ctx, r.UserID, toID)
+				if err != nil {
+					h.log.Error("check blocked recipient", "user_id", r.UserID, "err", err)
+					return nil, nil, nil, errInternal
+				}
+				if blocked {
+					previewThumb = nil
+				}
+			}
+			file, aerr = h.assembleFileWithGrantMode(r.Ctx, r.UserID, clientFileID, parts, name,
+				documentMedia.MimeType, documentSubtypeRights(documentMedia.Attributes), previewThumb, false)
+			if aerr == nil {
+				h.discardDocumentThumb(r.Ctx, r.UserID, thumb)
+			}
 		}
 		if aerr != nil {
 			return nil, nil, nil, aerr
@@ -1115,6 +1132,28 @@ func (h *handlers) resendFileID(ctx context.Context, userID, randomID int64) (in
 	return existing.FileID, true, nil
 }
 
+// viewOnceDocument reports an uploaded document carrying a view-once timer.
+// Storing one as an ordinary message would silently make it permanent.
+func viewOnceDocument(media tg.InputMediaClass) bool {
+	document, ok := media.(*tg.InputMediaUploadedDocument)
+	if !ok || document == nil {
+		return false
+	}
+	_, timed := document.GetTTLSeconds()
+	return timed
+}
+
+// documentThumb returns the client's thumbnail input, or nil when it sent none.
+// The video cover is deliberately never read, so it cannot name another
+// account's photo.
+func documentThumb(document *tg.InputMediaUploadedDocument) tg.InputFileClass {
+	thumb, ok := document.GetThumb()
+	if !ok {
+		return nil
+	}
+	return thumb
+}
+
 // inputFileParts reads the three fields assembly needs off an input file.
 // tg.InputFile and tg.InputFileBig carry the same id, part count and name;
 // every other input file names an already-stored file, which M5 does not send.
@@ -1191,17 +1230,12 @@ func (h *handlers) uploadPartsForAssembly(
 func (h *handlers) assembleFile(
 	ctx context.Context, userID, clientFileID int64, parts int, name, mimeType string, subtypeRights []string,
 ) (store.File, error) {
-	return h.assembleFileWithGrantMode(ctx, userID, clientFileID, parts, name, mimeType, subtypeRights, false)
-}
-
-func (h *handlers) assembleFileWithUploadGrant(
-	ctx context.Context, userID, clientFileID int64, parts int, name, mimeType string, subtypeRights []string,
-) (store.File, error) {
-	return h.assembleFileWithGrantMode(ctx, userID, clientFileID, parts, name, mimeType, subtypeRights, true)
+	return h.assembleFileWithGrantMode(ctx, userID, clientFileID, parts, name, mimeType, subtypeRights, nil, false)
 }
 
 func (h *handlers) assembleFileWithGrantMode(
-	ctx context.Context, userID, clientFileID int64, parts int, name, mimeType string, subtypeRights []string, createGrant bool,
+	ctx context.Context, userID, clientFileID int64, parts int, name, mimeType string, subtypeRights []string,
+	thumb tg.InputFileClass, createGrant bool,
 ) (store.File, error) {
 	refs, total, err := h.uploadPartsForAssembly(ctx, userID, clientFileID, parts)
 	if err != nil {
@@ -1228,13 +1262,15 @@ func (h *handlers) assembleFileWithGrantMode(
 		}
 		return nil
 	}
-	var file store.File
+	var grantTTL time.Duration
 	if createGrant {
-		file, err = h.store.AllocateAndCompleteFileWithUploadGrant(ctx, userID, total,
-			sanitizeMIME(mimeType), sanitizeFileName(name), h.maxUserStorageBytes, subtypeRights, h.uploadGrantTTL, put)
-	} else {
-		file, err = h.store.AllocateAndCompleteFile(ctx, userID, total,
-			sanitizeMIME(mimeType), sanitizeFileName(name), h.maxUserStorageBytes, subtypeRights, put)
+		grantTTL = h.uploadGrantTTL
+	}
+	preview := h.documentPreview(ctx, userID, thumb, total, grantTTL)
+	file, err := h.store.AllocateAndCompleteDocumentFileWithPreview(ctx, userID, total,
+		sanitizeMIME(mimeType), sanitizeFileName(name), h.maxUserStorageBytes, subtypeRights, grantTTL, preview, put)
+	if preview != nil && err == nil && file.PhotoDerivatives == nil {
+		h.photoThumbs.RecordFailure(photothumb.FailurePersistence)
 	}
 	if errors.Is(err, store.ErrStorageQuota) {
 		return store.File{}, errFileQuota

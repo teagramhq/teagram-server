@@ -1473,30 +1473,6 @@ func photoOfMessage(t *testing.T, message *tg.Message) *tg.Photo {
 	return photo
 }
 
-func TestSendMediaRejectsThumb(t *testing.T) {
-	t.Parallel()
-	ctx := context.Background()
-	s := openStore(t)
-	a, err := s.CreateUser(ctx, "+15551296041")
-	if err != nil {
-		t.Fatalf("user a: %v", err)
-	}
-	b, err := s.CreateUser(ctx, "+15551296042")
-	if err != nil {
-		t.Fatalf("user b: %v", err)
-	}
-	saveParts(t, s, a.ID, 558, []byte("body"))
-
-	media := uploadedDocument(558, 1, "clip.bin", "application/octet-stream")
-	media.SetThumb(&tg.InputFile{ID: 559, Parts: 1, Name: "thumb.jpg"})
-	_, err = api.SendMediaForTest(s, a.ID, newBlobs(t), api.TestMaxUserStorageBytes, &tg.MessagesSendMediaRequest{
-		Peer:     api.InputPeerUser(a.ID, b.ID),
-		Media:    media,
-		RandomID: 45,
-	})
-	rpcError(t, err, "MEDIA_INVALID")
-}
-
 func TestSendMediaRejectsPartCountMismatch(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()

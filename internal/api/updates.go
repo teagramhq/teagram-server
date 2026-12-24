@@ -353,6 +353,12 @@ func (h *handlers) documentToTL(f store.File) *tg.Document {
 	if f.FileName != "" {
 		d.Attributes = append(d.Attributes, &tg.DocumentAttributeFilename{FileName: f.FileName})
 	}
+	if preview := f.PhotoDerivatives; preview != nil && preview.MSize > 0 {
+		d.SetThumbs([]tg.PhotoSizeClass{
+			&tg.PhotoStrippedSize{Type: "i", Bytes: preview.Stripped},
+			&tg.PhotoSize{Type: "m", W: preview.MWidth, H: preview.MHeight, Size: preview.MSize},
+		})
+	}
 	return d
 }
 

@@ -84,6 +84,8 @@ func TestPhotoDerivativesEnforceBoundsAndPresence(t *testing.T) {
 	// encoded derivative field.
 	for _, row := range []photoDerivativeInsert{
 		{stripped: stripped},
+		// A document preview keeps a small thumbnail's own size.
+		{mWidth: int32(200), mHeight: int32(112), mSize: int32(1), mBytes: mBytes, stripped: stripped},
 		{
 			mWidth:   int32(1),
 			mHeight:  int32(320),
@@ -144,13 +146,6 @@ func TestPhotoDerivativesEnforceBoundsAndPresence(t *testing.T) {
 			name: "m short side is zero",
 			row: photoDerivativeInsert{
 				mWidth: int32(320), mHeight: int32(0), mSize: int32(1), mBytes: mBytes, stripped: stripped,
-			},
-			constraint: "photo_derivatives_m_dimensions_valid",
-		},
-		{
-			name: "m long side is not 320",
-			row: photoDerivativeInsert{
-				mWidth: int32(319), mHeight: int32(160), mSize: int32(1), mBytes: mBytes, stripped: stripped,
 			},
 			constraint: "photo_derivatives_m_dimensions_valid",
 		},

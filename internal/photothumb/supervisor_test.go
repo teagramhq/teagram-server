@@ -687,7 +687,7 @@ func TestParentRejectsMalformedAndOversizedFrames(t *testing.T) {
 			if tc.name == "bad magic" {
 				tc.data[0] = 'X'
 			}
-			if _, reason := parseFrame(tc.data, 1600, 1600); reason == FailureNone {
+			if _, reason := parseFrame(tc.data, 1600, 1600, false); reason == FailureNone {
 				t.Fatalf("parent accepted %s", tc.name)
 			}
 		})
@@ -697,7 +697,7 @@ func TestParentRejectsMalformedAndOversizedFrames(t *testing.T) {
 func TestParentRejectsBadDimensionsAndStrippedPreview(t *testing.T) {
 	input := testJPEG(t, 1600, 997)
 	frame := runRealWorker(t, input, 1600, 997)
-	parsed, reason := parseFrame(frame, 1600, 997)
+	parsed, reason := parseFrame(frame, 1600, 997, false)
 	if reason != FailureNone {
 		t.Fatalf("real worker frame: %v", reason)
 	}
@@ -726,7 +726,7 @@ func TestParentRejectsBadDimensionsAndStrippedPreview(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			mutated := append([]byte(nil), frame...)
 			tc.edit(mutated)
-			if _, reason := parseFrame(mutated, 1600, 997); reason == FailureNone {
+			if _, reason := parseFrame(mutated, 1600, 997, false); reason == FailureNone {
 				t.Fatalf("parent accepted mutated %s", tc.name)
 			}
 		})
@@ -742,7 +742,7 @@ func TestParentRejectsTrailingBytesInsideThumbnailJPEG(t *testing.T) {
 	mutated[position] = 0
 	copy(mutated[position+1:], frame[position:])
 	binary.BigEndian.PutUint32(mutated[10:14], uint32(mLength+1)) // #nosec G115 -- this test frame's m is bounded to 65,536 bytes.
-	if _, reason := parseFrame(mutated, 1600, 997); reason != FailureValidation {
+	if _, reason := parseFrame(mutated, 1600, 997, false); reason != FailureValidation {
 		t.Fatalf("thumbnail JPEG with trailing byte reason = %v, want validation failure", reason)
 	}
 }

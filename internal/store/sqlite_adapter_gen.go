@@ -764,6 +764,28 @@ func (q *sqliteQuerier) DeleteEncryptedSendAnswersForRecipient(ctx context.Conte
 	return normalizeSQLiteQueryError(err)
 }
 
+func (q *sqliteQuerier) DocumentPreviewChunk(ctx context.Context, arg db.DocumentPreviewChunkParams) ([]byte, error) {
+	sqliteArg0, err := sqliteConvert[dbsqlite.DocumentPreviewChunkParams](arg)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []byte
+		return zero, err
+	}
+	sqliteResult, err := q.queries.DocumentPreviewChunk(ctx, sqliteArg0)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []byte
+		return zero, err
+	}
+	convertedResult, err := sqliteConvert[[]byte](sqliteResult)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []byte
+		return zero, err
+	}
+	return convertedResult, nil
+}
+
 func (q *sqliteQuerier) ScrubMessagesForOwner(ctx context.Context, ownerID int64) error {
 	sqliteArg0, err := sqliteConvert[int64](ownerID)
 	if err != nil {
