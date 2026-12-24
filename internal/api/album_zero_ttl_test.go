@@ -16,7 +16,7 @@ func TestAlbumAcceptsZeroTTLSeconds(t *testing.T) {
 	users := documentUsers(t, s, "+15551574801", "+15551574802")
 	a, b := users[0], users[1]
 
-	var multi []tg.InputSingleMedia
+	multi := make([]tg.InputSingleMedia, 0, 2)
 	for i, fileID := range []int64{57481, 57482} {
 		saveParts(t, s, a.ID, fileID, []byte{byte('a' + i)})
 		reply, err := api.UploadMediaForTest(s, a.ID, blobs, &tg.MessagesUploadMediaRequest{
