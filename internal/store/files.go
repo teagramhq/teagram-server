@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"time"
@@ -80,6 +81,7 @@ type File struct {
 	Width            int
 	Height           int
 	SubtypeRights    []string // nil means unknown; a non-nil empty slice means known generic.
+	Attributes       *DocumentAttributes
 	Stored           bool
 	Date             time.Time
 	ContentSHA256    []byte
@@ -113,9 +115,16 @@ var ErrInvalidPhotoDimensions = errors.New("invalid photo dimensions")
 // number of unexpired uploadMedia grants.
 var ErrUploadGrantLimit = errors.New("upload grant limit exceeded")
 
-func fileFromRow(r db.File) File {
-	return fileFromColumns(r.ID, r.UploaderID, r.AccessHash, r.Size, r.MimeType, r.FileName,
+func fileFromRow(r db.File) (File, error) {
+	file := fileFromColumns(r.ID, r.UploaderID, r.AccessHash, r.Size, r.MimeType, r.FileName,
 		r.MediaKind, r.Width, r.Height, r.SubtypeRights, r.Stored, r.Date, r.ContentSha256)
+	if len(r.DocumentAttributes) > 0 {
+		file.Attributes = new(DocumentAttributes)
+		if err := json.Unmarshal(r.DocumentAttributes, file.Attributes); err != nil {
+			return File{}, fmt.Errorf("file %d: decode document attributes: %w", r.ID, err)
+		}
+	}
+	return file, nil
 }
 
 func fileFromColumns(
@@ -175,7 +184,11 @@ func filesByIDs(ctx context.Context, q Querier, ids []int64) (map[int64]File, er
 		return nil, fmt.Errorf("files by ids: %w", err)
 	}
 	for _, row := range rows {
-		files[row.ID] = fileFromRow(row)
+		file, err := fileFromRow(row)
+		if err != nil {
+			return nil, err
+		}
+		files[row.ID] = file
 	}
 	if err := attachDerivatives(ctx, q, ids, files); err != nil {
 		return nil, err
@@ -245,7 +258,7 @@ func (s *Store) AllocateFile(ctx context.Context, uploaderID, size int64, mimeTy
 	}
 	defer func() { _ = tx.Rollback(ctx) }() //nolint:errcheck // no-op after commit
 
-	file, err := allocateFileTx(ctx, s.lockerForUse(), tx, s.queriesForTx(tx), uploaderID, size, mimeType, fileName, maxUserBytes, nil, false, 0, nil)
+	file, err := allocateFileTx(ctx, s.lockerForUse(), tx, s.queriesForTx(tx), uploaderID, size, mimeType, fileName, maxUserBytes, nil, nil, false, 0, nil)
 	if err != nil {
 		return File{}, err
 	}
@@ -267,7 +280,8 @@ func (s *Store) AllocateFile(ctx context.Context, uploaderID, size int64, mimeTy
 //
 // subtypeRights is persisted with the inserted row. Nil means unknown, and a
 // non-nil empty slice means known generic; the classification is never updated
-// after insertion.
+// after insertion. attributes is persisted alongside it under the same rule,
+// and nil means the sender declared none.
 //
 // Lock order. Allocation takes the uploader advisory lock first, then the
 // assembly claim, and commits before taking the files row's shared lock. A
@@ -282,9 +296,10 @@ func (s *Store) AllocateAndCompleteFile(
 	mimeType, fileName string,
 	maxUserBytes int64,
 	subtypeRights []string,
+	attributes *DocumentAttributes,
 	put func(File) error,
 ) (file File, err error) {
-	return s.allocateAndCompleteDocumentFile(ctx, uploaderID, size, mimeType, fileName, maxUserBytes, subtypeRights, 0, nil, put)
+	return s.allocateAndCompleteDocumentFile(ctx, uploaderID, size, mimeType, fileName, maxUserBytes, subtypeRights, attributes, 0, nil, put)
 }
 
 // AllocateAndCompleteFileWithUploadGrant assembles a document and records its
@@ -296,13 +311,14 @@ func (s *Store) AllocateAndCompleteFileWithUploadGrant(
 	mimeType, fileName string,
 	maxUserBytes int64,
 	subtypeRights []string,
+	attributes *DocumentAttributes,
 	grantTTL time.Duration,
 	put func(File) error,
 ) (File, error) {
 	if grantTTL <= 0 {
 		return File{}, errors.New("upload grant TTL must be positive")
 	}
-	return s.allocateAndCompleteDocumentFile(ctx, uploaderID, size, mimeType, fileName, maxUserBytes, subtypeRights, grantTTL, nil, put)
+	return s.allocateAndCompleteDocumentFile(ctx, uploaderID, size, mimeType, fileName, maxUserBytes, subtypeRights, attributes, grantTTL, nil, put)
 }
 
 // AllocateAndCompleteDocumentFileWithPreview assembles a document and publishes
@@ -315,6 +331,7 @@ func (s *Store) AllocateAndCompleteDocumentFileWithPreview(
 	mimeType, fileName string,
 	maxUserBytes int64,
 	subtypeRights []string,
+	attributes *DocumentAttributes,
 	grantTTL time.Duration,
 	preview *PhotoDerivativeInput,
 	put func(File) error,
@@ -322,7 +339,7 @@ func (s *Store) AllocateAndCompleteDocumentFileWithPreview(
 	if grantTTL < 0 {
 		return File{}, errors.New("upload grant TTL must not be negative")
 	}
-	return s.allocateAndCompleteDocumentFile(ctx, uploaderID, size, mimeType, fileName, maxUserBytes, subtypeRights, grantTTL, preview, put)
+	return s.allocateAndCompleteDocumentFile(ctx, uploaderID, size, mimeType, fileName, maxUserBytes, subtypeRights, attributes, grantTTL, preview, put)
 }
 
 func (s *Store) allocateAndCompleteDocumentFile(
@@ -331,6 +348,7 @@ func (s *Store) allocateAndCompleteDocumentFile(
 	mimeType, fileName string,
 	maxUserBytes int64,
 	subtypeRights []string,
+	attributes *DocumentAttributes,
 	grantTTL time.Duration,
 	preview *PhotoDerivativeInput,
 	put func(File) error,
@@ -353,7 +371,7 @@ func (s *Store) allocateAndCompleteDocumentFile(
 			return assembly, err
 		}
 	}
-	return s.allocateAndCompleteFile(ctx, uploaderID, size, mimeType, fileName, maxUserBytes, subtypeRights, false, assemblePhoto, nil, grantTTL, &previewFits)
+	return s.allocateAndCompleteFile(ctx, uploaderID, size, mimeType, fileName, maxUserBytes, subtypeRights, attributes, false, assemblePhoto, nil, grantTTL, &previewFits)
 }
 
 // AllocateAndCompletePhotoFile assembles a validated JPEG and atomically
@@ -420,7 +438,7 @@ func (s *Store) allocateAndCompletePhotoFile(
 	derivativesStored *bool,
 	grantTTL time.Duration,
 ) (File, error) {
-	return s.allocateAndCompleteFile(ctx, uploaderID, size, mimeType, fileName, maxUserBytes, nil, true, assemble, derivativesStored, grantTTL, nil)
+	return s.allocateAndCompleteFile(ctx, uploaderID, size, mimeType, fileName, maxUserBytes, nil, nil, true, assemble, derivativesStored, grantTTL, nil)
 }
 
 func validPhotoDimensions(dimensions PhotoDimensions) bool {
@@ -441,6 +459,7 @@ func (s *Store) allocateAndCompleteFile(
 	mimeType, fileName string,
 	maxUserBytes int64,
 	subtypeRights []string,
+	attributes *DocumentAttributes,
 	photo bool,
 	assemble func(File) (PhotoAssembly, error),
 	derivativesStored *bool,
@@ -512,7 +531,7 @@ func (s *Store) allocateAndCompleteFile(
 		defer unlockFileIDReservation()
 		defer func() { _ = tx.Rollback(ctx) }() //nolint:errcheck // no-op after commit
 
-		file, err = allocateFileTx(ctx, s.lockerForUse(), tx, s.queriesForTx(tx), uploaderID, size, mimeType, fileName, maxUserBytes, subtypeRights, photo, grantTTL, previewFits)
+		file, err = allocateFileTx(ctx, s.lockerForUse(), tx, s.queriesForTx(tx), uploaderID, size, mimeType, fileName, maxUserBytes, subtypeRights, attributes, photo, grantTTL, previewFits)
 		if err != nil {
 			return err
 		}
@@ -732,6 +751,7 @@ func allocateFileTx(
 	mimeType, fileName string,
 	maxUserBytes int64,
 	subtypeRights []string,
+	attributes *DocumentAttributes,
 	photo bool,
 	grantTTL time.Duration,
 	previewFits *bool,
@@ -764,18 +784,23 @@ func allocateFileTx(
 	if err != nil {
 		return File{}, err
 	}
+	encodedAttributes, err := encodeDocumentAttributes(attributes)
+	if err != nil {
+		return File{}, err
+	}
 	row, err := qtx.InsertFile(ctx, db.InsertFileParams{
-		UploaderID:    uploaderID,
-		AccessHash:    hash,
-		Size:          size,
-		MimeType:      mimeType,
-		FileName:      fileName,
-		SubtypeRights: subtypeRights,
+		UploaderID:         uploaderID,
+		AccessHash:         hash,
+		Size:               size,
+		MimeType:           mimeType,
+		FileName:           fileName,
+		SubtypeRights:      subtypeRights,
+		DocumentAttributes: encodedAttributes,
 	})
 	if err != nil {
 		return File{}, fmt.Errorf("insert file: %w", err)
 	}
-	return fileFromRow(row), nil
+	return fileFromRow(row)
 }
 
 // previewRoom reports whether a file of size bytes and the largest possible
@@ -1095,7 +1120,7 @@ func (s *Store) FileForDownload(ctx context.Context, fileID, accessHash, callerI
 	case err != nil:
 		return File{}, fmt.Errorf("file for download: %w", err)
 	}
-	return fileFromRow(row), nil
+	return fileFromRow(row)
 }
 
 // CurrentChatPhotoForDownload resolves an InputPhotoFileLocation through the
@@ -1110,7 +1135,7 @@ func (s *Store) CurrentChatPhotoForDownload(ctx context.Context, fileID, accessH
 	case err != nil:
 		return File{}, fmt.Errorf("current chat photo for download: %w", err)
 	}
-	return fileFromRow(row), nil
+	return fileFromRow(row)
 }
 
 // CurrentChatPeerPhotoForDownload resolves the exact current photo named by an
@@ -1125,7 +1150,7 @@ func (s *Store) CurrentChatPeerPhotoForDownload(ctx context.Context, chatID, fil
 	case err != nil:
 		return File{}, fmt.Errorf("current chat peer photo for download: %w", err)
 	}
-	return fileFromRow(row), nil
+	return fileFromRow(row)
 }
 
 // CurrentChannelPhotoForDownload resolves an InputPhotoFileLocation through a
@@ -1140,7 +1165,7 @@ func (s *Store) CurrentChannelPhotoForDownload(ctx context.Context, fileID, acce
 	case err != nil:
 		return File{}, fmt.Errorf("current channel photo for download: %w", err)
 	}
-	return fileFromRow(row), nil
+	return fileFromRow(row)
 }
 
 // CurrentChannelPeerPhotoForDownload resolves the exact current avatar named
@@ -1155,7 +1180,7 @@ func (s *Store) CurrentChannelPeerPhotoForDownload(ctx context.Context, channelI
 	case err != nil:
 		return File{}, fmt.Errorf("current channel peer photo for download: %w", err)
 	}
-	return fileFromRow(row), nil
+	return fileFromRow(row)
 }
 
 // DocumentPreview returns a document's preview metadata. It authorizes nothing:

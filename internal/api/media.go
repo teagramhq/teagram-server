@@ -676,6 +676,7 @@ func (h *handlers) handleSendMediaAfterReplyOnConn(c *mtproto.Conn, r *mtproto.R
 		if err != nil {
 			return nil, nil, nil, err
 		}
+		name = documentFileName(documentMedia.Attributes, name)
 	}
 
 	// Assembly is the one step in this handler the send path's dedup cannot
@@ -730,8 +731,8 @@ func (h *handlers) handleSendMediaAfterReplyOnConn(c *mtproto.Conn, r *mtproto.R
 					previewThumb = nil
 				}
 			}
-			file, aerr = h.assembleFileWithGrantMode(r.Ctx, r.UserID, clientFileID, parts, name,
-				documentMedia.MimeType, documentSubtypeRights(documentMedia.Attributes), previewThumb, false)
+			file, aerr = h.assembleFileWithGrantMode(r.Ctx, r.UserID, clientFileID, parts, name, documentMedia.MimeType,
+				documentSubtypeRights(documentMedia.Attributes), documentAttributes(documentMedia.Attributes), previewThumb, false)
 			if aerr == nil {
 				h.discardDocumentThumb(r.Ctx, r.UserID, thumb)
 			}
@@ -1229,13 +1230,14 @@ func (h *handlers) uploadPartsForAssembly(
 // upload even with a small cutoff.
 func (h *handlers) assembleFile(
 	ctx context.Context, userID, clientFileID int64, parts int, name, mimeType string, subtypeRights []string,
+	attributes *store.DocumentAttributes,
 ) (store.File, error) {
-	return h.assembleFileWithGrantMode(ctx, userID, clientFileID, parts, name, mimeType, subtypeRights, nil, false)
+	return h.assembleFileWithGrantMode(ctx, userID, clientFileID, parts, name, mimeType, subtypeRights, attributes, nil, false)
 }
 
 func (h *handlers) assembleFileWithGrantMode(
 	ctx context.Context, userID, clientFileID int64, parts int, name, mimeType string, subtypeRights []string,
-	thumb tg.InputFileClass, createGrant bool,
+	attributes *store.DocumentAttributes, thumb tg.InputFileClass, createGrant bool,
 ) (store.File, error) {
 	refs, total, err := h.uploadPartsForAssembly(ctx, userID, clientFileID, parts)
 	if err != nil {
@@ -1268,7 +1270,7 @@ func (h *handlers) assembleFileWithGrantMode(
 	}
 	preview := h.documentPreview(ctx, userID, thumb, total, grantTTL)
 	file, err := h.store.AllocateAndCompleteDocumentFileWithPreview(ctx, userID, total,
-		sanitizeMIME(mimeType), sanitizeFileName(name), h.maxUserStorageBytes, subtypeRights, grantTTL, preview, put)
+		sanitizeMIME(mimeType), sanitizeFileName(name), h.maxUserStorageBytes, subtypeRights, attributes, grantTTL, preview, put)
 	if preview != nil && err == nil && file.PhotoDerivatives == nil {
 		h.photoThumbs.RecordFailure(photothumb.FailurePersistence)
 	}

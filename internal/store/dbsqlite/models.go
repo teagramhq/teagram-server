@@ -416,19 +416,20 @@ type ErasureStreamCounter struct {
 }
 
 type File struct {
-	ID            int64
-	UploaderID    int64
-	AccessHash    int64
-	Size          int64
-	MimeType      string
-	FileName      string
-	Stored        bool
-	Date          pgtype.Timestamptz
-	SubtypeRights []string
-	MediaKind     string
-	Width         *int32
-	Height        *int32
-	ContentSha256 []byte
+	ID                 int64
+	UploaderID         int64
+	AccessHash         int64
+	Size               int64
+	MimeType           string
+	FileName           string
+	Stored             bool
+	Date               pgtype.Timestamptz
+	SubtypeRights      []string
+	MediaKind          string
+	Width              *int32
+	Height             *int32
+	ContentSha256      []byte
+	DocumentAttributes []byte
 }
 
 type FileUploadGrant struct {

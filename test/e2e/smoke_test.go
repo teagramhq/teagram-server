@@ -159,6 +159,10 @@ func TestSmoke(t *testing.T) {
 		t.Parallel()
 		testSmokeUploadMedia(t)
 	})
+	t.Run("sent-document", func(t *testing.T) {
+		t.Parallel()
+		testSmokeSentDocument(t)
+	})
 	t.Run("uploads-disabled", func(t *testing.T) {
 		t.Parallel()
 		testSmokeUploadsDisabled(t)

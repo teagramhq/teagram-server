@@ -329,9 +329,9 @@ func (h *handlers) channelMessageToTL(m store.ChannelMessage, viewerID int64, me
 	return channelMessageToTLWithStickerCatalog(m, viewerID, media, broadcast, h.stickerSets, dcIDs...)
 }
 
-// documentToTL names a stored file on the wire. It echoes only the supported
-// filename and animated marker; M5 does not decode document bodies, so it
-// cannot honestly claim an image size or duration it did not measure.
+// documentToTL names a stored file on the wire. It echoes the filename, the
+// animated marker and the image size, video and audio attributes the sender
+// declared; nothing here is measured off the bytes.
 //
 // FileReference is the 8-byte big-endian file id — a placeholder, the same
 // posture as the peer access_hash. It is echoed deterministically and ignored
@@ -350,6 +350,7 @@ func (h *handlers) documentToTL(f store.File) *tg.Document {
 	if slices.Contains(f.SubtypeRights, "send_gifs") {
 		d.Attributes = append(d.Attributes, &tg.DocumentAttributeAnimated{})
 	}
+	d.Attributes = append(d.Attributes, documentAttributesToTL(f.Attributes)...)
 	if f.FileName != "" {
 		d.Attributes = append(d.Attributes, &tg.DocumentAttributeFilename{FileName: f.FileName})
 	}

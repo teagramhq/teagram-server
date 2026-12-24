@@ -67,6 +67,7 @@ func (h *handlers) handleUploadMedia(r *mtproto.Request) (bin.Encoder, error) {
 		if err != nil {
 			return nil, err
 		}
+		name = documentFileName(documentMedia.Attributes, name)
 		mediaRights = documentSubtypeRights(documentMedia.Attributes)
 	}
 
@@ -107,7 +108,8 @@ func (h *handlers) handleUploadMedia(r *mtproto.Request) (bin.Encoder, error) {
 		file, err = h.assemblePhotoFileWithUploadGrant(r.Ctx, r.UserID, clientFileID, parts, name, photoChecksum)
 	} else {
 		thumb := documentThumb(documentMedia)
-		file, err = h.assembleFileWithGrantMode(r.Ctx, r.UserID, clientFileID, parts, name, documentMedia.MimeType, mediaRights, thumb, true)
+		file, err = h.assembleFileWithGrantMode(r.Ctx, r.UserID, clientFileID, parts, name, documentMedia.MimeType,
+			mediaRights, documentAttributes(documentMedia.Attributes), thumb, true)
 		if err == nil {
 			h.discardDocumentThumb(r.Ctx, r.UserID, thumb)
 		}

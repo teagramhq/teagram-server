@@ -49,7 +49,7 @@ func TestStickerSetTakedownUnavailableFilesSucceedsAndAuditsUnhashedCount(t *tes
 		t.Fatalf("create sticker-set owner: %v", err)
 	}
 	data := []byte("sticker bytes")
-	file, err := st.AllocateAndCompleteFile(ctx, owner.ID, int64(len(data)), "image/webp", "sticker.webp", 1<<20, nil, func(file store.File) error {
+	file, err := st.AllocateAndCompleteFile(ctx, owner.ID, int64(len(data)), "image/webp", "sticker.webp", 1<<20, nil, nil, func(file store.File) error {
 		_, putErr := blobs.Put(ctx, blob.Key(file.ID), bytes.NewReader(data))
 		return putErr
 	})
@@ -167,7 +167,7 @@ func TestStickerSetTakedownEnvelopeFailureSucceedsAndAudits(t *testing.T) {
 		t.Fatalf("create sticker-set owner: %v", err)
 	}
 	data := []byte("sticker bytes")
-	file, err := st.AllocateAndCompleteFile(ctx, owner.ID, int64(len(data)), "image/webp", "sticker.webp", 1<<20, nil, func(file store.File) error {
+	file, err := st.AllocateAndCompleteFile(ctx, owner.ID, int64(len(data)), "image/webp", "sticker.webp", 1<<20, nil, nil, func(file store.File) error {
 		_, putErr := blobs.Put(ctx, blob.Key(file.ID), bytes.NewReader(data))
 		return putErr
 	})

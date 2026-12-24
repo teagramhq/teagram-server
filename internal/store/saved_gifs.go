@@ -71,8 +71,12 @@ func (s *Store) SavedGIFs(ctx context.Context, ownerID int64) ([]File, error) {
 	ids := make([]int64, len(rows))
 	byID := make(map[int64]File, len(rows))
 	for i, row := range rows {
+		file, err := fileFromRow(row)
+		if err != nil {
+			return nil, fmt.Errorf("saved GIFs: %w", err)
+		}
 		ids[i] = row.ID
-		byID[row.ID] = fileFromRow(row)
+		byID[row.ID] = file
 	}
 	if err := attachDerivatives(ctx, s.q, ids, byID); err != nil {
 		return nil, fmt.Errorf("saved GIFs: %w", err)

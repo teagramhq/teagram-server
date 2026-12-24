@@ -56,6 +56,7 @@ func (q *Queries) CurrentProfilePhotoForDownload(ctx context.Context, arg Curren
 		&i.Width,
 		&i.Height,
 		&i.ContentSha256,
+		&i.DocumentAttributes,
 	)
 	return i, err
 }
@@ -355,6 +356,7 @@ func (q *Queries) ProfilePhotoForDownload(ctx context.Context, arg ProfilePhotoF
 		&i.Width,
 		&i.Height,
 		&i.ContentSha256,
+		&i.DocumentAttributes,
 	)
 	return i, err
 }

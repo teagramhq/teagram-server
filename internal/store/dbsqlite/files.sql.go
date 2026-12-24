@@ -132,6 +132,7 @@ func (q *Queries) CurrentChannelPeerPhotoForDownload(ctx context.Context, arg Cu
 		&i.Width,
 		&i.Height,
 		&i.ContentSha256,
+		&i.DocumentAttributes,
 	)
 	return i, err
 }
@@ -177,6 +178,7 @@ func (q *Queries) CurrentChannelPhotoForDownload(ctx context.Context, arg Curren
 		&i.Width,
 		&i.Height,
 		&i.ContentSha256,
+		&i.DocumentAttributes,
 	)
 	return i, err
 }
@@ -222,6 +224,7 @@ func (q *Queries) CurrentChatPeerPhotoForDownload(ctx context.Context, arg Curre
 		&i.Width,
 		&i.Height,
 		&i.ContentSha256,
+		&i.DocumentAttributes,
 	)
 	return i, err
 }
@@ -268,6 +271,7 @@ func (q *Queries) CurrentChatPhotoForDownload(ctx context.Context, arg CurrentCh
 		&i.Width,
 		&i.Height,
 		&i.ContentSha256,
+		&i.DocumentAttributes,
 	)
 	return i, err
 }
@@ -769,6 +773,7 @@ func (q *Queries) FileForDownload(ctx context.Context, arg FileForDownloadParams
 		&i.Width,
 		&i.Height,
 		&i.ContentSha256,
+		&i.DocumentAttributes,
 	)
 	return i, err
 }
@@ -857,6 +862,7 @@ func (q *Queries) FilesByIDs(ctx context.Context, ids []int64) ([]File, error) {
 			&i.Width,
 			&i.Height,
 			&i.ContentSha256,
+			&i.DocumentAttributes,
 		); err != nil {
 			return nil, err
 		}
@@ -923,19 +929,20 @@ func (q *Queries) FreshPhotoFileForAttach(ctx context.Context, arg FreshPhotoFil
 }
 
 const insertFile = `-- name: InsertFile :one
-INSERT INTO files (uploader_id, access_hash, size, mime_type, file_name, subtype_rights)
-VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+INSERT INTO files (uploader_id, access_hash, size, mime_type, file_name, subtype_rights, document_attributes)
+VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
 RETURNING *;
 
 `
 
 type InsertFileParams struct {
-	UploaderID    int64
-	AccessHash    int64
-	Size          int64
-	MimeType      string
-	FileName      string
-	SubtypeRights []string
+	UploaderID         int64
+	AccessHash         int64
+	Size               int64
+	MimeType           string
+	FileName           string
+	SubtypeRights      []string
+	DocumentAttributes []byte
 }
 
 func (q *Queries) InsertFile(ctx context.Context, arg InsertFileParams) (File, error) {
@@ -946,6 +953,7 @@ func (q *Queries) InsertFile(ctx context.Context, arg InsertFileParams) (File, e
 		arg.MimeType,
 		arg.FileName,
 		arg.SubtypeRights,
+		arg.DocumentAttributes,
 	)
 	var i File
 	err := row.Scan(
@@ -962,6 +970,7 @@ func (q *Queries) InsertFile(ctx context.Context, arg InsertFileParams) (File, e
 		&i.Width,
 		&i.Height,
 		&i.ContentSha256,
+		&i.DocumentAttributes,
 	)
 	return i, err
 }

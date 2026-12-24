@@ -22,7 +22,7 @@ func TestDocumentPreviewPublishesUnderItsDocument(t *testing.T) {
 	upload := func(maxBytes int64) store.File {
 		t.Helper()
 		file, err := s.AllocateAndCompleteDocumentFileWithPreview(ctx, owner.ID, int64(len(original)),
-			"video/mp4", "clip.mp4", maxBytes, []string{"send_videos"}, 0, preview,
+			"video/mp4", "clip.mp4", maxBytes, []string{"send_videos"}, nil, 0, preview,
 			func(file store.File) error {
 				_, err := store.BlobsOf(s).Put(ctx, blob.Key(file.ID), bytes.NewReader(original))
 				return err
