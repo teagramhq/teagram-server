@@ -2093,6 +2093,8 @@ type ForwardSource struct {
 	FileID int64
 	// StickerDocumentID is a separate built-in catalogue identity; 0 = no sticker.
 	StickerDocumentID int64
+	// GroupedID is the source's album id; 0 = not part of an album.
+	GroupedID int64
 }
 
 // ForwardedMessage is one forwarded message returned by ForwardMessages, carrying
@@ -2107,7 +2109,8 @@ type ForwardedMessage struct {
 // ForwardMessages forwards one or more messages owned by userID to a destination.
 // The destination is a 1:1 peer (peerType=PeerTypeUser) or a chat (peerType=PeerTypeChat).
 // The sender as its own 1:1 peer is Saved Messages: each source stores one copy.
-// Each forwarded message is a new message row with FwdFrom populated.
+// Each forwarded message is a new message row with FwdFrom populated. Sources
+// that share an album stay an album under a grouped id of their own.
 // Returns the per-owner pts for each affected user and a slice of sent IDs.
 //
 // Ownership: the caller must own every user/chat source (be its sender or a
@@ -2190,6 +2193,11 @@ func (s *Store) ForwardMessages(ctx context.Context, fromID int64, destPeerType 
 		}
 	}
 	if err = lockChannelForwardSources(ctx, qtx, fromID, sources); err != nil {
+		return nil, nil, err
+	}
+	// After the channel snapshot, which is what names a channel source's album.
+	albumIDs, err := forwardAlbumIDs(sources)
+	if err != nil {
 		return nil, nil, err
 	}
 	stickerDocumentIDs := make([]int64, 0, len(sources))
@@ -2311,6 +2319,10 @@ func (s *Store) ForwardMessages(ctx context.Context, fromID int64, destPeerType 
 			fwdChannelPost = &src.ChannelPost
 			fwdPostAuthor = src.PostAuthor
 		}
+		var groupedID *int64
+		if id, ok := albumIDs[src.GroupedID]; ok {
+			groupedID = &id
+		}
 
 		if destPeerType == PeerTypeUser {
 			// 1:1 forward: insert sender + recipient rows. Saved Messages and
@@ -2334,7 +2346,7 @@ func (s *Store) ForwardMessages(ctx context.Context, fromID int64, destPeerType 
 				PeerLocalID: rb.LocalID, FanoutID: 0, ActionType: 0, ActionUserID: 0,
 				FileID: src.FileID, StickerDocumentID: stickerDocumentID, ReplyToMsgID: nil,
 				FwdFromID: &fwdFromID, FwdDate: fwdDate, FwdChannelID: fwdChannelID, FwdChannelPost: fwdChannelPost,
-				FwdPostAuthor: fwdPostAuthor,
+				FwdPostAuthor: fwdPostAuthor, GroupedID: groupedID,
 			}); err != nil {
 				return nil, nil, fmt.Errorf("insert sender forward: %w", err)
 			}
@@ -2352,7 +2364,7 @@ func (s *Store) ForwardMessages(ctx context.Context, fromID int64, destPeerType 
 					PeerLocalID: sb.LocalID, FanoutID: 0, ActionType: 0, ActionUserID: 0,
 					FileID: src.FileID, StickerDocumentID: stickerDocumentID, ReplyToMsgID: nil,
 					FwdFromID: &fwdFromID, FwdDate: fwdDate, FwdChannelID: fwdChannelID, FwdChannelPost: fwdChannelPost,
-					FwdPostAuthor: fwdPostAuthor,
+					FwdPostAuthor: fwdPostAuthor, GroupedID: groupedID,
 				}); err != nil {
 					return nil, nil, fmt.Errorf("insert dest forward: %w", err)
 				}
@@ -2405,7 +2417,7 @@ func (s *Store) ForwardMessages(ctx context.Context, fromID int64, destPeerType 
 					PeerLocalID: 0, FanoutID: fanoutID, ActionType: 0, ActionUserID: 0,
 					FileID: src.FileID, StickerDocumentID: stickerDocumentID, ReplyToMsgID: nil,
 					FwdFromID: &fwdFromID, FwdDate: fwdDate, FwdChannelID: fwdChannelID, FwdChannelPost: fwdChannelPost,
-					FwdPostAuthor: fwdPostAuthor,
+					FwdPostAuthor: fwdPostAuthor, GroupedID: groupedID,
 				}); err != nil {
 					return nil, nil, fmt.Errorf("insert forward %d: %w", uid, err)
 				}
@@ -2432,6 +2444,28 @@ func (s *Store) ForwardMessages(ctx context.Context, fromID int64, destPeerType 
 		return nil, nil, fmt.Errorf("commit: %w", err)
 	}
 	return perOwner, sentMsgs, nil
+}
+
+// forwardAlbumIDs draws a fresh grouped id for each album the batch carries at
+// least two items of, keyed by the source's grouped id. A lone item forwards as
+// a plain message.
+func forwardAlbumIDs(sources []ForwardSource) (map[int64]int64, error) {
+	items := make(map[int64]int)
+	ids := make(map[int64]int64)
+	for _, src := range sources {
+		if src.GroupedID == 0 {
+			continue
+		}
+		items[src.GroupedID]++
+		if items[src.GroupedID] == 2 {
+			id, err := NewGroupedID()
+			if err != nil {
+				return nil, err
+			}
+			ids[src.GroupedID] = id
+		}
+	}
+	return ids, nil
 }
 
 // lockChannelForwardSources authorizes and snapshots channel sources while
@@ -2517,6 +2551,10 @@ func lockChannelForwardSources(ctx context.Context, qtx Querier, fromID int64, s
 		sources[i].StickerDocumentID = 0
 		if row.StickerDocumentID != nil {
 			sources[i].StickerDocumentID = *row.StickerDocumentID
+		}
+		sources[i].GroupedID = 0
+		if row.GroupedID != nil {
+			sources[i].GroupedID = *row.GroupedID
 		}
 	}
 	return nil

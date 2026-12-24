@@ -14,8 +14,6 @@ import (
 	"github.com/teagramhq/teagram-server/internal/store"
 )
 
-const savedForwardSticker = int64(-5642)
-
 func savedForwardFile(t *testing.T, s *store.Store, ownerID int64, photo bool) store.File {
 	t.Helper()
 	ctx := context.Background()
@@ -98,9 +96,70 @@ func messageContent(t *testing.T, m *tg.Message) string {
 		if !ok {
 			t.Fatalf("document = %T", media.Document)
 		}
+		for _, attribute := range doc.Attributes {
+			if _, ok := attribute.(*tg.DocumentAttributeSticker); ok {
+				return fmt.Sprintf("%s sticker %d", m.Message, doc.ID)
+			}
+		}
 		return fmt.Sprintf("%s document %d", m.Message, doc.ID)
 	default:
 		return fmt.Sprintf("%s %T", m.Message, media)
+	}
+}
+
+// fwdHeader renders the fields of a forward header.
+func fwdHeader(from tg.PeerClass, date, channelPost int, postAuthor string) string {
+	return fmt.Sprintf("from %v at %d post %d by %q", from, date, channelPost, postAuthor)
+}
+
+// savedCopy is what one copy must read back as. album names the forwarded
+// album the copy belongs to and is empty for a message sent on its own.
+type savedCopy struct {
+	content, header, album string
+	sourceGroupedID        int64
+}
+
+// assertCopies compares stored or delivered messages with the expected copies.
+// Members of one forwarded album share a grouped id that neither the source nor
+// any other album uses.
+func assertCopies(t *testing.T, where string, got []*tg.Message, want []savedCopy) {
+	t.Helper()
+	if len(got) != len(want) {
+		t.Fatalf("%s: %d messages, want %d", where, len(got), len(want))
+	}
+	groups := map[string]int64{}
+	albums := map[int64]string{}
+	for i, m := range got {
+		if content := messageContent(t, m); content != want[i].content {
+			t.Fatalf("%s: message %d = %q, want %q", where, i, content, want[i].content)
+		}
+		fwd, ok := m.GetFwdFrom()
+		if !ok {
+			t.Fatalf("%s: message %d has no forward header", where, i)
+		}
+		from, _ := fwd.GetFromID()
+		post, _ := fwd.GetChannelPost()
+		author, _ := fwd.GetPostAuthor()
+		if header := fwdHeader(from, fwd.Date, post, author); header != want[i].header {
+			t.Fatalf("%s: message %d header = %s, want %s", where, i, header, want[i].header)
+		}
+		groupedID, grouped := m.GetGroupedID()
+		if want[i].album == "" {
+			if grouped {
+				t.Fatalf("%s: message %d is grouped as %d, want no group", where, i, groupedID)
+			}
+			continue
+		}
+		if !grouped || groupedID == 0 || groupedID == want[i].sourceGroupedID {
+			t.Fatalf("%s: message %d grouped id = %d (set %v), want a fresh one", where, i, groupedID, grouped)
+		}
+		if previous, ok := groups[want[i].album]; ok && previous != groupedID {
+			t.Fatalf("%s: album %s split between %d and %d", where, want[i].album, previous, groupedID)
+		}
+		if previous, ok := albums[groupedID]; ok && previous != want[i].album {
+			t.Fatalf("%s: albums %s and %s share grouped id %d", where, previous, want[i].album, groupedID)
+		}
+		groups[want[i].album], albums[groupedID] = groupedID, want[i].album
 	}
 }
 
@@ -134,6 +193,13 @@ func TestForwardMessagesToSelfFromEverySource(t *testing.T) {
 	other := mustUser(t, s, "+15555642102")
 	outsider := mustUser(t, s, "+15555642103")
 
+	stickerSet := getStickerSet(t, fullChannelDispatcher(s), me.ID, &tg.InputStickerSetShortName{ShortName: "twemoji_reactions"}, 0)
+	stickerDocument, ok := stickerSet.Documents[0].(*tg.Document)
+	if !ok {
+		t.Fatalf("sticker document = %T", stickerSet.Documents[0])
+	}
+	sticker := stickerDocument.ID
+
 	// Private chat: text, photo, file, sticker and an album from the other side.
 	photo, file := savedForwardFile(t, s, other.ID, true), savedForwardFile(t, s, other.ID, false)
 	for i, m := range []struct {
@@ -144,7 +210,7 @@ func TestForwardMessagesToSelfFromEverySource(t *testing.T) {
 			t.Fatalf("send private: %v", err)
 		}
 	}
-	if _, _, _, _, err := s.SendStickerMessageWithEntities(ctx, other.ID, me.ID, "", 103, savedForwardSticker, 0, nil); err != nil {
+	if _, _, _, _, err := s.SendStickerMessageWithEntities(ctx, other.ID, me.ID, "", 103, sticker, 0, nil); err != nil {
 		t.Fatalf("send private sticker: %v", err)
 	}
 	if _, err := s.SendUserAlbum(ctx, me.ID, savedForwardAlbum(t, s, other.ID, 110)); err != nil {
@@ -156,7 +222,6 @@ func TestForwardMessagesToSelfFromEverySource(t *testing.T) {
 	if err != nil {
 		t.Fatalf("create chat: %v", err)
 	}
-	sticker := savedForwardSticker
 	for i, f := range []store.FanOut{
 		{Text: "group text"},
 		{Text: "group photo", FileID: savedForwardFile(t, s, other.ID, true).ID},
@@ -194,7 +259,7 @@ func TestForwardMessagesToSelfFromEverySource(t *testing.T) {
 	if _, _, _, err = s.PostChannelMessage(ctx, channel.ID, other.ID, "channel file", 302, &channelFile, 0); err != nil {
 		t.Fatalf("post file: %v", err)
 	}
-	if _, _, _, err = s.PostChannelStickerAsWithEntities(ctx, channel.ID, other.ID, "", 303, savedForwardSticker, 0, nil); err != nil {
+	if _, _, _, err = s.PostChannelStickerAsWithEntities(ctx, channel.ID, other.ID, "", 303, sticker, 0, nil); err != nil {
 		t.Fatalf("post sticker: %v", err)
 	}
 	if _, err = s.PostChannelAlbumAs(ctx, channel.ID, 0, savedForwardAlbum(t, s, other.ID, 310)); err != nil {
@@ -202,7 +267,7 @@ func TestForwardMessagesToSelfFromEverySource(t *testing.T) {
 	}
 
 	self := &tg.InputPeerSelf{}
-	var saved []string
+	var saved []savedCopy
 	var randomID int64 = 5642000
 	forward := func(t *testing.T, from tg.InputPeerClass, ids []int) (*tg.MessagesForwardMessagesRequest, []int) {
 		t.Helper()
@@ -222,13 +287,7 @@ func TestForwardMessagesToSelfFromEverySource(t *testing.T) {
 	assertSaved := func(t *testing.T, before store.State, ids []int) {
 		t.Helper()
 		history := oldestFirstHistory(t, s, me.ID, self)
-		reloaded := make([]string, 0, len(history))
-		for _, m := range history {
-			reloaded = append(reloaded, messageContent(t, m))
-		}
-		if !slices.Equal(reloaded, saved) {
-			t.Fatalf("saved history = %q, want %q", reloaded, saved)
-		}
+		assertCopies(t, "saved history", history, saved)
 		enc, err := api.GetDifferenceForTest(s, me.ID, &tg.UpdatesGetDifferenceRequest{Pts: before.Pts, Date: before.Date})
 		if err != nil {
 			t.Fatalf("difference: %v", err)
@@ -237,13 +296,20 @@ func TestForwardMessagesToSelfFromEverySource(t *testing.T) {
 		if !ok {
 			t.Fatalf("difference = %T, want *tg.UpdatesDifference", enc)
 		}
-		caughtUp := make([]int, 0, len(diff.NewMessages))
+		caughtUp := make([]*tg.Message, 0, len(diff.NewMessages))
+		caughtUpIDs := make([]int, 0, len(diff.NewMessages))
 		for _, m := range diff.NewMessages {
-			caughtUp = append(caughtUp, m.GetID())
+			msg, ok := m.(*tg.Message)
+			if !ok {
+				t.Fatalf("difference message = %T", m)
+			}
+			caughtUp = append(caughtUp, msg)
+			caughtUpIDs = append(caughtUpIDs, msg.ID)
 		}
-		if !slices.Equal(caughtUp, ids) {
-			t.Fatalf("difference message ids = %v, want %v", caughtUp, ids)
+		if !slices.Equal(caughtUpIDs, ids) {
+			t.Fatalf("difference message ids = %v, want %v", caughtUpIDs, ids)
 		}
+		assertCopies(t, "difference", caughtUp, saved[len(saved)-len(ids):])
 		state := ownerUpdateState(t, s, me.ID)
 		if state.Pts != before.Pts+len(ids) || state.UnreadCount != before.UnreadCount {
 			t.Fatalf("state = %+v, want pts %d and unread %d", state, before.Pts+len(ids), before.UnreadCount)
@@ -251,12 +317,13 @@ func TestForwardMessagesToSelfFromEverySource(t *testing.T) {
 	}
 
 	for _, source := range []struct {
-		name string
-		peer tg.InputPeerClass
+		name    string
+		peer    tg.InputPeerClass
+		channel bool
 	}{
-		{"private", api.InputPeerUser(me.ID, other.ID)},
-		{"group", api.InputPeerChat(me.ID, chat.ID)},
-		{"channel", api.InputPeerChannel(me.ID, channel.ID)},
+		{"private", api.InputPeerUser(me.ID, other.ID), false},
+		{"group", api.InputPeerChat(me.ID, chat.ID), false},
+		{"channel", api.InputPeerChannel(me.ID, channel.ID), true},
 	} {
 		t.Run(source.name, func(t *testing.T) {
 			messages := oldestFirstHistory(t, s, me.ID, source.peer)
@@ -264,9 +331,23 @@ func TestForwardMessagesToSelfFromEverySource(t *testing.T) {
 				t.Fatalf("source messages = %d, want 6", len(messages))
 			}
 			var ids []int
+			stickers := 0
 			for _, m := range messages {
 				ids = append(ids, m.ID)
-				saved = append(saved, messageContent(t, m))
+				want := savedCopy{content: messageContent(t, m), header: fwdHeader(&tg.PeerUser{UserID: other.ID}, m.Date, 0, "")}
+				if source.channel {
+					want.header = fwdHeader(&tg.PeerChannel{ChannelID: channel.ID}, m.Date, m.ID, "")
+				}
+				if groupedID, ok := m.GetGroupedID(); ok {
+					want.album, want.sourceGroupedID = source.name, groupedID
+				}
+				if want.content == fmt.Sprintf(" sticker %d", sticker) {
+					stickers++
+				}
+				saved = append(saved, want)
+			}
+			if stickers != 1 {
+				t.Fatalf("source stickers = %d, want the one catalogue sticker", stickers)
 			}
 			before := ownerUpdateState(t, s, me.ID)
 
@@ -284,15 +365,33 @@ func TestForwardMessagesToSelfFromEverySource(t *testing.T) {
 		})
 	}
 
+	// A saved album forwarded again is a new album; one of its photos forwarded
+	// alone is a plain message.
 	t.Run("saved messages", func(t *testing.T) {
-		messages := oldestFirstHistory(t, s, me.ID, self)
-		if len(messages) == 0 {
-			t.Fatal("saved history is empty")
+		history := oldestFirstHistory(t, s, me.ID, self)
+		if len(history) < 6 {
+			t.Fatalf("saved history = %d messages, want at least 6", len(history))
 		}
-		saved = append(saved, messageContent(t, messages[0]))
-		before := ownerUpdateState(t, s, me.ID)
-		_, copies := forward(t, self, []int{messages[0].ID})
-		assertSaved(t, before, copies)
+		for _, tc := range []struct {
+			album    string
+			messages []*tg.Message
+		}{{"saved again", history[4:6]}, {"", history[4:5]}} {
+			var ids []int
+			for _, m := range tc.messages {
+				groupedID, ok := m.GetGroupedID()
+				if !ok {
+					t.Fatalf("saved message %d is not part of an album", m.ID)
+				}
+				ids = append(ids, m.ID)
+				saved = append(saved, savedCopy{
+					content: messageContent(t, m), header: fwdHeader(&tg.PeerUser{UserID: me.ID}, m.Date, 0, ""),
+					album: tc.album, sourceGroupedID: groupedID,
+				})
+			}
+			before := ownerUpdateState(t, s, me.ID)
+			_, copies := forward(t, self, ids)
+			assertSaved(t, before, copies)
+		}
 	})
 
 	t.Run("unreadable source", func(t *testing.T) {

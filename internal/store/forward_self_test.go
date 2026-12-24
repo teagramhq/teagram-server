@@ -153,3 +153,56 @@ func TestForwardToSelfRefusesUnreadableChannelSource(t *testing.T) {
 		t.Fatalf("refused forward stored something: pts %d -> %d", before.Pts, got.Pts)
 	}
 }
+
+// Forwards to a person and to a group share the insert with Saved Messages: two
+// items of an album keep one new grouped id across every copy, a lone item none.
+func TestForwardKeepsAlbumsGroupedForEveryDestination(t *testing.T) {
+	t.Parallel()
+	s := open(t)
+	ctx := context.Background()
+	me := mustUser(t, s, "+15555642021")
+	friend := mustUser(t, s, "+15555642022")
+	chat, err := s.CreateChat(ctx, me.ID, "destination", []int64{friend.ID})
+	if err != nil {
+		t.Fatalf("create chat: %v", err)
+	}
+	source := send(t, s, friend, me, "item", 5642021)
+	const album, lone = int64(5642022), int64(5642023)
+	sources := make([]store.ForwardSource, 3)
+	for i, groupedID := range []int64{album, album, lone} {
+		sources[i] = forwardSourceOf(source)
+		sources[i].GroupedID = groupedID
+	}
+
+	for i, destination := range []struct {
+		name     string
+		peerType store.PeerType
+		peerID   int64
+	}{
+		{"person", store.PeerTypeUser, friend.ID},
+		{"group", store.PeerTypeChat, chat.ID},
+	} {
+		base := int64(5642030 + 10*i)
+		_, sent, err := s.ForwardMessages(ctx, me.ID, destination.peerType, destination.peerID, sources, []int64{base, base + 1, base + 2})
+		if err != nil || len(sent) != 3 {
+			t.Fatalf("%s: sent=%d err=%v", destination.name, len(sent), err)
+		}
+		first, second := sent[0].Message.GroupedID, sent[1].Message.GroupedID
+		if first == nil || second == nil || *first != *second || *first == album || sent[2].Message.GroupedID != nil {
+			t.Fatalf("%s: grouped ids = %v, %v, %v; want one new id on the album only", destination.name, first, second, sent[2].Message.GroupedID)
+		}
+		peerID := destination.peerID
+		if destination.peerType == store.PeerTypeUser {
+			peerID = me.ID
+		}
+		history, err := s.History(ctx, friend.ID, destination.peerType, peerID, 0, 3)
+		if err != nil || len(history) != 3 {
+			t.Fatalf("%s: recipient history = %d, err %v", destination.name, len(history), err)
+		}
+		// Newest first: the lone item, then the two album items.
+		if history[0].GroupedID != nil || history[1].GroupedID == nil || *history[1].GroupedID != *first ||
+			history[2].GroupedID == nil || *history[2].GroupedID != *first {
+			t.Fatalf("%s: recipient grouping differs from the sender's: %+v", destination.name, history)
+		}
+	}
+}

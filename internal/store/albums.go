@@ -2,6 +2,8 @@ package store
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"math"
@@ -26,6 +28,19 @@ type AlbumItem struct {
 	RandomID   int64
 	Text       string
 	Entities   []PollDescriptionEntity
+}
+
+// NewGroupedID draws a non-zero album id from crypto/rand.
+func NewGroupedID() (int64, error) {
+	var b [8]byte
+	for {
+		if _, err := rand.Read(b[:]); err != nil {
+			return 0, fmt.Errorf("read random grouped id: %w", err)
+		}
+		if id := int64(binary.BigEndian.Uint64(b[:])); id != 0 { //nolint:gosec // G115: opaque 64-bit id, sign irrelevant
+			return id, nil
+		}
+	}
 }
 
 // AlbumSend is one album send. GroupedID is drawn by the caller, never taken

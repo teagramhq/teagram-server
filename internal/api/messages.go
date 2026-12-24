@@ -1764,12 +1764,17 @@ func (h *handlers) handleForwardMessagesAfterReplyOnConn(c *mtproto.Conn, r *mtp
 		if m.StickerDocumentID != nil {
 			stickerDocumentID = *m.StickerDocumentID
 		}
+		groupedID := int64(0)
+		if m.GroupedID != nil {
+			groupedID = *m.GroupedID
+		}
 		sources = append(sources, store.ForwardSource{
 			FromID:            m.FromID,
 			Date:              m.Date,
 			Text:              m.Text,
 			FileID:            m.FileID,
 			StickerDocumentID: stickerDocumentID,
+			GroupedID:         groupedID,
 		})
 	}
 
