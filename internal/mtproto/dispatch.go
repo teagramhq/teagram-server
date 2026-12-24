@@ -460,6 +460,21 @@ func requestBindsAuthorizationWithPolicy(body *bin.Buffer, authorizationID int64
 // in answered, or one waiting on a request that failed. With
 // signUpClosed the listener refuses every auth.signUp.
 func requestBindsAuthorizationAtMessage(body *bin.Buffer, authorizationID, messageID int64, depth int, allowReCaptcha, signUpClosed bool, keyKind AuthKeyKind, oldest time.Time, answered *answeredRequests) bool {
+	found := false
+	tooDeep := walkAuthorizationChanges(body, authorizationID, messageID, depth, allowReCaptcha, signUpClosed, keyKind, oldest, answered,
+		func(authorizationChange) { found = true })
+	return found || tooDeep
+}
+
+// authorizationChange is one request that can change the authorization.
+type authorizationChange struct {
+	msgID int64
+	after int64 // the invokeAfterMsg dependency, 0 when there is none
+}
+
+// walkAuthorizationChanges visits every request in body that can change the
+// authorization. It reports whether body nests too deeply to list them all.
+func walkAuthorizationChanges(body *bin.Buffer, authorizationID, messageID int64, depth int, allowReCaptcha, signUpClosed bool, keyKind AuthKeyKind, oldest time.Time, answered *answeredRequests, visit func(authorizationChange)) bool {
 	if body == nil {
 		return false
 	}
@@ -479,50 +494,59 @@ func requestBindsAuthorizationAtMessage(body *bin.Buffer, authorizationID, messa
 		if err := packed.Decode(b); err != nil {
 			return false
 		}
-		return requestBindsAuthorizationAtMessage(&bin.Buffer{Buf: packed.Data}, authorizationID, messageID, depth+1, allowReCaptcha, signUpClosed, keyKind, oldest, answered)
+		return walkAuthorizationChanges(&bin.Buffer{Buf: packed.Data}, authorizationID, messageID, depth+1, allowReCaptcha, signUpClosed, keyKind, oldest, answered, visit)
 	case proto.MessageContainerTypeID:
 		var container proto.MessageContainer
 		if err := container.Decode(b); err != nil {
 			return false
 		}
+		tooDeep := false
 		for _, message := range container.Messages {
-			if requestBindsAuthorizationAtMessage(&bin.Buffer{Buf: message.Body}, authorizationID, message.ID, depth+1, allowReCaptcha, signUpClosed, keyKind, oldest, answered) {
-				return true
+			if walkAuthorizationChanges(&bin.Buffer{Buf: message.Body}, authorizationID, message.ID, depth+1, allowReCaptcha, signUpClosed, keyKind, oldest, answered, visit) {
+				tooDeep = true
 			}
 		}
-		return false
+		return tooDeep
 	default:
 		var alwaysRefused bool
-		id, alwaysRefused, err = enclosedInvokeMethodID(b, id, allowReCaptcha, messageID, answered)
+		var after int64
+		id, after, alwaysRefused, err = enclosedInvokeMethodID(b, id, allowReCaptcha, messageID, answered)
 		if err != nil || alwaysRefused || (!oldest.IsZero() && msgIDTime(messageID).Before(oldest)) {
 			return false
 		}
 		if answered.contains(messageID) {
 			return false
 		}
-		// An unbound temporary key can bind and nothing else here. Every other
-		// kind of key is refused a bind.
-		if keyKind == AuthKeyTemporaryUnbound {
-			return id == tg.AuthBindTempAuthKeyRequestTypeID
+		if methodChangesAuthorization(id, b, authorizationID, keyKind, signUpClosed) {
+			visit(authorizationChange{msgID: messageID, after: after})
 		}
-		switch id {
-		case tg.AuthBindTempAuthKeyRequestTypeID:
-			return keyKind == AuthKeyUnknown
-		case tg.AuthCheckPasswordRequestTypeID,
-			tg.AuthLogOutRequestTypeID,
-			tg.AuthSignInRequestTypeID:
+		return false
+	}
+}
+
+func methodChangesAuthorization(id uint32, body *bin.Buffer, authorizationID int64, keyKind AuthKeyKind, signUpClosed bool) bool {
+	// An unbound temporary key can bind and nothing else here. Every other
+	// kind of key is refused a bind.
+	if keyKind == AuthKeyTemporaryUnbound {
+		return id == tg.AuthBindTempAuthKeyRequestTypeID
+	}
+	switch id {
+	case tg.AuthBindTempAuthKeyRequestTypeID:
+		return keyKind == AuthKeyUnknown
+	case tg.AuthCheckPasswordRequestTypeID,
+		tg.AuthLogOutRequestTypeID,
+		tg.AuthSignInRequestTypeID:
+		return true
+	case tg.AuthSignUpRequestTypeID:
+		return !signUpClosed
+	case tg.AccountResetAuthorizationRequestTypeID:
+		var reset tg.AccountResetAuthorizationRequest
+		if err := reset.Decode(body); err != nil {
 			return true
-		case tg.AuthSignUpRequestTypeID:
-			return !signUpClosed
-		case tg.AccountResetAuthorizationRequestTypeID:
-			var reset tg.AccountResetAuthorizationRequest
-			if err := reset.Decode(b); err != nil {
-				return true
-			}
-			return reset.Hash == authorizationID
-		default:
-			return false
 		}
+		return reset.Hash == authorizationID
+	default:
+		return false
 	}
 }
 
@@ -557,7 +581,7 @@ func requestIsSelfRevocation(req *Request) bool {
 	if err != nil {
 		return false
 	}
-	id, _, err = enclosedInvokeMethodID(b, id, true, req.MsgID, nil)
+	id, _, _, err = enclosedInvokeMethodID(b, id, true, req.MsgID, nil)
 	if err != nil || (req.rpcTypeIDSet && req.rpcTypeID != id) {
 		return false
 	}
@@ -954,7 +978,7 @@ func (h *invokeAfterMsgHandler) onMessage(c *Conn, req *Request) error {
 	refuseUnsupported := func(innerID uint32) error {
 		if isInvokeWrapper(innerID) {
 			var err error
-			innerID, _, err = enclosedInvokeMethodID(req.BodyBuffer(), innerID, allowReCaptcha, req.MsgID, nil)
+			innerID, _, _, err = enclosedInvokeMethodID(req.BodyBuffer(), innerID, allowReCaptcha, req.MsgID, nil)
 			if err != nil {
 				return err
 			}
@@ -1085,9 +1109,11 @@ func (h *invokeAfterMsgHandler) onMessage(c *Conn, req *Request) error {
 // enclosedInvokeMethodID walks supported wrapper bodies without dispatching
 // them, returning the leaf constructor for refusal accounting. In particular,
 // a nested folder mutation must still spend its attempt budget and repair only
-// its requester even though the wrapper form itself is unsupported.
-func enclosedInvokeMethodID(b *bin.Buffer, id uint32, allowReCaptcha bool, messageID int64, answered *answeredRequests) (uint32, bool, error) {
+// its requester even though the wrapper form itself is unsupported. It also
+// returns the msg_id an invokeAfterMsg on the way waits for, or 0.
+func enclosedInvokeMethodID(b *bin.Buffer, id uint32, allowReCaptcha bool, messageID int64, answered *answeredRequests) (uint32, int64, bool, error) {
 	obj := &peekIDObject{}
+	var after int64
 	alwaysRefused := false
 	for isInvokeWrapper(id) {
 		wrapperID := id
@@ -1119,21 +1145,22 @@ func enclosedInvokeMethodID(b *bin.Buffer, id uint32, allowReCaptcha bool, messa
 		case tg.InvokeWithMessagesRangeRequestTypeID:
 			r = &tg.InvokeWithMessagesRangeRequest{Query: obj}
 		default:
-			return id, alwaysRefused, nil
+			return id, after, alwaysRefused, nil
 		}
 		if err := r.Decode(b); err != nil {
-			return 0, alwaysRefused, err
+			return 0, after, alwaysRefused, err
 		}
 		id = obj.TypeID
 		switch wrapperID {
 		case tg.InvokeAfterMsgRequestTypeID:
+			after = invokeAfter.MsgID
 			alwaysRefused = alwaysRefused || !invokeAfterMsgDependencyValid(invokeAfter.MsgID, messageID) ||
 				answered.failed(invokeAfter.MsgID) || isInvokeWrapper(id)
 		case tg.InvokeWithReCaptchaRequestTypeID:
 			alwaysRefused = alwaysRefused || !allowReCaptcha || (id != tg.AuthSendCodeRequestTypeID && id != tg.AuthCheckPasswordRequestTypeID && id != tg.AuthSignUpRequestTypeID)
 		}
 	}
-	return id, alwaysRefused, nil
+	return id, after, alwaysRefused, nil
 }
 
 func invokeAfterMsgDependencyValid(dependencyID, messageID int64) bool {

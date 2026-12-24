@@ -48,7 +48,7 @@ func TestPeerFrameReaderBackpressure(t *testing.T) {
 				reader.join()
 				<-senderDone
 			})
-			reader.prefetch(false)
+			reader.prefetch(nil)
 			for i := 1; i <= tc.admitted; i++ {
 				select {
 				case got := <-sent:

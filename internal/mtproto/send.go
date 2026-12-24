@@ -248,7 +248,8 @@ type Conn struct {
 	// so the peer reader can distinguish an expired local write from peer loss.
 	activeWriteDeadline     time.Time
 	writeDeadlineGeneration uint64
-	onFrameAdmitted         func(bindsAuthorization bool)
+	onFrameAdmitted         func(hold *frameHold)
+	frameHold               *frameHold // the latest admitted frame's; guarded by writeMu
 	// answerSignal wakes the peer reader after a request is answered.
 	answerSignal    chan struct{}
 	frameReceivedAt time.Time
@@ -2051,10 +2052,8 @@ func (c *Conn) sendResult(req *Request, msg bin.Encoder, onSuccess func()) error
 				failed:      req.rpcResult != RPCResultSuccess,
 			})
 			c.recordRPCOutcome(req.MsgID, req.SessionID, req.rpcResult == RPCResultSuccess)
-			select {
-			case c.answerSignal <- struct{}{}:
-			default:
-			}
+			c.releaseRefusedLocked(req.SessionID, req.MsgID, req.rpcResult)
+			c.signalAnswer()
 			if onSuccess != nil {
 				onSuccess()
 			}

@@ -30,13 +30,26 @@ func serveHoldRelease(t *testing.T, store *logoutReadAheadAckStore, handler Hand
 
 func serveStoreHoldRelease(t *testing.T, key crypto.AuthKey, store AuthKeyStore, handler Handler) *holdReleaseSocket {
 	t.Helper()
+	return startHoldRelease(t, key, New(exchange.PrivateKey{}, 2, store, handler, nil))
+}
+
+// serveCheckedHoldRelease keeps the msg_id time check the server runs in
+// production.
+func serveCheckedHoldRelease(t *testing.T, key crypto.AuthKey, store AuthKeyStore, handler Handler) *holdReleaseSocket {
+	t.Helper()
+	server := New(exchange.PrivateKey{}, 2, store, handler, nil)
+	server.checkMsgIDTime = true
+	return startHoldRelease(t, key, server)
+}
+
+func startHoldRelease(t *testing.T, key crypto.AuthKey, server *Server) *holdReleaseSocket {
+	t.Helper()
 	s := &holdReleaseSocket{
 		t:      t,
 		key:    key,
 		wire:   &queuedFrameConn{registrationTestFrameConn: newRegistrationTestFrameConn(), in: make(chan []byte)},
 		served: make(chan error, 1),
 	}
-	server := New(exchange.PrivateKey{}, 2, store, handler, nil)
 	go func() {
 		diagnostics := newTransportCloseDiagnostics(transportTCP, "hold-release", time.Now())
 		s.served <- server.serveConnModeWithDiagnostics(t.Context(), t.Context(), s.wire, netip.Addr{}, nil, nil, true, server.handler, diagnostics)
@@ -230,44 +243,62 @@ func TestInvokeAfterMsgLogOutHoldFollowsDependencyOutcome(t *testing.T) {
 
 // A queued logOut waiting on a concurrent request stops holding ACKs as soon
 // as that request fails, though no frame is admitted or received meanwhile.
+// That holds while the serve loop still waits for another concurrent request.
 func TestConcurrentDependencyFailureReleasesHeldAcks(t *testing.T) {
 	t.Parallel()
-	for name, lastArrivesAfter := range map[string]bool{"queued": false, "arrives after": true} {
-		t.Run(name, func(t *testing.T) {
+	for _, test := range []struct {
+		name             string
+		lastArrivesAfter bool
+		otherRunning     bool // a second concurrent request outlives the failure
+	}{
+		{name: "queued"},
+		{name: "arrives after", lastArrivesAfter: true},
+		{name: "queued behind another concurrent request", otherRunning: true},
+		{name: "arrives after with another concurrent request", lastArrivesAfter: true, otherRunning: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
 			synctest.Test(t, func(t *testing.T) {
-				const countersID, slowID, logOutID, lastID = 1 << 32, 2 << 32, 3 << 32, 4 << 32
-				counters, slow := make(chan struct{}), make(chan struct{})
+				const countersID, otherID, logOutID, lastID = 1 << 32, 2 << 32, 3 << 32, 4 << 32
+				counters, other := make(chan struct{}), make(chan struct{})
 				var logOuts atomic.Int32
 				s := serveHoldRelease(t, &logoutReadAheadAckStore{key: ackTestKey()}, concurrentCounters(func(c *Conn, req *Request) error {
 					switch req.MsgID {
 					case countersID:
 						<-counters
 						return c.SendErr(req, tgerr.New(400, "PEER_ID_INVALID"))
-					case slowID:
-						<-slow
+					case otherID:
+						<-other
 					case logOutID:
 						logOuts.Add(1)
 					}
 					return c.SendResult(req, &tg.BoolTrue{})
 				}))
 
-				s.send(countersID, &tg.MessagesGetSearchCountersRequest{Peer: &tg.InputPeerEmpty{}})
-				s.send(slowID, &tg.HelpGetConfigRequest{})
+				search := &tg.MessagesGetSearchCountersRequest{Peer: &tg.InputPeerEmpty{}}
+				s.send(countersID, search)
+				if test.otherRunning {
+					s.send(otherID, search)
+				} else {
+					s.send(otherID, &tg.HelpGetConfigRequest{})
+				}
 				s.send(logOutID, &tg.InvokeAfterMsgRequest{MsgID: countersID, Query: &tg.AuthLogOutRequest{}})
-				if !lastArrivesAfter {
+				if !test.lastArrivesAfter {
 					s.send(lastID, &tg.HelpGetConfigRequest{})
 				}
 				close(counters)
 				synctest.Wait()
-				if lastArrivesAfter {
+				if test.lastArrivesAfter {
 					s.send(lastID, &tg.HelpGetConfigRequest{})
 				}
 				if !s.ackedAtDeadline(lastID) {
-					t.Error("request behind the refused logOut was not acknowledged while the slow request ran")
+					t.Error("request behind the refused logOut was not acknowledged while the other request ran")
+				}
+				if got := logOuts.Load(); got != 0 {
+					t.Errorf("logOut ran %d times, want 0", got)
 				}
 
-				close(slow)
+				close(other)
 				s.close()
 				if got := logOuts.Load(); got != 0 {
 					t.Errorf("logOut ran %d times, want 0", got)
@@ -275,6 +306,104 @@ func TestConcurrentDependencyFailureReleasesHeldAcks(t *testing.T) {
 			})
 		})
 	}
+}
+
+// A container holds later ACKs only while one of its entries can still change
+// the authorization. A refused entry no longer can; one that succeeded, asked
+// for the password or failed with an unknown outcome still may have.
+func TestRefusedContainerEntryReleasesHeldAcks(t *testing.T) {
+	t.Parallel()
+	signIn := &tg.AuthSignInRequest{}
+	invalid := tgerr.New(400, "PHONE_CODE_INVALID")
+	for _, test := range []struct {
+		name    string
+		answer  *tgerr.Error // nil answers the sign-in with a result
+		second  bin.Encoder
+		wantAck bool
+	}{
+		{name: "refused", answer: invalid, second: &tg.HelpGetConfigRequest{}, wantAck: true},
+		{name: "rate limited", answer: tgerr.New(420, "FLOOD_WAIT_30"), second: &tg.HelpGetConfigRequest{}, wantAck: true},
+		{name: "succeeded", second: &tg.HelpGetConfigRequest{}},
+		{name: "password required", answer: tgerr.New(401, "SESSION_PASSWORD_NEEDED"), second: &tg.HelpGetConfigRequest{}},
+		{name: "internal error", answer: tgerr.New(500, "INTERNAL"), second: &tg.HelpGetConfigRequest{}},
+		{name: "refused before another change", answer: invalid, second: &tg.AuthLogOutRequest{}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				const signInID, secondID, containerID, lastID = 1 << 32, 2 << 32, 3 << 32, 4 << 32
+				second := make(chan struct{})
+				s := serveHoldRelease(t, &logoutReadAheadAckStore{key: ackTestKey()}, HandlerFunc(func(c *Conn, req *Request) error {
+					switch req.MsgID {
+					case signInID:
+						if test.answer != nil {
+							return c.SendErr(req, test.answer)
+						}
+					case secondID:
+						<-second
+					}
+					return c.SendResult(req, &tg.BoolTrue{})
+				}))
+
+				s.send(containerID, &proto.MessageContainer{Messages: []proto.Message{
+					containerMessage(t, signInID, signIn),
+					containerMessage(t, secondID, test.second),
+				}})
+				s.send(lastID, &tg.HelpGetConfigRequest{})
+				if got := s.ackedAtDeadline(lastID); got != test.wantAck {
+					t.Errorf("acknowledged behind the container = %t, want %t", got, test.wantAck)
+				}
+
+				close(second)
+				s.close()
+			})
+		})
+	}
+}
+
+// An entry can grow too old to execute while it waits for the one ahead of it.
+// It is refused with a bad_msg_notification, which releases the hold as well.
+func TestExpiredContainerEntryReleasesHeldAcks(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		// A second short of too old when the container arrives.
+		now := time.Now().Add(-msgIDMaxPast + time.Second).Unix()
+		firstID, signInID, secondID := now<<32, now<<32+4, (time.Now().Unix()<<32)+8
+		containerID, lastID := secondID+4, secondID+8
+		first, second := make(chan struct{}), make(chan struct{})
+		var signIns atomic.Int32
+		store := &logoutReadAheadAckStore{key: ackTestKey()}
+		s := serveCheckedHoldRelease(t, store.key, store, HandlerFunc(func(c *Conn, req *Request) error {
+			switch req.MsgID {
+			case firstID:
+				<-first
+			case signInID:
+				signIns.Add(1)
+			case secondID:
+				<-second
+			}
+			return c.SendResult(req, &tg.BoolTrue{})
+		}))
+
+		s.send(containerID, &proto.MessageContainer{Messages: []proto.Message{
+			containerMessage(t, firstID, &tg.HelpGetConfigRequest{}),
+			containerMessage(t, signInID, &tg.AuthSignInRequest{}),
+			containerMessage(t, secondID, &tg.HelpGetConfigRequest{}),
+		}})
+		s.send(lastID, &tg.HelpGetConfigRequest{})
+		time.Sleep(2 * time.Second)
+		close(first)
+		synctest.Wait()
+		if !s.ackedAtDeadline(lastID) {
+			t.Error("request behind the expired sign-in was not acknowledged while the slow request ran")
+		}
+
+		close(second)
+		s.close()
+		if got := signIns.Load(); got != 0 {
+			t.Errorf("signIn ran %d times, want 0", got)
+		}
+	})
 }
 
 // A concurrent answer must not end the hold of an authorization change that

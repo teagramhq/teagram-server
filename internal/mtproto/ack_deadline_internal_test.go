@@ -580,7 +580,7 @@ func TestReaderStopsBindingLookupAtReadDeadline(t *testing.T) {
 				ctx, cancel := context.WithCancel(t.Context())
 				defer cancel()
 				reader := &peerFrameReader{server: server, requestCtx: ctx, transport: wire, conn: c}
-				reader.prefetch(false)
+				reader.prefetch(nil)
 				<-store.started
 				if fail {
 					close(store.release)

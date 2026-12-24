@@ -383,9 +383,7 @@ func (s *Server) rpcHandle(ctx context.Context, c *Conn, b *bin.Buffer, userID i
 		handler = s.handler
 	}
 	if c.onFrameAdmitted != nil {
-		c.onFrameAdmitted(requestBindsAuthorizationAtMessage(req.Buf, c.AuthKeyID(), req.MsgID, 0,
-			handlerAllowsInvokeWithReCaptcha(handler), c.signUpClosed, req.KeyKind, s.oldestExecutableMsgTime(),
-			c.currentAnsweredRequests()))
+		c.onFrameAdmitted(c.holdFrameAcks(req, handlerAllowsInvokeWithReCaptcha(handler), s.oldestExecutableMsgTime()))
 	}
 	if scheduled, err := s.dispatchConcurrentRPC(c, req, handler); scheduled {
 		if completeErr := req.completeSessionCreatedBarrier(c, err); completeErr != nil {
@@ -482,6 +480,7 @@ func (s *Server) handleWithHandler(c *Conn, req *Request, handler Handler) (err 
 			break
 		}
 		if code := msgIDTimeError(req.MsgID, s.clock.Now()); code != 0 {
+			c.releaseUnanswered(req)
 			return c.sendBadMsgNotification(req, code)
 		}
 	}
@@ -642,6 +641,9 @@ func (s *Server) handleWithHandler(c *Conn, req *Request, handler Handler) (err 
 	if c != nil && !req.contentRPCAdmitted {
 		execute, err := c.admitContentRPC(req)
 		if err != nil || !execute {
+			if err == nil {
+				c.releaseUnanswered(req)
+			}
 			return err
 		}
 		req.contentRPCAdmitted = true

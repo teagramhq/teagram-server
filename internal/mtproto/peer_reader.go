@@ -33,7 +33,7 @@ type peerFrameReader struct {
 	conn         *Conn
 	frames       chan peerFrameResult
 	demand       chan struct{}
-	prefetchMode chan bool
+	prefetchMode chan *frameHold
 	stop         chan struct{}
 	done         chan struct{}
 	enabled      bool
@@ -48,7 +48,7 @@ func (r *peerFrameReader) start() {
 	}
 	r.frames = make(chan peerFrameResult)
 	r.demand = make(chan struct{})
-	r.prefetchMode = make(chan bool)
+	r.prefetchMode = make(chan *frameHold)
 	r.stop = make(chan struct{})
 	r.done = make(chan struct{})
 	go r.run()
@@ -56,10 +56,10 @@ func (r *peerFrameReader) start() {
 
 // Start read-ahead on the first admitted frame, then resume receipts
 // whenever the serve loop resolves the frame that held them.
-func (r *peerFrameReader) prefetch(holdAcks bool) {
+func (r *peerFrameReader) prefetch(hold *frameHold) {
 	r.start()
 	r.enabled = true
-	r.prefetchMode <- holdAcks
+	r.prefetchMode <- hold
 }
 
 func (r *peerFrameReader) run() {
@@ -74,7 +74,8 @@ func (r *peerFrameReader) run() {
 	var buffered int
 	var receiving <-chan peerFrameResult
 	// Receipts wait on the frame the serve loop has taken, or on a queued one.
-	loopHold, queueHold := false, false
+	var loopHold *frameHold
+	queueHold := false
 	enabled, requested, ended := false, false, false
 	for {
 		if receiving == nil && !ended && (enabled || requested) && len(queue) < peerQueueFrames && buffered < peerQueueBytes {
@@ -124,15 +125,17 @@ func (r *peerFrameReader) run() {
 				<-receiving
 			}
 			return
-		case loopHold = <-r.prefetchMode:
+		case hold := <-r.prefetchMode:
 			enabled = true
-			if !loopHold {
+			// Every request in it may already have been refused.
+			if loopHold = hold.active(); loopHold == nil {
 				queueHold = r.resumeHeldAcks(queue)
 			}
 		case <-r.conn.answerSignal:
-			// A concurrent answer can end a queued frame's wait while no frame
-			// is due to arrive or be admitted.
-			if !loopHold {
+			// A concurrent answer can end a queued frame's wait, or refuse what
+			// the taken frame held for, while no frame is due to arrive or be
+			// admitted.
+			if loopHold = loopHold.active(); loopHold == nil {
 				queueHold = r.resumeHeldAcks(queue)
 			}
 		case <-r.demand:
@@ -145,7 +148,7 @@ func (r *peerFrameReader) run() {
 			r.adoptReceipts(result.ackAdmission, queue)
 			queue = append(queue, result)
 			buffered += result.frame.Len()
-			if !loopHold && !queueHold {
+			if loopHold == nil && !queueHold {
 				queueHold = r.resumeHeldAcks(queue)
 			}
 		case output <- first:
@@ -153,7 +156,8 @@ func (r *peerFrameReader) run() {
 			// The hold leaves the queue with its frame: no answer may lift it
 			// before the serve loop's next prefetch.
 			if a := first.ackAdmission; a != nil && a.authBinding && !a.missingBinding {
-				loopHold = true
+				// Admission replaces this with the frame's own hold.
+				loopHold = &frameHold{}
 			}
 			buffered -= first.frame.Len()
 			queue[0] = peerFrameResult{}

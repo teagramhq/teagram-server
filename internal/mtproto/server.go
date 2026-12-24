@@ -1697,17 +1697,17 @@ func (s *Server) serveConnModeWithDiagnostics(readCtx, requestCtx context.Contex
 	releaseFrameAuthBinding := func() {
 		if frameAuthHold {
 			frameAuthHold = false
-			peerReader.prefetch(false)
+			peerReader.prefetch(nil)
 		}
 	}
 	if peerReader != nil {
-		conn.onFrameAdmitted = func(bindsAuthorization bool) {
+		conn.onFrameAdmitted = func(hold *frameHold) {
 			conn.admitAckBinding(s)
 			// Every admitted frame rechecks the held ones: this one may have
 			// registered a newly signed-in key, or an earlier one answered what
 			// they wait on.
-			peerReader.prefetch(bindsAuthorization)
-			frameAuthHold = bindsAuthorization
+			peerReader.prefetch(hold)
+			frameAuthHold = hold != nil
 		}
 	}
 	readFrame := func(readDeadline time.Time, idleDeadline bool) error {

@@ -113,7 +113,7 @@ func TestReadAheadCopyOfDispatchingMessageSendsNoEarlyAck(t *testing.T) {
 		const msgID = 1 << 32
 		frame := ackTestFrame(t, key, msgID, &tg.HelpGetConfigRequest{})
 		reader := &peerFrameReader{server: server, requestCtx: t.Context(), transport: wire, conn: c}
-		reader.prefetch(false)
+		reader.prefetch(nil)
 		wire.in <- frame
 		_, _, admission, err := reader.next(t.Context(), time.Time{}, false)
 		if err != nil {

@@ -368,15 +368,6 @@ func (b *readAheadAckBinding) matches(r AuthKeyResolution) bool {
 	return b.key == r.key && b.authorizationID == AuthKeyIDInt64(r.AuthorizationKeyID()) && b.userID == r.userID
 }
 
-// currentAnsweredRequests reads the current key and session's answers from the
-// replay cache. Registering the socket has cleared the binding that carries
-// them by the time its frame is classified.
-func (c *Conn) currentAnsweredRequests() *answeredRequests {
-	c.writeMu.Lock()
-	defer c.writeMu.Unlock()
-	return c.rpcReplay.answeredIn(c.authKey.IntID(), c.sessionID)
-}
-
 // admitAckBinding publishes the reader's admission unless one is current.
 func (c *Conn) admitAckBinding(s *Server) {
 	c.writeMu.Lock()
@@ -395,6 +386,91 @@ func (c *Conn) admitAckBinding(s *Server) {
 		keys: s.keys, pendingLifetime: s.pendingLoginLifetime,
 		answered: c.rpcReplay.answeredIn(c.authKey.IntID(), c.sessionID),
 	})
+}
+
+// frameHold keeps later acknowledgements back while a request in the admitted
+// frame can still change the authorization.
+type frameHold struct {
+	session int64
+	pending []authorizationChange // guarded by writeMu
+	// kept is set once a change may have taken effect, or when the frame nests
+	// too deeply to list its changes. Guarded by writeMu.
+	kept     bool
+	released atomic.Bool // read by the peer reader, which must not take writeMu
+}
+
+// active returns h while it still holds acknowledgements, else nil.
+func (h *frameHold) active() *frameHold {
+	if h == nil || h.released.Load() {
+		return nil
+	}
+	return h
+}
+
+// holdFrameAcks returns the hold of an admitted frame, nil when nothing in it
+// can change the authorization. It classifies under writeMu so that no answer
+// falls between reading the answered requests and publishing the hold.
+func (c *Conn) holdFrameAcks(req *Request, allowReCaptcha bool, oldest time.Time) *frameHold {
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+	hold := &frameHold{session: c.sessionID}
+	hold.kept = walkAuthorizationChanges(req.Buf, c.AuthKeyID(), req.MsgID, 0, allowReCaptcha, c.signUpClosed,
+		req.KeyKind, oldest, c.rpcReplay.answeredIn(c.authKey.IntID(), c.sessionID),
+		func(change authorizationChange) { hold.pending = append(hold.pending, change) })
+	if !hold.kept && len(hold.pending) == 0 {
+		hold = nil
+	}
+	c.frameHold = hold
+	return hold
+}
+
+// releaseRefusedLocked applies one request's outcome to the admitted frame's
+// hold; an empty result means it was refused without an rpc_result. A refused
+// request changes nothing, and neither does one waiting on a request that
+// failed. writeMu must be held.
+func (c *Conn) releaseRefusedLocked(session, msgID int64, result RPCResultClass) {
+	hold := c.frameHold
+	if hold.active() == nil || hold.session != session {
+		return
+	}
+	failed := result != "" && result != RPCResultSuccess
+	hold.pending = slices.DeleteFunc(hold.pending, func(change authorizationChange) bool {
+		if failed && change.after != 0 && change.after == msgID {
+			return true
+		}
+		if change.msgID != msgID {
+			return false
+		}
+		switch result {
+		case "", RPCResultInvalidRequest, RPCResultUnauthenticated, RPCResultUnauthorized, RPCResultRateLimited:
+			return true
+		default:
+			// It succeeded, asked for the password or may have committed
+			// before failing.
+			hold.kept = true
+			return false
+		}
+	})
+	if hold.kept || len(hold.pending) != 0 {
+		return
+	}
+	hold.released.Store(true)
+	c.signalAnswer()
+}
+
+// releaseUnanswered records a request refused without an rpc_result.
+func (c *Conn) releaseUnanswered(req *Request) {
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+	c.releaseRefusedLocked(req.SessionID, req.MsgID, "")
+}
+
+// signalAnswer wakes the peer reader without waiting for it.
+func (c *Conn) signalAnswer() {
+	select {
+	case c.answerSignal <- struct{}{}:
+	default:
+	}
 }
 
 // Only the reader can release these receipts, in socket order. Keep the
