@@ -249,8 +249,10 @@ type Conn struct {
 	activeWriteDeadline     time.Time
 	writeDeadlineGeneration uint64
 	onFrameAdmitted         func(bindsAuthorization bool)
-	frameReceivedAt         time.Time
-	concurrentRPCs          concurrentRPCSet
+	// answerSignal wakes the peer reader after a request is answered.
+	answerSignal    chan struct{}
+	frameReceivedAt time.Time
+	concurrentRPCs  concurrentRPCSet
 
 	// dialogFilterRecovery is connection-local coverage state for content-free
 	// folder invalidations. Its immutable snapshots are replaced with CAS so a
@@ -954,6 +956,7 @@ func newConn(
 		writeTimeout: writeTimeout,
 		log:          log,
 		pushDrained:  make(chan struct{}),
+		answerSignal: make(chan struct{}, 1),
 	}
 	conn.sessionCreated.Store(readySessionCreatedBarrier())
 	conn.dialogFilterRecovery.Store(&dialogFilterRecovery{firstDifference: true})
@@ -2048,6 +2051,10 @@ func (c *Conn) sendResult(req *Request, msg bin.Encoder, onSuccess func()) error
 				failed:      req.rpcResult != RPCResultSuccess,
 			})
 			c.recordRPCOutcome(req.MsgID, req.SessionID, req.rpcResult == RPCResultSuccess)
+			select {
+			case c.answerSignal <- struct{}{}:
+			default:
+			}
 			if onSuccess != nil {
 				onSuccess()
 			}

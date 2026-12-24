@@ -364,15 +364,17 @@ type readAheadAckBinding struct {
 	answered *answeredRequests
 }
 
-func (b *readAheadAckBinding) answeredRequests() *answeredRequests {
-	if b == nil {
-		return nil
-	}
-	return b.answered
-}
-
 func (b *readAheadAckBinding) matches(r AuthKeyResolution) bool {
 	return b.key == r.key && b.authorizationID == AuthKeyIDInt64(r.AuthorizationKeyID()) && b.userID == r.userID
+}
+
+// currentAnsweredRequests reads the current key and session's answers from the
+// replay cache. Registering the socket has cleared the binding that carries
+// them by the time its frame is classified.
+func (c *Conn) currentAnsweredRequests() *answeredRequests {
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+	return c.rpcReplay.answeredIn(c.authKey.IntID(), c.sessionID)
 }
 
 // admitAckBinding publishes the reader's admission unless one is current.
