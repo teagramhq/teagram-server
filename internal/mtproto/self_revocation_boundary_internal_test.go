@@ -197,6 +197,10 @@ func TestFrameAfterSelfRevocationAnswerIsNotQueued(t *testing.T) {
 		} {
 			t.Run(revocation.name+"/"+tt.name, func(t *testing.T) {
 				t.Parallel()
+				// Created outside the bubble to run on the real clock: the fake one
+				// cannot advance while the wait for the write boundary is spinning.
+				stampCtx, cancelStamp := context.WithTimeout(context.Background(), 30*time.Second)
+				defer cancelStamp()
 				synctest.Test(t, func(t *testing.T) {
 					key := ackTestKey()
 					store := &logoutReadAheadAckStore{key: key}
@@ -301,10 +305,7 @@ func TestFrameAfterSelfRevocationAnswerIsNotQueued(t *testing.T) {
 						t.Fatal("deadline cleanup did not capture the connection")
 					}
 					boundary := conn.lastUserRemovedResultAt.Load()
-					for range 10000 {
-						if boundary != 0 {
-							break
-						}
+					for boundary == 0 && stampCtx.Err() == nil {
 						runtime.Gosched()
 						boundary = conn.lastUserRemovedResultAt.Load()
 					}
