@@ -1134,14 +1134,11 @@ func (h *handlers) resendFileID(ctx context.Context, userID, randomID int64) (in
 }
 
 // viewOnceDocument reports an uploaded document carrying a view-once timer.
-// Storing one as an ordinary message would silently make it permanent.
+// Storing one as an ordinary message would silently make it permanent. A timer
+// of 0 is no timer.
 func viewOnceDocument(media tg.InputMediaClass) bool {
 	document, ok := media.(*tg.InputMediaUploadedDocument)
-	if !ok || document == nil {
-		return false
-	}
-	_, timed := document.GetTTLSeconds()
-	return timed
+	return ok && document != nil && document.TTLSeconds != 0
 }
 
 // documentThumb returns the client's thumbnail input, or nil when it sent none.

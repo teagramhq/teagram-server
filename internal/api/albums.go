@@ -267,7 +267,8 @@ func (h *handlers) handleSendMultiMediaAfterReplyOnConn(c *mtproto.Conn, r *mtpr
 // albumItems reads the client's album entries. Only a stored-file reference
 // with no extra options is accepted: uploaded media must go through
 // uploadMedia first, and spoilers, timers and live photos are not served. A
-// video cover is ignored without looking up the photo it names. Every item needs its own non-zero random_id, and no file may appear
+// timer of 0 is no timer: the web client puts it on every item. A video cover
+// is ignored without looking up the photo it names. Every item needs its own non-zero random_id, and no file may appear
 // twice.
 func albumItems(ctx context.Context, h *handlers, viewerID int64, multi []tg.InputSingleMedia) ([]store.AlbumItem, error) {
 	items := make([]store.AlbumItem, 0, len(multi))
@@ -285,7 +286,7 @@ func albumItems(ctx context.Context, h *handlers, viewerID int64, multi []tg.Inp
 			if !ok || photo == nil || media.Spoiler || media.LivePhoto || media.Video != nil {
 				return nil, errMediaInvalid
 			}
-			if _, ok := media.GetTTLSeconds(); ok {
+			if media.TTLSeconds != 0 {
 				return nil, errMediaInvalid
 			}
 			item.FileID, item.AccessHash, item.Photo = photo.ID, photo.AccessHash, true
@@ -297,7 +298,7 @@ func albumItems(ctx context.Context, h *handlers, viewerID int64, multi []tg.Inp
 			if _, ok := media.GetVideoTimestamp(); ok {
 				return nil, errMediaInvalid
 			}
-			if _, ok := media.GetTTLSeconds(); ok {
+			if media.TTLSeconds != 0 {
 				return nil, errMediaInvalid
 			}
 			item.FileID, item.AccessHash = document.ID, document.AccessHash
