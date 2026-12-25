@@ -31,7 +31,7 @@ func chatCopiesSnapshot(t *testing.T, s *store.Store, chatID int64, users ...sto
 }
 
 type editableChatMessages struct {
-	text, photo, document int
+	text, photo, document, sticker int
 }
 
 func sendEditableChatMessages(t *testing.T, s *store.Store, author store.User, chatID, firstID int64) editableChatMessages {
@@ -64,10 +64,28 @@ func sendEditableChatMessages(t *testing.T, s *store.Store, author store.User, c
 	if err != nil {
 		t.Fatalf("send document: %v", err)
 	}
+	set := getStickerSet(t, fullChannelDispatcher(s), author.ID, &tg.InputStickerSetShortName{ShortName: "twemoji_reactions"}, 0).Set
+	full := getStickerSet(t, fullChannelDispatcher(s), author.ID, &tg.InputStickerSetID{ID: set.ID, AccessHash: set.AccessHash}, 0)
+	if len(full.Documents) == 0 {
+		t.Fatal("sticker set has no documents")
+	}
+	catalogue, ok := full.Documents[0].(*tg.Document)
+	if !ok {
+		t.Fatalf("sticker document = %T", full.Documents[0])
+	}
+	sticker, err := api.SendMediaForTest(s, author.ID, blobs, api.TestMaxUserStorageBytes, &tg.MessagesSendMediaRequest{
+		Peer:    peer,
+		Media:   &tg.InputMediaDocument{ID: &tg.InputDocument{ID: catalogue.ID, AccessHash: catalogue.AccessHash}},
+		Message: "original sticker caption", RandomID: firstID + 3,
+	})
+	if err != nil {
+		t.Fatalf("send sticker: %v", err)
+	}
 	return editableChatMessages{
 		text:     messageOf(t, text).ID,
 		photo:    messageOf(t, photo).ID,
 		document: messageOf(t, document).ID,
+		sticker:  messageOf(t, sticker).ID,
 	}
 }
 
@@ -81,15 +99,18 @@ func editChatMessageText(s *store.Store, user store.User, chatID int64, localID 
 func TestBasicChatEditFollowsDefaultRestrictions(t *testing.T) {
 	t.Parallel()
 	for i, tc := range []struct {
-		name                  string
-		rights                tg.ChatBannedRights
-		text, photo, document bool // whether the member's edit is refused
+		name   string
+		rights tg.ChatBannedRights
+		// whether the member's edit is refused
+		text, photo, document, sticker bool
 	}{
-		{name: "send messages", rights: tg.ChatBannedRights{SendMessages: true}, text: true, photo: true, document: true},
+		{name: "send messages", rights: tg.ChatBannedRights{SendMessages: true}, text: true, photo: true, document: true, sticker: true},
 		{name: "send plain", rights: tg.ChatBannedRights{SendPlain: true}, text: true},
-		{name: "send media", rights: tg.ChatBannedRights{SendMedia: true}, photo: true, document: true},
+		{name: "send media", rights: tg.ChatBannedRights{SendMedia: true}, photo: true, document: true, sticker: true},
 		{name: "send photos", rights: tg.ChatBannedRights{SendPhotos: true}, photo: true},
-		{name: "send docs", rights: tg.ChatBannedRights{SendDocs: true}, document: true},
+		{name: "send docs", rights: tg.ChatBannedRights{SendDocs: true}, document: true, sticker: true},
+		{name: "send stickers", rights: tg.ChatBannedRights{SendStickers: true}, sticker: true},
+		{name: "send gifs", rights: tg.ChatBannedRights{SendGifs: true}},
 		{name: "change info", rights: tg.ChatBannedRights{ChangeInfo: true}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -115,6 +136,7 @@ func TestBasicChatEditFollowsDefaultRestrictions(t *testing.T) {
 				{kind: "text", localID: memberOwn.text, refused: tc.text},
 				{kind: "photo caption", localID: memberOwn.photo, refused: tc.photo},
 				{kind: "document caption", localID: memberOwn.document, refused: tc.document},
+				{kind: "sticker caption", localID: memberOwn.sticker, refused: tc.sticker},
 			} {
 				before := chatCopiesSnapshot(t, s, chatID, g.creator, member, other)
 				err := editChatMessageText(s, member, chatID, edit.localID, "edited "+edit.kind)
@@ -132,7 +154,7 @@ func TestBasicChatEditFollowsDefaultRestrictions(t *testing.T) {
 				}
 			}
 
-			for _, localID := range []int{creatorOwn.text, creatorOwn.photo, creatorOwn.document} {
+			for _, localID := range []int{creatorOwn.text, creatorOwn.photo, creatorOwn.document, creatorOwn.sticker} {
 				if err := editChatMessageText(s, g.creator, chatID, localID, "creator edit"); err != nil {
 					t.Errorf("creator edit of %d: %v", localID, err)
 				}
@@ -168,5 +190,14 @@ func TestBasicChatRestrictionDoesNotStopClosingAPoll(t *testing.T) {
 		Peer: g.peer(member.ID), ID: messageOf(t, sent).ID, Media: &tg.InputMediaPoll{Poll: poll},
 	}); err != nil {
 		t.Fatalf("close own poll: %v", err)
+	}
+	stored, err := s.PollForMessage(context.Background(), member.ID, store.PollMessageRef{
+		PeerType: store.PeerTypeChat, PeerID: g.chat.ID, LocalID: int64(messageOf(t, sent).ID),
+	})
+	if err != nil {
+		t.Fatalf("reload poll: %v", err)
+	}
+	if !stored.Closed {
+		t.Fatal("poll is still open after the close was accepted")
 	}
 }
