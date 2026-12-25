@@ -752,6 +752,60 @@ func TestConnectionDropReportsSuppressedRequestLogs(t *testing.T) {
 	requireSuppressedCounts(t, sink, "resend of a result produced for another user", 0, 2)
 }
 
+// A worker can refuse a queued request after the serve loop has already ended.
+func TestConnectionDropReportsRequestRefusedByRunningWorker(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		const firstID, repeatedID, queuedID = droppedMsgID, droppedMsgID + 4, droppedMsgID + 16
+		key := ackTestKey()
+		store := &logoutReadAheadAckStore{key: key}
+		store.user.Store(droppedSecondUser)
+		counters := &tg.MessagesGetSearchCountersRequest{Peer: &tg.InputPeerEmpty{}}
+		// The server ends the connection over a frame it cannot decrypt. A
+		// client that hangs up instead stops the queued request before the
+		// refusal.
+		broken := ackTestFrame(t, key, droppedMsgID+20, &tg.HelpGetConfigRequest{})
+		broken[len(broken)-1] ^= 1
+		frames := [][]byte{
+			ackTestFrame(t, key, firstID, &tg.HelpGetConfigRequest{}),
+			ackTestFrame(t, key, repeatedID, &tg.HelpGetConfigRequest{}),
+			// Two requests take both workers, so the third waits in the queue.
+			ackTestFrame(t, key, droppedMsgID+8, counters),
+			ackTestFrame(t, key, droppedMsgID+12, counters),
+			ackTestFrame(t, key, queuedID, counters),
+			broken,
+		}
+		release := make(chan struct{})
+		handler := ConcurrentRPCs(HandlerFunc(func(c *Conn, req *Request) error {
+			if req.MsgID != firstID {
+				<-release
+				return nil
+			}
+			c.writeMu.Lock()
+			defer c.writeMu.Unlock()
+			for _, msgID := range []int64{repeatedID, queuedID} {
+				c.rpcReplay.begin(requestCipherKeyID(req), req.SessionID, msgID, false)
+				c.rpcReplay.record(requestCipherKeyID(req), req.SessionID, msgID, rpcReplayResult{userID: droppedFirstUser, wire: []byte{1}})
+			}
+			return nil
+		}), tg.MessagesGetSearchCountersRequestTypeID)
+		sink := &serverErrorLogSink{}
+		server := New(exchange.PrivateKey{}, 2, store, handler, slog.New(sink))
+
+		done := make(chan error, 1)
+		go func() {
+			done <- server.serveConn(t.Context(), newRegistrationTestFrameConn(frames...), netip.MustParseAddr("203.0.113.7"), nil)
+		}()
+		synctest.Wait()
+		requireSuppressedCounts(t, sink, otherUserResultMessage, 0)
+		close(release)
+		if err := <-done; err == nil || !strings.Contains(err.Error(), "decrypt message") {
+			t.Fatalf("serve = %v, want the broken frame to end the connection", err)
+		}
+		requireSuppressedCounts(t, sink, otherUserResultMessage, 0, 1)
+	})
+}
+
 // Past the bound on per-session floors, the oldest ones merge into a floor that
 // covers every session, so a client cannot shed history by changing sessions.
 func TestRPCOwnerLedgerOverflowRefusesForgottenRequest(t *testing.T) {

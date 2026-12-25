@@ -1564,6 +1564,8 @@ func (s *Server) serveConnModeWithDiagnostics(readCtx, requestCtx context.Contex
 				rErr = errors.Join(rErr, err)
 			}
 		}
+		// A worker can still refuse a request until the wait above returns.
+		conn.flushDroppedRequestLogs()
 		conn.stopAcks()
 		if err := conn.closeServer(); err != nil && rErr == nil && !isDisconnect(err) {
 			failureStage = "connection_cleanup"
@@ -1578,7 +1580,6 @@ func (s *Server) serveConnModeWithDiagnostics(readCtx, requestCtx context.Contex
 	// The drop writes whatever it owes, before the socket closes and never
 	// under any counter lock the sampler would have — there is none.
 	defer conn.FlushUnimplementedLog()
-	defer conn.flushDroppedRequestLogs()
 	b := new(bin.Buffer)
 	var lastTouch touchState
 	var exchangeAttempts int
