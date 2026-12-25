@@ -40,7 +40,7 @@ flowchart LR
 
 Teagram is in early development. Expect breaking changes, and don't rely on it for anything important yet.
 
-Messages are not end-to-end encrypted: whoever operates a server can read them. Voice and video calls and stories are not supported.
+Ordinary chat messages are not end-to-end encrypted: whoever operates a server can read them. Voice and video calls and stories are not supported.
 
 ## Get started
 
