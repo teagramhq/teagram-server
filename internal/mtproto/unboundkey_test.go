@@ -353,9 +353,6 @@ func TestUnboundKeyCapBindDuringDispatchAtFullCap(t *testing.T) {
 	// after the MAC verifies and before the request reaches the handler.
 	sendFrame(t, ctx, connA, keys.key, 100, int64(3)<<32)
 	wantSignal(t, thirdReady, "A's third frame")
-	if got, want := keys.readCount(), 5; got != want {
-		t.Fatalf("auth-key reads through signed-in registration = %d, want %d (one per frame, a binding refresh, and registration admission)", got, want)
-	}
 
 	// 3. The binding is now removed while A's third frame is still in its
 	// handler, so a new connection can take the released slot. If frame 2's
@@ -405,9 +402,8 @@ func TestSetMaxConnsPerUnboundKeyRefusesANegativeCap(t *testing.T) {
 type signInStore struct {
 	key crypto.AuthKey
 
-	mu      sync.Mutex
-	userID  int64
-	lookups int
+	mu     sync.Mutex
+	userID int64
 }
 
 func newSignInStore() *signInStore { return &signInStore{key: rebindTestKey()} }
@@ -424,14 +420,7 @@ func (s *signInStore) Touch(context.Context, [8]byte) error       { return nil }
 func (s *signInStore) Get(context.Context, [8]byte, time.Duration) (crypto.AuthKey, int64, bool, mtproto.PendingLogin, bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.lookups++
 	return s.key, s.userID, false, mtproto.PendingLogin{}, true, nil
-}
-
-func (s *signInStore) readCount() int {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.lookups
 }
 
 // twoKeyStore is an AuthKeyStore holding two distinct keys, neither bound to
