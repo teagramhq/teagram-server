@@ -2,7 +2,9 @@ package mtproto
 
 import (
 	"context"
+	"fmt"
 	"net/netip"
+	"slices"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -927,7 +929,8 @@ func concurrentCounters(handle func(*Conn, *Request) error) Handler {
 
 // A refused change stops holding the entries behind it at once, even while the
 // next entry runs. Those behind a change that is still unresolved, or that may
-// have taken effect, keep waiting.
+// have taken effect, keep waiting. A nested container keeps its entries' place
+// in that order.
 func TestContainerEntriesAreAcknowledgedOnceAChangeAheadIsRefused(t *testing.T) {
 	t.Parallel()
 	for _, test := range []struct {
@@ -939,44 +942,57 @@ func TestContainerEntriesAreAcknowledgedOnceAChangeAheadIsRefused(t *testing.T) 
 		{name: "succeeded"},
 		{name: "password required", answer: tgerr.New(401, "SESSION_PASSWORD_NEEDED")},
 	} {
-		t.Run(test.name, func(t *testing.T) {
-			t.Parallel()
-			synctest.Test(t, func(t *testing.T) {
-				const signInID, slowID, thirdID, logOutID, lastID, containerID = 1 << 32, 2 << 32, 3 << 32, 4 << 32, 5 << 32, 6 << 32
-				slow := make(chan struct{})
-				s := serveHoldRelease(t, &logoutReadAheadAckStore{key: ackTestKey()}, HandlerFunc(func(c *Conn, req *Request) error {
-					switch req.MsgID {
-					case signInID:
-						if test.answer != nil {
-							return c.SendErr(req, test.answer)
+		for _, nesting := range []int{0, 1, 2} {
+			t.Run(fmt.Sprintf("%s/nesting=%d", test.name, nesting), func(t *testing.T) {
+				t.Parallel()
+				synctest.Test(t, func(t *testing.T) {
+					const signInID, slowID, thirdID, nextID, logOutID, lastID = 1 << 32, 2 << 32, 3 << 32, 4 << 32, 5 << 32, 6 << 32
+					const containerID, nestedID = 7 << 32, 9 << 32
+					slow := make(chan struct{})
+					s := serveHoldRelease(t, &logoutReadAheadAckStore{key: ackTestKey()}, HandlerFunc(func(c *Conn, req *Request) error {
+						switch req.MsgID {
+						case signInID:
+							if test.answer != nil {
+								return c.SendErr(req, test.answer)
+							}
+						case slowID:
+							<-slow
 						}
-					case slowID:
-						<-slow
-					}
-					return c.SendResult(req, &tg.BoolTrue{})
-				}))
+						return c.SendResult(req, &tg.BoolTrue{})
+					}))
 
-				config := &tg.HelpGetConfigRequest{}
-				s.send(containerID, &proto.MessageContainer{Messages: []proto.Message{
-					containerMessage(t, signInID, &tg.AuthSignInRequest{}),
-					containerMessage(t, slowID, config),
-					containerMessage(t, thirdID, config),
-					containerMessage(t, logOutID, &tg.AuthLogOutRequest{}),
-					containerMessage(t, lastID, config),
-				}})
-				if got := s.ackedAtDeadline(thirdID); got != test.wantAck {
-					t.Errorf("third entry acknowledged = %t, want %t", got, test.wantAck)
-				}
-				for _, id := range []int64{logOutID, lastID} {
-					if hasAckMessageID(t, s.wire.registrationTestFrameConn, s.key, id) {
-						t.Errorf("entry %d at or behind the unresolved logOut was acknowledged", id>>32)
+					config := &tg.HelpGetConfigRequest{}
+					first := []proto.Message{
+						containerMessage(t, signInID, &tg.AuthSignInRequest{}),
+						containerMessage(t, slowID, config),
+						containerMessage(t, thirdID, config),
 					}
-				}
+					for depth := range nesting {
+						first = []proto.Message{containerMessage(t, nestedID+int64(depth)<<32, &proto.MessageContainer{Messages: first})}
+					}
+					s.send(containerID, &proto.MessageContainer{Messages: slices.Concat(first, []proto.Message{
+						containerMessage(t, nextID, config),
+						containerMessage(t, logOutID, &tg.AuthLogOutRequest{}),
+						containerMessage(t, lastID, config),
+					})})
+					time.Sleep(ackDelay)
+					synctest.Wait()
+					for _, id := range []int64{thirdID, nextID} {
+						if got := hasAckMessageID(t, s.wire.registrationTestFrameConn, s.key, id); got != test.wantAck {
+							t.Errorf("entry %d acknowledged = %t, want %t", id>>32, got, test.wantAck)
+						}
+					}
+					for _, id := range []int64{logOutID, lastID} {
+						if hasAckMessageID(t, s.wire.registrationTestFrameConn, s.key, id) {
+							t.Errorf("entry %d at or behind the unresolved logOut was acknowledged", id>>32)
+						}
+					}
 
-				close(slow)
-				s.close()
+					close(slow)
+					s.close()
+				})
 			})
-		})
+		}
 	}
 }
 

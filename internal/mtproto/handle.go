@@ -585,9 +585,8 @@ func (s *Server) handleWithHandler(c *Conn, req *Request, handler Handler) (err 
 			}
 			defer admission.finish()
 		}
-		upfront, held := len(container.Messages), false
 		if c != nil {
-			upfront, held = c.queueContainerAcks(req.ackAdmission, container.Messages)
+			c.queueContainerAcks(req.ackAdmission, container.Messages)
 		}
 		for i := range container.Messages {
 			// An earlier entry may have committed a temporary key's bind. Later
@@ -597,10 +596,7 @@ func (s *Server) handleWithHandler(c *Conn, req *Request, handler Handler) (err 
 				return err
 			}
 			m := container.Messages[i]
-			ackQueued := i < upfront
-			if !ackQueued && held {
-				ackQueued = c.takeContainerEntry(m.ID)
-			}
+			ackQueued := c == nil || c.takeContainerEntry(m.ID)
 			child := &Request{
 				AuthKeyID:             req.AuthKeyID,
 				UserID:                req.UserID,
