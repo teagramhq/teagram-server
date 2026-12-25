@@ -56,7 +56,7 @@ func (s *Store) PublicChannelHistory(
 ) (PublicChannelRead, error) {
 	return s.readPublicChannel(ctx, channelID, userID, func(qtx Querier, read *PublicChannelRead) error {
 		var err error
-		read.Messages, read.Count, err = channelHistoryPage(ctx, qtx, channelID, userID, offsetID, offsetDate, addOffset, maxID, minID, limit)
+		read.Messages, read.Count, err = channelHistoryPage(ctx, qtx, true, channelID, userID, offsetID, offsetDate, addOffset, maxID, minID, limit)
 		return err
 	})
 }
@@ -129,7 +129,7 @@ func (s *Store) readPublicChannel(
 	}
 	read := PublicChannelRead{
 		Channel:      channelFromRow(row),
-		Participants: int(access.ParticipantsCount),
+		Participants: int(access.ParticipantCount),
 		Pts:          int(access.Pts),
 	}
 	if load != nil {

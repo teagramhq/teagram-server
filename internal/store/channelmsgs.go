@@ -1475,7 +1475,7 @@ func (s *Store) ChannelHistoryWithOffset(
 	}
 	defer func() { _ = tx.Rollback(ctx) }() //nolint:errcheck // no-op after commit
 
-	msgs, count, err := channelHistoryPage(ctx, s.queriesForTx(tx), channelID, ownerID, offsetID, offsetDate, addOffset, maxID, minID, limit)
+	msgs, count, err := channelHistoryPage(ctx, s.queriesForTx(tx), false, channelID, ownerID, offsetID, offsetDate, addOffset, maxID, minID, limit)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -1486,11 +1486,14 @@ func (s *Store) ChannelHistoryWithOffset(
 }
 
 // channelHistoryPage reads one page and the history count through qtx, which
-// must be one snapshot. Both queries read for ownerID as channel_readers has it:
-// a participant row or a public reader.
+// must be one snapshot. The queries read for ownerID as channel_readers has it,
+// a participant row or a public reader, so the caller says which it serves and
+// gets ErrNotMember when the snapshot has the other: a public reader's page
+// must not be rendered as a member's.
 func channelHistoryPage(
 	ctx context.Context,
 	qtx Querier,
+	publicReader bool,
 	channelID, ownerID, offsetID, offsetDate, addOffset, maxID, minID int64,
 	limit int,
 ) ([]ChannelMessage, int, error) {
@@ -1503,6 +1506,9 @@ func channelHistoryPage(
 	}
 	if err != nil {
 		return nil, 0, fmt.Errorf("count channel history: %w", err)
+	}
+	if countRow.PublicReader != publicReader {
+		return nil, 0, ErrNotMember
 	}
 	postCount, err := channelPostUnreadSummaryCount(
 		countRow.Entitled,

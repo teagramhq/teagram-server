@@ -1383,8 +1383,10 @@ SELECT summary.entitled::boolean AS entitled,
             ELSE 0
        END::bigint AS expired_post_count,
        (expiring.expiring_ready AND expiring.corrupt)::boolean AS expiring_corrupt,
-       plan.scan_unexpired::boolean AS expired_backlog_larger
+       plan.scan_unexpired::boolean AS expired_backlog_larger,
+       member.public_reader::boolean AS public_reader
 FROM summary
+CROSS JOIN member
 CROSS JOIN service_count
 CROSS JOIN expiring
 CROSS JOIN plan

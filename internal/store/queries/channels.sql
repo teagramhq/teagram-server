@@ -173,10 +173,10 @@ SELECT EXISTS (
 -- PublicChannelForReader opens a non-member read: no row means the account may
 -- not read the channel. The pts and participant count come with that decision.
 -- name: PublicChannelForReader :one
-SELECT state.pts,
-       (SELECT count(*) FROM channel_participants cp WHERE cp.channel_id = state.channel_id) AS participants_count
+SELECT state.pts, counts.participant_count
 FROM channel_public_readers reader
 JOIN channel_state state ON state.channel_id = reader.channel_id
+JOIN channel_participant_counts counts ON counts.channel_id = reader.channel_id
 WHERE reader.channel_id = sqlc.arg(channel_id)::bigint AND reader.user_id = sqlc.arg(user_id)::bigint;
 
 -- ChannelParticipantForForward linearizes channel-source authorization against

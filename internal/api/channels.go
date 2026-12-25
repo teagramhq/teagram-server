@@ -1061,13 +1061,21 @@ func (h *handlers) handleGetChannelDifference(r *mtproto.Request) (bin.Encoder, 
 	if err != nil {
 		return nil, err
 	}
+	return rereadOnce(func() (bin.Encoder, error) {
+		return h.channelDifference(r, channelID, &req)
+	})
+}
+
+// channelDifference answers updates.getChannelDifference for a member or, with
+// no participant row, for a reader of a public channel.
+func (h *handlers) channelDifference(r *mtproto.Request, channelID int64, req *tg.UpdatesGetChannelDifferenceRequest) (bin.Encoder, error) {
 	members, currentPts, err := h.store.ChannelDeliverySnapshotForUsers(r.Ctx, channelID, []int64{r.UserID})
 	if err != nil {
 		h.log.Error("channel difference snapshot", "channel_id", channelID, "user_id", r.UserID, "err", err)
 		return nil, errInternal
 	}
 	if len(members) == 0 {
-		return h.publicChannelDifference(r, channelID, &req)
+		return h.publicChannelDifference(r, channelID, req)
 	}
 	if len(members) != 1 || members[0].UserID != r.UserID || members[0].Banned(time.Now()) {
 		return nil, errPeerIDInvalid
@@ -1179,12 +1187,18 @@ func (h *handlers) handleGetChannelMessages(r *mtproto.Request) (bin.Encoder, er
 	if err != nil {
 		return nil, err
 	}
+	return rereadOnce(func() (bin.Encoder, error) {
+		return h.channelMessagesByID(r, channelID, req.ID)
+	})
+}
+
+// channelMessagesByID answers channels.getMessages for a member or a reader of
+// a public channel.
+func (h *handlers) channelMessagesByID(r *mtproto.Request, channelID int64, ids []tg.InputMessageClass) (bin.Encoder, error) {
 	public, err := h.channelReadAccess(r.Ctx, channelID, r.UserID)
 	if err != nil {
 		return nil, err
 	}
-
-	ids := req.ID
 	if len(ids) > maxChannelMessagesPerCall {
 		ids = ids[:maxChannelMessagesPerCall]
 	}

@@ -18,6 +18,18 @@ import (
 // Nothing here writes, and every other channel method keeps asking for a
 // membership. The rule itself lives in the store.
 
+// rereadOnce runs a channel read again when it was refused. The member or
+// non-member path is chosen before its read, so joining or leaving in between
+// makes the chosen one refuse an account the other serves. read must choose
+// again each time it runs.
+func rereadOnce(read func() (bin.Encoder, error)) (bin.Encoder, error) {
+	result, err := read()
+	if errors.Is(err, errPeerIDInvalid) {
+		return read()
+	}
+	return result, err
+}
+
 // channelReadAccess gates the reads a public channel also serves to a
 // non-member. With a participant row, banned or not, only the member rule
 // applies; without one, public reports that the channel may be read as a

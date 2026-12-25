@@ -45,6 +45,16 @@ func (h *handlers) handleGetPeerSettings(r *mtproto.Request) (bin.Encoder, error
 	if err != nil {
 		return nil, err
 	}
+	if peerType == store.PeerTypeChannel {
+		return rereadOnce(func() (bin.Encoder, error) {
+			return h.peerSettings(r, peerType, peerID)
+		})
+	}
+	return h.peerSettings(r, peerType, peerID)
+}
+
+// peerSettings answers messages.getPeerSettings for a resolved peer.
+func (h *handlers) peerSettings(r *mtproto.Request, peerType store.PeerType, peerID int64) (bin.Encoder, error) {
 	snapshot, found, err := h.store.PeerSettingsForViewer(r.Ctx, r.UserID, store.PeerDialogKey{
 		PeerType: peerType,
 		PeerID:   peerID,

@@ -3,6 +3,7 @@ package api_test
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"log/slog"
 	"maps"
@@ -438,28 +439,36 @@ func (b *beforeQuery) TraceQueryStart(ctx context.Context, _ *pgx.Conn, data pgx
 
 func (*beforeQuery) TraceQueryEnd(context.Context, *pgx.Conn, pgx.TraceQueryEndData) {}
 
-// A member who loses access between the gate and the read is refused.
+// A member who loses access between the gate and the read is not answered as a
+// member: refused, or, having left a public channel, shown what anyone is.
 func TestPublicChannelMemberLosingAccessDuringHistoryIsRefused(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 	trace := &beforeQuery{name: "CountChannelHistory"}
 	s, _ := openStoreDSNWithOptions(t, store.WithQueryTracer(trace))
+	blobs := newBlobs(t)
 	creator, err := s.CreateUser(ctx, "+15556628101")
 	if err != nil {
 		t.Fatalf("create creator: %v", err)
 	}
+	leave := func(channelID, userID int64) error {
+		_, err := s.LeaveChannel(ctx, channelID, userID)
+		return err
+	}
+	ban := func(channelID, userID int64) error {
+		until := time.Now().Add(time.Hour)
+		return s.SetChannelBan(ctx, channelID, creator.ID, userID, &until, false)
+	}
 	for i, tc := range []struct {
-		name string
-		lose func(channelID, userID int64) error
+		name   string
+		public bool
+		lose   func(channelID, userID int64) error
+		served bool
 	}{
-		{"left", func(channelID, userID int64) error {
-			_, err := s.LeaveChannel(ctx, channelID, userID)
-			return err
-		}},
-		{"banned", func(channelID, userID int64) error {
-			until := time.Now().Add(time.Hour)
-			return s.SetChannelBan(ctx, channelID, creator.ID, userID, &until, false)
-		}},
+		{name: "left", lose: leave},
+		{name: "banned", lose: ban},
+		{name: "bannedpublic", public: true, lose: ban},
+		{name: "leftpublic", public: true, lose: leave, served: true},
 	} {
 		member, err := s.CreateUser(ctx, fmt.Sprintf("+1555662811%d", i))
 		if err != nil {
@@ -469,6 +478,19 @@ func TestPublicChannelMemberLosingAccessDuringHistoryIsRefused(t *testing.T) {
 		if err != nil {
 			t.Fatalf("create channel: %v", err)
 		}
+		if tc.public {
+			if err := s.EditChannelUsername(ctx, channel.ID, creator.ID, "losing"+tc.name); err != nil {
+				t.Fatalf("set username: %v", err)
+			}
+			uploadID := int64(8100 + i)
+			saveParts(t, s, creator.ID, uploadID, jpegPhotoPayload(t, 640, 480))
+			if _, err := api.EditChannelPhotoForTest(s, creator.ID, blobs, api.TestMaxUserStorageBytes, &tg.ChannelsEditPhotoRequest{
+				Channel: api.InputChannel(creator.ID, channel.ID),
+				Photo:   &tg.InputChatUploadedPhoto{File: &tg.InputFile{ID: uploadID, Parts: 1, Name: "p.jpg"}},
+			}); err != nil {
+				t.Fatalf("edit photo: %v", err)
+			}
+		}
 		joinChannelByInvite(t, s, channel, member.ID)
 		lost := false
 		trace.hook = func() {
@@ -477,15 +499,246 @@ func TestPublicChannelMemberLosingAccessDuringHistoryIsRefused(t *testing.T) {
 				t.Errorf("%s: %v", tc.name, err)
 			}
 		}
-		_, err = api.GetHistoryForTest(s, member.ID, &tg.MessagesGetHistoryRequest{Peer: channelPeer(member.ID, channel.ID), Limit: 10})
+		result, err := api.GetHistoryForTest(s, member.ID, &tg.MessagesGetHistoryRequest{Peer: channelPeer(member.ID, channel.ID), Limit: 10})
 		if !lost {
 			t.Fatalf("%s: the history was never counted", tc.name)
 		}
-		if err == nil {
-			t.Errorf("%s: history answered, want PEER_ID_INVALID", tc.name)
+		if !tc.served {
+			if err == nil {
+				t.Errorf("%s: history answered %T, want PEER_ID_INVALID", tc.name, result)
+				continue
+			}
+			rpcError(t, err, "PEER_ID_INVALID")
 			continue
 		}
-		rpcError(t, err, "PEER_ID_INVALID")
+		if err != nil {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+		assertPublicViewWithoutPicture(t, tc.name, channelMessagesResult(t, result))
+	}
+}
+
+// assertPublicViewWithoutPicture fails unless page is what a non-member is
+// shown of a channel that has had its photo changed.
+func assertPublicViewWithoutPicture(t *testing.T, label string, page *tg.MessagesChannelMessages) {
+	t.Helper()
+	if len(page.Chats) != 1 {
+		t.Fatalf("%s chats = %d", label, len(page.Chats))
+	}
+	if channel, ok := page.Chats[0].(*tg.Channel); !ok || !channel.Left {
+		t.Errorf("%s chat = %#v, want the public view", label, page.Chats[0])
+	}
+	for _, class := range page.Messages {
+		service, ok := class.(*tg.MessageService)
+		if !ok {
+			continue
+		}
+		if action, ok := service.Action.(*tg.MessageActionChatEditPhoto); ok {
+			if _, empty := action.Photo.(*tg.PhotoEmpty); !empty {
+				t.Errorf("%s service message carries %T", label, action.Photo)
+			}
+			return
+		}
+	}
+	t.Errorf("%s: no photo service message in %d messages", label, len(page.Messages))
+}
+
+// Subscribing while a non-member read is on its way serves the new member rather
+// than refusing them, and the next post reaches them.
+func TestPublicChannelJoiningDuringReadIsServed(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	trace := &beforeQuery{}
+	s, dsn := openStoreDSNWithOptions(t, store.WithQueryTracer(trace))
+	creator, err := s.CreateUser(ctx, "+15556628501")
+	if err != nil {
+		t.Fatalf("create creator: %v", err)
+	}
+	f := publicChannelFixture{s: s, dsn: dsn, creator: creator}
+	n := 0
+	// window names the statement the join commits before; "" is the hook between
+	// the access check and the read.
+	for _, window := range []string{"", "IsPublicChannelReader", "PublicChannelForReader"} {
+		for _, name := range []string{"getHistory", "getMessages", "getChannelDifference", "getPeerSettings"} {
+			// getPeerSettings decides in its snapshot, with no separate check.
+			if name == "getPeerSettings" && window != "PublicChannelForReader" {
+				continue
+			}
+			label := name + " joining before " + window
+			n++
+			f.channel = f.publicChannel(t, fmt.Sprintf("joining%d", n), false)
+			if f.reader, err = s.CreateUser(ctx, fmt.Sprintf("+155566286%02d", n)); err != nil {
+				t.Fatalf("create reader: %v", err)
+			}
+			postID := f.text(t, f.channel.ID, creator.ID, int64(n*10), "before")
+			joined := false
+			join := func() {
+				joined = true
+				joinChannelByInvite(t, s, f.channel, f.reader.ID)
+			}
+			var hook func()
+			if window == "" {
+				hook = join
+			} else {
+				trace.name, trace.hook = window, join
+			}
+			req := f.reads(f.channel.ID, postID)[name]
+			var result bin.Encoder
+			if settings, ok := req.(*tg.MessagesGetPeerSettingsRequest); ok {
+				result, err = api.GetPeerSettingsForTest(s, f.reader.ID, settings)
+			} else {
+				result, err = api.PublicChannelReadForTest(s, f.reader.ID, req, hook)
+			}
+			if !joined {
+				t.Fatalf("%s: never joined", label)
+			}
+			if err != nil {
+				t.Errorf("%s: %v", label, err)
+				continue
+			}
+			difference, ok := result.(interface{ GetPts() int })
+			if name != "getChannelDifference" || !ok {
+				continue
+			}
+			next := f.text(t, f.channel.ID, creator.ID, int64(n*10+1), "after")
+			later, err := api.GetChannelDifferenceForTest(s, f.reader.ID, &tg.UpdatesGetChannelDifferenceRequest{
+				Channel: api.InputChannel(f.reader.ID, f.channel.ID), Filter: &tg.ChannelMessagesFilterEmpty{},
+				Pts: difference.GetPts(), Limit: 10,
+			})
+			if err != nil {
+				t.Fatalf("%s: next difference: %v", label, err)
+			}
+			page, ok := later.(*tg.UpdatesChannelDifference)
+			if !ok || !slices.Equal(channelMessageIDs(t, page.NewMessages), []int{next}) {
+				t.Errorf("%s: next difference = %#v, want post %d", label, later, next)
+			}
+		}
+	}
+}
+
+// Leaving a public channel while channels.getMessages is on its way answers as
+// for anyone who is not a member.
+func TestPublicChannelLeavingDuringGetMessagesIsServed(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	trace := &beforeQuery{name: "ChannelMessagesForMember"}
+	s, dsn := openStoreDSNWithOptions(t, store.WithQueryTracer(trace))
+	creator, err := s.CreateUser(ctx, "+15556628701")
+	if err != nil {
+		t.Fatalf("create creator: %v", err)
+	}
+	reader, err := s.CreateUser(ctx, "+15556628702")
+	if err != nil {
+		t.Fatalf("create reader: %v", err)
+	}
+	f := publicChannelFixture{s: s, dsn: dsn, creator: creator, reader: reader}
+	f.channel = f.publicChannel(t, "leavingbyid", false)
+	postID := f.text(t, f.channel.ID, creator.ID, 1, "post")
+	joinChannelByInvite(t, s, f.channel, reader.ID)
+	trace.hook = func() {
+		if _, err := s.LeaveChannel(ctx, f.channel.ID, reader.ID); err != nil {
+			t.Errorf("leave: %v", err)
+		}
+	}
+	result, err := api.PublicChannelReadForTest(s, reader.ID, f.reads(f.channel.ID, postID)["getMessages"], nil)
+	if err != nil {
+		t.Fatalf("getMessages: %v", err)
+	}
+	page := channelMessagesResult(t, result)
+	if ids := channelMessageIDs(t, page.Messages); !slices.Equal(ids, []int{postID}) {
+		t.Errorf("ids = %v, want [%d]", ids, postID)
+	}
+	if channel, ok := page.Chats[0].(*tg.Channel); !ok || !channel.Left {
+		t.Errorf("chat = %#v, want the public view", page.Chats[0])
+	}
+}
+
+type capturedQuery struct {
+	name string
+	sql  string
+	args []any
+}
+
+func (c *capturedQuery) TraceQueryStart(ctx context.Context, _ *pgx.Conn, data pgx.TraceQueryStartData) context.Context {
+	if strings.Contains(data.SQL, "-- name: "+c.name+" ") {
+		c.sql, c.args = data.SQL, append([]any(nil), data.Args...)
+	}
+	return ctx
+}
+
+func (*capturedQuery) TraceQueryEnd(context.Context, *pgx.Conn, pgx.TraceQueryEndData) {}
+
+type participantPlan struct {
+	Relation string            `json:"Relation Name"`
+	Rows     float64           `json:"Actual Rows"`
+	Loops    float64           `json:"Actual Loops"`
+	Plans    []participantPlan `json:"Plans"`
+}
+
+func (p participantPlan) participantRows() float64 {
+	var rows float64
+	if p.Relation == "channel_participants" {
+		rows = p.Rows * p.Loops
+	}
+	for _, child := range p.Plans {
+		rows += child.participantRows()
+	}
+	return rows
+}
+
+// Every public read starts here, down to an empty difference poll, so it must
+// not read the channel's members to count them.
+func TestPublicChannelAccessDoesNotReadTheMembers(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	captured := &capturedQuery{name: "PublicChannelForReader"}
+	s, dsn := openStoreDSNWithOptions(t, store.WithQueryTracer(captured))
+	creator, err := s.CreateUser(ctx, "+15556628801")
+	if err != nil {
+		t.Fatalf("create creator: %v", err)
+	}
+	reader, err := s.CreateUser(ctx, "+15556628802")
+	if err != nil {
+		t.Fatalf("create reader: %v", err)
+	}
+	f := publicChannelFixture{s: s, dsn: dsn, creator: creator, reader: reader}
+	f.channel = f.publicChannel(t, "manymembers", false)
+	for i := range 5 {
+		member, err := s.CreateUser(ctx, fmt.Sprintf("+1555662881%d", i))
+		if err != nil {
+			t.Fatalf("create member: %v", err)
+		}
+		joinChannelByInvite(t, s, f.channel, member.ID)
+	}
+	read, err := s.PublicChannel(ctx, f.channel.ID, reader.ID)
+	if err != nil {
+		t.Fatalf("public channel: %v", err)
+	}
+	if read.Participants != 6 {
+		t.Errorf("participants = %d, want 6", read.Participants)
+	}
+
+	conn, err := pgx.Connect(ctx, dsn)
+	if err != nil {
+		t.Fatalf("connect: %v", err)
+	}
+	defer func() {
+		if err := conn.Close(ctx); err != nil {
+			t.Errorf("close: %v", err)
+		}
+	}()
+	var raw []byte
+	if err := conn.QueryRow(ctx, "EXPLAIN (ANALYZE, FORMAT JSON) "+captured.sql, captured.args...).Scan(&raw); err != nil {
+		t.Fatalf("explain: %v", err)
+	}
+	var plans []struct {
+		Plan participantPlan `json:"Plan"`
+	}
+	if err := json.Unmarshal(raw, &plans); err != nil || len(plans) != 1 {
+		t.Fatalf("decode plan: %v", err)
+	}
+	if rows := plans[0].Plan.participantRows(); rows != 0 {
+		t.Errorf("access check read %v participant rows of 6 members: %s", rows, raw)
 	}
 }
 

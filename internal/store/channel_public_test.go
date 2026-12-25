@@ -269,6 +269,11 @@ func TestPublicChannelMemberHistoryLostAccessIsNotMember(t *testing.T) {
 	if _, _, err := s.ChannelHistoryWithOffset(ctx, private.ID, outsider.ID, 0, 0, 0, 0, 0, 10); !errors.Is(err, store.ErrNotMember) {
 		t.Errorf("history without a participant row = %v, want ErrNotMember", err)
 	}
+	// The member read never falls through to what a public channel serves.
+	public := publicStoreChannel(t, s, creator.ID, "memberonlyread", false)
+	if msgs, _, err := s.ChannelHistoryWithOffset(ctx, public.ID, outsider.ID, 0, 0, 0, 0, 0, 10); !errors.Is(err, store.ErrNotMember) {
+		t.Errorf("member history of a public channel without a row = %v, %v, want ErrNotMember", postIDs(msgs), err)
+	}
 }
 
 // A non-member's page shows each poll as the same account saw it as a member:

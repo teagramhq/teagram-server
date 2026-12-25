@@ -854,14 +854,16 @@ func (h *handlers) handleGetHistory(r *mtproto.Request) (bin.Encoder, error) {
 	// own read path and its own reply type; store.History reads the caller's own
 	// message rows and has nothing to return for a channel peer.
 	if peerType == store.PeerTypeChannel {
-		public, err := h.channelReadAccess(r.Ctx, toID, r.UserID)
-		if err != nil {
-			return nil, err
-		}
-		if public {
-			return h.publicChannelHistory(r, toID, &req, limit)
-		}
-		return h.channelHistory(r, toID, &req, limit)
+		return rereadOnce(func() (bin.Encoder, error) {
+			public, err := h.channelReadAccess(r.Ctx, toID, r.UserID)
+			if err != nil {
+				return nil, err
+			}
+			if public {
+				return h.publicChannelHistory(r, toID, &req, limit)
+			}
+			return h.channelHistory(r, toID, &req, limit)
+		})
 	}
 	if peerType == store.PeerTypeChat {
 		snapshot, serr := h.store.ChatHistoryForMemberSnapshot(r.Ctx, r.UserID, toID, req.OffsetID, req.OffsetDate, req.AddOffset, limit)
