@@ -8855,6 +8855,28 @@ func (q *sqliteQuerier) IsChatMember(ctx context.Context, arg db.IsChatMemberPar
 	return convertedResult, nil
 }
 
+func (q *sqliteQuerier) IsPublicChannelReader(ctx context.Context, arg db.IsPublicChannelReaderParams) (bool, error) {
+	sqliteArg0, err := sqliteConvert[dbsqlite.IsPublicChannelReaderParams](arg)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero bool
+		return zero, err
+	}
+	sqliteResult, err := q.queries.IsPublicChannelReader(ctx, sqliteArg0)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero bool
+		return zero, err
+	}
+	convertedResult, err := sqliteConvert[bool](sqliteResult)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero bool
+		return zero, err
+	}
+	return convertedResult, nil
+}
+
 func (q *sqliteQuerier) IsServerAdministrator(ctx context.Context, userID *int64) (bool, error) {
 	sqliteArg0, err := sqliteConvert[*int64](userID)
 	if err != nil {
@@ -11110,6 +11132,28 @@ func (q *sqliteQuerier) PollOptionResults(ctx context.Context, arg db.PollOption
 	return convertedResult, nil
 }
 
+func (q *sqliteQuerier) PollOptionResultsByPolls(ctx context.Context, arg db.PollOptionResultsByPollsParams) ([]db.PollOptionResultsByPollsRow, error) {
+	sqliteArg0, err := sqliteConvert[dbsqlite.PollOptionResultsByPollsParams](arg)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []db.PollOptionResultsByPollsRow
+		return zero, err
+	}
+	sqliteResult, err := q.queries.PollOptionResultsByPolls(ctx, sqliteArg0)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []db.PollOptionResultsByPollsRow
+		return zero, err
+	}
+	convertedResult, err := sqliteConvert[[]db.PollOptionResultsByPollsRow](sqliteResult)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []db.PollOptionResultsByPollsRow
+		return zero, err
+	}
+	return convertedResult, nil
+}
+
 func (q *sqliteQuerier) PollVoteByVoter(ctx context.Context, arg db.PollVoteByVoterParams) (db.PollVote, error) {
 	sqliteArg0, err := sqliteConvert[dbsqlite.PollVoteByVoterParams](arg)
 	if err != nil {
@@ -11201,6 +11245,28 @@ func (q *sqliteQuerier) PollVoterCountForOption(ctx context.Context, arg db.Poll
 func (q *sqliteQuerier) PollVotersPage(ctx context.Context, arg db.PollVotersPageParams) ([]db.PollVotersPageRow, error) {
 	var zero0 []db.PollVotersPageRow
 	return zero0, &QueryNotPortedError{Query: "PollVotersPage"}
+}
+
+func (q *sqliteQuerier) PollsByChannelMessages(ctx context.Context, arg db.PollsByChannelMessagesParams) ([]db.PollsByChannelMessagesRow, error) {
+	sqliteArg0, err := sqliteConvert[dbsqlite.PollsByChannelMessagesParams](arg)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []db.PollsByChannelMessagesRow
+		return zero, err
+	}
+	sqliteResult, err := q.queries.PollsByChannelMessages(ctx, sqliteArg0)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []db.PollsByChannelMessagesRow
+		return zero, err
+	}
+	convertedResult, err := sqliteConvert[[]db.PollsByChannelMessagesRow](sqliteResult)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []db.PollsByChannelMessagesRow
+		return zero, err
+	}
+	return convertedResult, nil
 }
 
 func (q *sqliteQuerier) ProfileFileForOwner(ctx context.Context, arg db.ProfileFileForOwnerParams) (db.ProfileFileForOwnerRow, error) {
@@ -11374,6 +11440,28 @@ func (q *sqliteQuerier) PromotePendingUser(ctx context.Context, arg db.PromotePe
 	if err != nil {
 		err = normalizeSQLiteQueryError(err)
 		var zero int64
+		return zero, err
+	}
+	return convertedResult, nil
+}
+
+func (q *sqliteQuerier) PublicChannelForReader(ctx context.Context, arg db.PublicChannelForReaderParams) (db.PublicChannelForReaderRow, error) {
+	sqliteArg0, err := sqliteConvert[dbsqlite.PublicChannelForReaderParams](arg)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero db.PublicChannelForReaderRow
+		return zero, err
+	}
+	sqliteResult, err := q.queries.PublicChannelForReader(ctx, sqliteArg0)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero db.PublicChannelForReaderRow
+		return zero, err
+	}
+	convertedResult, err := sqliteConvert[db.PublicChannelForReaderRow](sqliteResult)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero db.PublicChannelForReaderRow
 		return zero, err
 	}
 	return convertedResult, nil

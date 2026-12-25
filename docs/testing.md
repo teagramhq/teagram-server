@@ -41,6 +41,10 @@ incident build `b70b98b` at
 `offset=0`, `max_id=afterId` and `limit=kSharedMediaLimit` (100). The remaining
 fixtures in that layer come from redacted `-debug` traces.
 
+The layer 229 `updates.getChannelDifference` shape is derived from teagram-web
+`1c6fcb83`, the request it repeats while a channel is open. The replay sends it
+for a public channel the account has not joined.
+
 The current replay covers login, text to a user/group/channel, photo upload,
 peer-settings-bar dismissal, basic-group creation and typing, channel
 creation/posting/invites, history, dialogs and full-chat/channel requests. The

@@ -269,8 +269,8 @@ WITH page AS (
            cm.action_type, cm.ttl_period,
            cm.post_author, cm.entities
     FROM channel_messages cm
-    JOIN channel_participants cp
-      ON cp.channel_id = cm.channel_id
+    JOIN channel_readers cp
+      ON cp.channel_id = sqlc.arg(channel_id)::bigint
      AND cp.user_id = sqlc.arg(owner_id)::bigint
     WHERE cm.channel_id = sqlc.arg(channel_id)::bigint
       AND cm.deleted = false
@@ -307,7 +307,7 @@ ORDER BY local_id DESC;
 -- name: ChannelHistoryPageUnexpired :many
 WITH member AS MATERIALIZED (
     SELECT cp.available_min_id
-    FROM channel_participants cp
+    FROM channel_readers cp
     JOIN channels c
       ON c.id = cp.channel_id
      AND c.deleted_at IS NULL
@@ -427,8 +427,8 @@ WITH page_offset AS (
         0::bigint
     ) AS skip
     FROM channel_messages cm
-    JOIN channel_participants cp
-      ON cp.channel_id = cm.channel_id
+    JOIN channel_readers cp
+      ON cp.channel_id = sqlc.arg(channel_id)::bigint
      AND cp.user_id = sqlc.arg(owner_id)::bigint
     WHERE cm.channel_id = sqlc.arg(channel_id)::bigint AND cm.deleted = false
       AND (cm.expires_at IS NULL OR cm.expires_at > statement_timestamp())
@@ -444,8 +444,8 @@ WITH page_offset AS (
            cm.action_type, cm.ttl_period,
            cm.post_author, cm.entities
     FROM channel_messages cm
-    JOIN channel_participants cp
-      ON cp.channel_id = cm.channel_id
+    JOIN channel_readers cp
+      ON cp.channel_id = sqlc.arg(channel_id)::bigint
      AND cp.user_id = sqlc.arg(owner_id)::bigint
     WHERE cm.channel_id = sqlc.arg(channel_id)::bigint
       AND cm.deleted = false
@@ -476,7 +476,7 @@ ORDER BY local_id DESC;
 -- name: ChannelHistoryPageAroundUnexpired :many
 WITH member AS MATERIALIZED (
     SELECT cp.available_min_id
-    FROM channel_participants cp
+    FROM channel_readers cp
     JOIN channels c
       ON c.id = cp.channel_id
      AND c.deleted_at IS NULL
@@ -612,7 +612,7 @@ ORDER BY local_id DESC;
 -- name: ChannelHistoryPageByDate :many
 WITH member AS MATERIALIZED (
     SELECT cp.channel_id, cp.available_min_id
-    FROM channel_participants cp
+    FROM channel_readers cp
     WHERE cp.channel_id = sqlc.arg(channel_id)::bigint
       AND cp.user_id = sqlc.arg(owner_id)::bigint
       AND (cp.banned_until IS NULL OR cp.banned_until <= now())
@@ -1213,8 +1213,8 @@ WITH member AS MATERIALIZED (
            cm.random_id, cm.grouped_id, cm.file_id, cm.sticker_document_id, cm.reply_to_msg_id,
            cm.action_type, cm.ttl_period, cm.post_author, cm.entities
     FROM channel_messages cm
-    JOIN channel_participants cp
-      ON cp.channel_id = cm.channel_id
+    JOIN channel_readers cp
+      ON cp.channel_id = sqlc.arg(channel_id)::bigint
      AND cp.user_id = sqlc.arg(owner_id)::bigint
     CROSS JOIN page_start
     WHERE cm.channel_id = sqlc.arg(channel_id)::bigint
@@ -1251,8 +1251,8 @@ ORDER BY local_id DESC;
 -- index. expired_backlog_larger reports the same comparison so the page read
 -- can skip expired rows through the unexpired expiring posts instead.
 WITH member AS MATERIALIZED (
-    SELECT participant.available_min_id
-    FROM channel_participants AS participant
+    SELECT participant.available_min_id, participant.public_reader
+    FROM channel_readers AS participant
     JOIN channels AS channel
       ON channel.id = participant.channel_id
      AND channel.deleted_at IS NULL
@@ -1274,6 +1274,27 @@ WITH member AS MATERIALIZED (
         sqlc.arg(owner_id)::bigint,
         member.available_min_id
     ) AS result(entitled, status_exists, summary_version, summary_ready, total_live, author_live)
+    WHERE NOT member.public_reader
+    UNION ALL
+    -- The function answers for participant rows only. A public reader has no
+    -- floor, so its count is the channel's root node.
+    SELECT true,
+           state.channel_id IS NOT NULL,
+           COALESCE(state.version, 0)::smallint,
+           COALESCE(state.ready, false),
+           COALESCE((
+               SELECT node.live_count
+               FROM channel_post_summaries AS node
+               WHERE node.channel_id = sqlc.arg(channel_id)::bigint
+                 AND node.scope_kind = 0
+                 AND node.author_id = 0
+                 AND node.depth = 0
+                 AND node.prefix = 0
+           ), 0)::bigint
+    FROM member
+    LEFT JOIN channel_post_summary_state AS state
+      ON state.channel_id = sqlc.arg(channel_id)::bigint
+    WHERE member.public_reader
 ), service_count AS (
     SELECT count(*)::bigint AS count
     FROM member
@@ -1362,8 +1383,10 @@ SELECT summary.entitled::boolean AS entitled,
             ELSE 0
        END::bigint AS expired_post_count,
        (expiring.expiring_ready AND expiring.corrupt)::boolean AS expiring_corrupt,
-       plan.scan_unexpired::boolean AS expired_backlog_larger
+       plan.scan_unexpired::boolean AS expired_backlog_larger,
+       member.public_reader::boolean AS public_reader
 FROM summary
+CROSS JOIN member
 CROSS JOIN service_count
 CROSS JOIN expiring
 CROSS JOIN plan

@@ -142,6 +142,15 @@ WHERE f.id = ?1 AND f.access_hash = ?2 AND f.stored = true
                     AND (cm.expires_at IS NULL OR cm.expires_at > sqlite_now_unix_micros())
                     AND (cp.banned_until IS NULL OR cp.banned_until <= sqlite_now_unix_micros())
               )
+              OR EXISTS (
+                  SELECT 1 FROM channel_messages cm
+                  JOIN channel_public_readers reader
+                    ON reader.channel_id = cm.channel_id AND reader.user_id = ?3
+                  WHERE cm.file_id = f.id
+                    AND cm.action_type = 0
+                    AND cm.deleted = 0
+                    AND (cm.expires_at IS NULL OR cm.expires_at > sqlite_now_unix_micros())
+              )
           )
       )
   );

@@ -1061,10 +1061,21 @@ func (h *handlers) handleGetChannelDifference(r *mtproto.Request) (bin.Encoder, 
 	if err != nil {
 		return nil, err
 	}
+	return rereadOnce(func() (bin.Encoder, error) {
+		return h.channelDifference(r, channelID, &req)
+	})
+}
+
+// channelDifference answers updates.getChannelDifference for a member or, with
+// no participant row, for a reader of a public channel.
+func (h *handlers) channelDifference(r *mtproto.Request, channelID int64, req *tg.UpdatesGetChannelDifferenceRequest) (bin.Encoder, error) {
 	members, currentPts, err := h.store.ChannelDeliverySnapshotForUsers(r.Ctx, channelID, []int64{r.UserID})
 	if err != nil {
 		h.log.Error("channel difference snapshot", "channel_id", channelID, "user_id", r.UserID, "err", err)
 		return nil, errInternal
+	}
+	if len(members) == 0 {
+		return h.publicChannelDifference(r, channelID, req)
 	}
 	if len(members) != 1 || members[0].UserID != r.UserID || members[0].Banned(time.Now()) {
 		return nil, errPeerIDInvalid
@@ -1074,13 +1085,16 @@ func (h *handlers) handleGetChannelDifference(r *mtproto.Request) (bin.Encoder, 
 		h.channelDifferenceAfterSnapshotHook()
 	}
 
-	// Clamp pts to join_pts (G5 cost control). A client-supplied pts below the
-	// floor is clamped rather than trusted, so a fresh joiner cannot make the
-	// server replay a decade of events. This is NOT a confidentiality control:
-	// getHistory still serves the full history to a current member, deliberately,
-	// and that asymmetry needs this comment or someone will later "fix" one of
-	// the two to match the other.
-	fromPts := max(req.Pts, member.JoinPts)
+	// A client that previewed the channel keeps that history and its pts when it
+	// joins, so a member with no history floor continues from the pts it sends,
+	// even one below join_pts. Without a pts, or with a floor, the difference
+	// starts at join_pts at the earliest (G5 cost control). This is NOT a
+	// confidentiality control: getHistory serves the full history to such a
+	// member, and the floor filters events whatever the starting pts.
+	fromPts := req.Pts
+	if req.Pts <= 0 || member.AvailableMinID > 0 {
+		fromPts = max(req.Pts, member.JoinPts)
+	}
 
 	// Clamp req.Limit into [1, maxDiffEvents].
 	limit := max(1, min(req.Limit, maxDiffEvents))
@@ -1104,6 +1118,12 @@ func (h *handlers) handleGetChannelDifference(r *mtproto.Request) (bin.Encoder, 
 		return nil, errInternal
 	}
 
+	return channelDifferenceResponse(b), nil
+}
+
+// channelDifferenceResponse shapes one hydrated batch as the reply to
+// updates.getChannelDifference.
+func channelDifferenceResponse(b channelBatch) bin.Encoder {
 	// Channel differences carry posts in NewMessages and edits/read markers in
 	// OtherUpdates. Poll closure is a durable edit event in the same pts stream.
 	var newMessages []tg.MessageClass
@@ -1126,12 +1146,12 @@ func (h *handlers) handleGetChannelDifference(r *mtproto.Request) (bin.Encoder, 
 			Users:        b.users,
 		}
 		setDefaultChannelDifferenceTimeout(difference)
-		return difference, nil
+		return difference
 	}
 	if len(b.ups) == 0 {
 		empty := &tg.UpdatesChannelDifferenceEmpty{Pts: b.currentPts, Final: true}
 		setDefaultChannelDifferenceTimeout(empty)
-		return empty, nil
+		return empty
 	}
 	difference := &tg.UpdatesChannelDifference{
 		Final:        true,
@@ -1142,7 +1162,7 @@ func (h *handlers) handleGetChannelDifference(r *mtproto.Request) (bin.Encoder, 
 		Users:        b.users,
 	}
 	setDefaultChannelDifferenceTimeout(difference)
-	return difference, nil
+	return difference
 }
 
 func setDefaultChannelDifferenceTimeout(response bin.Encoder) {
@@ -1170,11 +1190,18 @@ func (h *handlers) handleGetChannelMessages(r *mtproto.Request) (bin.Encoder, er
 	if err != nil {
 		return nil, err
 	}
-	if _, err = h.requireChannelMember(r.Ctx, channelID, r.UserID); err != nil {
+	return rereadOnce(func() (bin.Encoder, error) {
+		return h.channelMessagesByID(r, channelID, req.ID)
+	})
+}
+
+// channelMessagesByID answers channels.getMessages for a member or a reader of
+// a public channel.
+func (h *handlers) channelMessagesByID(r *mtproto.Request, channelID int64, ids []tg.InputMessageClass) (bin.Encoder, error) {
+	public, err := h.channelReadAccess(r.Ctx, channelID, r.UserID)
+	if err != nil {
 		return nil, err
 	}
-
-	ids := req.ID
 	if len(ids) > maxChannelMessagesPerCall {
 		ids = ids[:maxChannelMessagesPerCall]
 	}
@@ -1189,10 +1216,20 @@ func (h *handlers) handleGetChannelMessages(r *mtproto.Request) (bin.Encoder, er
 		localIDs = append(localIDs, int64(v.ID))
 	}
 
+	if public {
+		return h.publicChannelMessages(r, channelID, localIDs)
+	}
 	found, err := h.store.ChannelMessagesForMemberIncludingTombstones(r.Ctx, channelID, r.UserID, localIDs)
 	if err != nil {
 		h.log.Error("channel messages", "user_id", r.UserID, "channel_id", channelID, "err", err)
 		return nil, errInternal
+	}
+	if len(found) == 0 {
+		// The query answers a membership lost since the check above with no rows;
+		// that is a refusal, not an empty result.
+		if _, err = h.requireChannelMember(r.Ctx, channelID, r.UserID); err != nil {
+			return nil, err
+		}
 	}
 	// Preserve the caller's order and drop ids with no row, the way the wire
 	// expects: a client asks for what it is missing and gets back what exists.
@@ -1328,6 +1365,9 @@ func (h *handlers) channelHistory(r *mtproto.Request, channelID int64, req *tg.M
 		int64(req.MinID),
 		limit,
 	)
+	if errors.Is(err, store.ErrNotMember) {
+		return nil, errPeerIDInvalid
+	}
 	if err != nil {
 		h.log.Error("channel history", "user_id", r.UserID, "channel_id", channelID, "err", err)
 		return nil, errInternal
@@ -1426,19 +1466,16 @@ func (h *handlers) channelMessagesWithCountAndCaller(
 	if includeCaller {
 		authors[r.UserID] = true
 	}
-	tlMsgs := make([]tg.MessageClass, len(msgs))
-	for i, m := range msgs {
-		message, renderErr := h.channelMessageToTL(m, r.UserID, files, broadcast, h.dcID)
-		if renderErr != nil {
-			h.log.Error("render channel history message", "user_id", r.UserID, "channel_id", channelID, "local_id", m.LocalID, "err", renderErr)
-			return nil, errInternal
-		}
-		if rendered, ok := message.(*tg.Message); ok && m.Action == store.ChannelMessageActionNone {
-			rendered.SetReactions(channelReactionsToTL(channelReactions[m.LocalID], !broadcast))
-		}
-		tlMsgs[i] = message
-		if !m.Deleted && !broadcast {
-			authors[m.FromID] = true
+	tlMsgs, err := h.channelMessageListToTL(r.UserID, msgs, files, channelReactions, broadcast, !broadcast)
+	if err != nil {
+		h.log.Error("render channel history message", "user_id", r.UserID, "channel_id", channelID, "err", err)
+		return nil, errInternal
+	}
+	if !broadcast {
+		for _, m := range msgs {
+			if !m.Deleted {
+				authors[m.FromID] = true
+			}
 		}
 	}
 

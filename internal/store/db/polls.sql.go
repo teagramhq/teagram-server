@@ -487,6 +487,69 @@ func (q *Queries) PollOptionResults(ctx context.Context, arg PollOptionResultsPa
 	return items, nil
 }
 
+const pollOptionResultsByPolls = `-- name: PollOptionResultsByPolls :many
+SELECT o.poll_id, o.option, o.text, o.media_url, o.correct, o.position,
+       count(v.voter_id)::bigint AS voter_count,
+       EXISTS (
+           SELECT 1 FROM poll_vote_options selected
+           WHERE selected.poll_id = o.poll_id
+             AND selected.option = o.option
+             AND selected.voter_id = $1::bigint
+       ) AS chosen
+FROM poll_options o
+LEFT JOIN poll_vote_options v
+  ON v.poll_id = o.poll_id AND v.option = o.option
+WHERE o.poll_id = ANY($2::bigint[])
+GROUP BY o.poll_id, o.option, o.text, o.media_url, o.correct, o.position
+ORDER BY o.poll_id, o.position
+`
+
+type PollOptionResultsByPollsParams struct {
+	ViewerID int64
+	PollIds  []int64
+}
+
+type PollOptionResultsByPollsRow struct {
+	PollID     int64
+	Option     []byte
+	Text       []byte
+	MediaUrl   *string
+	Correct    bool
+	Position   int16
+	VoterCount int64
+	Chosen     bool
+}
+
+// PollOptionResultsByPolls is PollOptionResults for several polls at once.
+func (q *Queries) PollOptionResultsByPolls(ctx context.Context, arg PollOptionResultsByPollsParams) ([]PollOptionResultsByPollsRow, error) {
+	rows, err := q.db.Query(ctx, pollOptionResultsByPolls, arg.ViewerID, arg.PollIds)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []PollOptionResultsByPollsRow
+	for rows.Next() {
+		var i PollOptionResultsByPollsRow
+		if err := rows.Scan(
+			&i.PollID,
+			&i.Option,
+			&i.Text,
+			&i.MediaUrl,
+			&i.Correct,
+			&i.Position,
+			&i.VoterCount,
+			&i.Chosen,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const pollVoteByVoter = `-- name: PollVoteByVoter :one
 SELECT poll_id, voter_id, first_voted_at
 FROM poll_votes
