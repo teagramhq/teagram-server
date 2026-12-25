@@ -1085,13 +1085,16 @@ func (h *handlers) channelDifference(r *mtproto.Request, channelID int64, req *t
 		h.channelDifferenceAfterSnapshotHook()
 	}
 
-	// Clamp pts to join_pts (G5 cost control). A client-supplied pts below the
-	// floor is clamped rather than trusted, so a fresh joiner cannot make the
-	// server replay a decade of events. This is NOT a confidentiality control:
-	// getHistory still serves the full history to a current member, deliberately,
-	// and that asymmetry needs this comment or someone will later "fix" one of
-	// the two to match the other.
-	fromPts := max(req.Pts, member.JoinPts)
+	// A client that previewed the channel keeps that history and its pts when it
+	// joins, so a member with no history floor continues from the pts it sends,
+	// even one below join_pts. Without a pts, or with a floor, the difference
+	// starts at join_pts at the earliest (G5 cost control). This is NOT a
+	// confidentiality control: getHistory serves the full history to such a
+	// member, and the floor filters events whatever the starting pts.
+	fromPts := req.Pts
+	if req.Pts <= 0 || member.AvailableMinID > 0 {
+		fromPts = max(req.Pts, member.JoinPts)
+	}
 
 	// Clamp req.Limit into [1, maxDiffEvents].
 	limit := max(1, min(req.Limit, maxDiffEvents))

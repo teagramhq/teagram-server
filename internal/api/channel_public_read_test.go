@@ -293,3 +293,74 @@ func assertNoChannelTrace(t *testing.T, dsn string, channelID, userID int64) {
 		}
 	}
 }
+
+// A client keeps the history it previewed and its pts when it joins, so the
+// difference from that pts has to carry what was posted before the join.
+func TestPublicChannelJoiningLosesNoPost(t *testing.T) {
+	t.Parallel()
+	f := newPublicChannelFixture(t, "295", false)
+	f.text(t, f.channel.ID, f.creator.ID, 1, "previewed")
+
+	result, err := api.PublicChannelReadForTest(f.s, f.reader.ID, &tg.MessagesGetHistoryRequest{
+		Peer: channelPeer(f.reader.ID, f.channel.ID), Limit: 10,
+	}, nil)
+	if err != nil {
+		t.Fatalf("read before joining: %v", err)
+	}
+	history, ok := result.(*tg.MessagesChannelMessages)
+	if !ok {
+		t.Fatalf("history = %T", result)
+	}
+
+	between := f.text(t, f.channel.ID, f.creator.ID, 2, "posted before the join")
+	joinChannelByInvite(t, f.s, f.channel, f.reader.ID)
+
+	diff := f.difference(t, history.Pts, 10)
+	if ids := channelMessageIDs(t, diff.NewMessages); !slices.Equal(ids, []int{between}) {
+		t.Errorf("new posts after joining = %v, want [%d]", ids, between)
+	}
+	if diff.Pts != history.Pts+1 {
+		t.Errorf("pts = %d, want %d", diff.Pts, history.Pts+1)
+	}
+}
+
+// With a hidden earlier history an old pts still starts at join_pts. A reply of
+// one event tells the two apart: from the old pts it would be spent on a hidden
+// post, returning nothing and not final.
+func TestChannelDifferenceHiddenHistoryStartsAtJoinPts(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	f := newPublicChannelFixture(t, "296", true)
+	f.text(t, f.channel.ID, f.creator.ID, 1, "hidden one")
+	f.text(t, f.channel.ID, f.creator.ID, 2, "hidden two")
+	// Only a chat without a public username can hide its history.
+	if err := f.s.EditChannelUsername(ctx, f.channel.ID, f.creator.ID, ""); err != nil {
+		t.Fatalf("remove username: %v", err)
+	}
+	if _, _, _, err := f.s.SetChannelPreHistoryHidden(ctx, f.channel.ID, f.creator.ID, true); err != nil {
+		t.Fatalf("hide history: %v", err)
+	}
+	joinChannelByInvite(t, f.s, f.channel, f.reader.ID)
+	after := f.text(t, f.channel.ID, f.creator.ID, 3, "after the join")
+
+	diff := f.difference(t, 1, 1)
+	if ids := channelMessageIDs(t, diff.NewMessages); !slices.Equal(ids, []int{after}) || !diff.Final {
+		t.Errorf("new posts = %v final %t, want [%d] and final", ids, diff.Final, after)
+	}
+}
+
+// difference is the reader's updates.getChannelDifference from pts.
+func (f publicChannelFixture) difference(t *testing.T, pts, limit int) *tg.UpdatesChannelDifference {
+	t.Helper()
+	result, err := api.GetChannelDifferenceForTest(f.s, f.reader.ID, &tg.UpdatesGetChannelDifferenceRequest{
+		Channel: api.InputChannel(f.reader.ID, f.channel.ID), Filter: &tg.ChannelMessagesFilterEmpty{}, Pts: pts, Limit: limit,
+	})
+	if err != nil {
+		t.Fatalf("difference from pts %d: %v", pts, err)
+	}
+	diff, ok := result.(*tg.UpdatesChannelDifference)
+	if !ok {
+		t.Fatalf("difference from pts %d = %T", pts, result)
+	}
+	return diff
+}
