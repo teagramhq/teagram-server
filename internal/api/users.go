@@ -591,7 +591,7 @@ func (h *handlers) handleGetFullUser(r *mtproto.Request) (bin.Encoder, error) {
 		return nil, errPeerIDInvalid
 	}
 
-	visibility, err := h.lastSeenVisibilityForUsers(r.Ctx, []store.User{snapshot.User}, r.UserID)
+	visibility, err := h.lastSeenVisibilityForUsers(r.Ctx, []store.User{snapshot.User.User}, r.UserID)
 	if err != nil {
 		h.log.Error("get full user: evaluate status privacy", "user_id", r.UserID, "peer_id", target, "err", err)
 		return nil, errInternal
@@ -638,11 +638,8 @@ func (h *handlers) handleGetFullUser(r *mtproto.Request) (bin.Encoder, error) {
 	if about != "" {
 		fullUser.SetAbout(about)
 	}
-	wireUser := h.userToTL(snapshot.User, r.UserID, self, viewerContactEdge(snapshot, target), visibility[target])
-	if err := h.attachCurrentProfilePhotos(r.Ctx, r.UserID, []*tg.User{wireUser}); err != nil {
-		h.log.Error("get full user: load profile photo", "user_id", r.UserID, "peer_id", target, "err", err)
-		return nil, errInternal
-	}
+	wireUser := h.userToTL(snapshot.User.User, r.UserID, self, viewerContactEdge(snapshot, target), visibility[target])
+	setUserProfilePhoto(wireUser, snapshot.User.ProfilePhotoID, h.dcID)
 	return &tg.UsersUserFull{
 		FullUser: fullUser,
 		Chats:    []tg.ChatClass{},

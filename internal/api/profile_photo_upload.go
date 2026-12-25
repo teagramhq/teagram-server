@@ -146,6 +146,9 @@ func (h *handlers) attachUserListPhotos(ctx context.Context, viewerID int64, ren
 }
 
 func (h *handlers) attachCurrentProfilePhotos(ctx context.Context, viewerID int64, rendered []*tg.User) error {
+	if len(rendered) == 0 {
+		return nil
+	}
 	ids := make([]int64, len(rendered))
 	for i, user := range rendered {
 		ids[i] = user.ID

@@ -143,6 +143,11 @@ func (w *photoAnswers) answers(viewer int64) []photoAnswer {
 				Peer: api.InputPeerUser(viewer, w.owner),
 			}))
 		}},
+		{"users.getFullUser", func(*testing.T) ([]tg.UserClass, error) {
+			return users(api.GetFullUserForTest(w.s, viewer, &tg.UsersGetFullUserRequest{
+				ID: api.InputUser(viewer, w.owner),
+			}))
+		}},
 		{"live private update", func(t *testing.T) ([]tg.UserClass, error) {
 			t.Helper()
 			return w.pushed(t, viewer, func(u *api.Updater) { u.Deliver(context.Background(), viewer) })
@@ -514,6 +519,48 @@ func TestBasicGroupHistoryReadsPhotosWithItsUsers(t *testing.T) {
 	users := resultAs[*tg.MessagesMessages](t, result).Users
 	if got := userPhoto(t, users, w.owner); got != w.photoID {
 		t.Errorf("owner photo = %d, want %d from the history snapshot", got, w.photoID)
+	}
+}
+
+// An answer built from six statements or fewer cannot take one more for the
+// photo, so these are held to the counts they had before it was sent.
+func TestSmallAnswersTakeNoStatementForThePhoto(t *testing.T) {
+	t.Parallel()
+	tracer := &historyQueryCounter{}
+	s, dsn := openStoreDSNWithOptions(t, store.WithQueryTracer(tracer))
+	f := newGalleryFixtureWithStore(t, s, dsn, "+15551564329", "+15551564330")
+	f.selectCurrentPhoto(t, f.owner, f.photoID)
+
+	answer := func(name string, statements int, call func() (bin.Encoder, error)) bin.Encoder {
+		t.Helper()
+		tracer.reset()
+		result, err := call()
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if got := tracer.total(); got != statements {
+			t.Errorf("%s took %d statements, want %d", name, got, statements)
+		}
+		return result
+	}
+
+	result := answer("messages.getPeerSettings of self", 4, func() (bin.Encoder, error) {
+		return api.GetPeerSettingsForTest(s, f.owner, &tg.MessagesGetPeerSettingsRequest{Peer: &tg.InputPeerSelf{}})
+	})
+	users := resultAs[*tg.MessagesPeerSettings](t, result).Users
+	if got := userPhoto(t, users, f.owner); got != f.photoID {
+		t.Errorf("own photo = %d, want %d", got, f.photoID)
+	}
+	for name, lookup := range map[string]struct {
+		ids        []tg.InputMessageClass
+		statements int
+	}{
+		"messages.getMessages of nothing":           {nil, 0},
+		"messages.getMessages of a missing message": {[]tg.InputMessageClass{&tg.InputMessageID{ID: 999999}}, 3},
+	} {
+		answer(name, lookup.statements, func() (bin.Encoder, error) {
+			return api.GetMessagesForTest(s, f.viewer, &tg.MessagesGetMessagesRequest{ID: lookup.ids})
+		})
 	}
 }
 

@@ -1390,7 +1390,7 @@ func TestHighFrequencyStatusOverlayCoversUserHydrationPaths(t *testing.T) {
 			if !ok {
 				return User{}, fmt.Errorf("peer %d was not found", target.ID)
 			}
-			return snapshot.User, nil
+			return snapshot.User.User, nil
 		}},
 		{name: "PeerDialogsSnapshot", read: func() (User, error) {
 			snapshot, err := s.PeerDialogsSnapshot(ctx, owner.ID, []PeerDialogKey{{PeerType: PeerTypeUser, PeerID: target.ID}})
