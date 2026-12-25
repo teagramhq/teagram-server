@@ -166,29 +166,9 @@ func completePublicChannelRead(ctx context.Context, qtx Querier, userID int64, r
 		return nil
 	}
 
-	pollIDs, err := qtx.ChannelPollMessageLocalIDs(ctx, db.ChannelPollMessageLocalIDsParams{
-		ChannelID: read.Channel.ID, LocalIds: posts,
-	})
+	polls, err := publicChannelPolls(ctx, qtx, read.Channel.ID, userID, posts)
 	if err != nil {
-		return fmt.Errorf("public channel poll ids: %w", err)
-	}
-	polls := make(map[int64]*Poll, len(pollIDs))
-	for _, localID := range pollIDs {
-		row, err := qtx.PollByChannelMessage(ctx, db.PollByChannelMessageParams{ChannelID: read.Channel.ID, LocalID: localID})
-		// The query checks expiry against its own statement time, so a post can
-		// expire after the page was read. It is shown without its poll, as to a
-		// member.
-		if errors.Is(err, pgx.ErrNoRows) {
-			continue
-		}
-		if err != nil {
-			return fmt.Errorf("public channel poll: %w", err)
-		}
-		poll, err := pollView(ctx, qtx, row, userID)
-		if err != nil {
-			return err
-		}
-		polls[localID] = &poll
+		return err
 	}
 	for i, m := range read.Messages {
 		read.Messages[i].Poll = polls[m.LocalID]
@@ -203,6 +183,50 @@ func completePublicChannelRead(ctx context.Context, qtx Querier, userID int64, r
 		return err
 	}
 	return nil
+}
+
+// publicChannelPolls returns the polls of the posts that carry one, by post id.
+// It runs two statements however many polls there are: the read it serves has
+// no rate limit. A post that expired since the page was read has no row here and
+// is shown without its poll, as to a member.
+func publicChannelPolls(ctx context.Context, qtx Querier, channelID, userID int64, posts []int64) (map[int64]*Poll, error) {
+	rows, err := qtx.PollsByChannelMessages(ctx, db.PollsByChannelMessagesParams{
+		ChannelID: channelID, ViewerID: userID, LocalIds: posts,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("public channel polls: %w", err)
+	}
+	polls := make(map[int64]*Poll, len(rows))
+	if len(rows) == 0 {
+		return polls, nil
+	}
+	pollIDs := make([]int64, len(rows))
+	for i, row := range rows {
+		pollIDs[i] = row.ID
+	}
+	optionRows, err := qtx.PollOptionResultsByPolls(ctx, db.PollOptionResultsByPollsParams{
+		ViewerID: userID, PollIds: pollIDs,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("public channel poll options: %w", err)
+	}
+	options := make(map[int64][]db.PollOptionResultsRow, len(rows))
+	for _, o := range optionRows {
+		options[o.PollID] = append(options[o.PollID], db.PollOptionResultsRow{
+			Option: o.Option, Text: o.Text, MediaUrl: o.MediaUrl, Correct: o.Correct,
+			Position: o.Position, VoterCount: o.VoterCount, Chosen: o.Chosen,
+		})
+	}
+	for _, row := range rows {
+		poll := newPollView(db.Poll{
+			ID: row.ID, CreatorID: row.CreatorID, Question: row.Question,
+			DescriptionEntities: row.DescriptionEntities, PublicVoters: row.PublicVoters,
+			MultipleChoice: row.MultipleChoice, Quiz: row.Quiz, ShuffleAnswers: row.ShuffleAnswers,
+			RevotingDisabled: row.RevotingDisabled, CloseDate: row.CloseDate, Solution: row.Solution,
+		}, userID, row.IsClosed, row.HasVoted, row.VoterCount, options[row.ID])
+		polls[row.LocalID] = &poll
+	}
+	return polls, nil
 }
 
 // withholdPicture drops the file of a "channel photo changed" post: the

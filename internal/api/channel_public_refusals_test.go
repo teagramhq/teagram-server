@@ -8,6 +8,7 @@ import (
 	"maps"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -585,7 +586,7 @@ func readerRows(t *testing.T, dsn string, channelID, userID int64) channelReader
 func TestPublicChannelPollExpiringDuringRead(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
-	trace := &beforeQuery{name: "PollByChannelMessage"}
+	trace := &beforeQuery{name: "PollsByChannelMessages"}
 	s, dsn := openStoreDSNWithOptions(t, store.WithQueryTracer(trace))
 	creator, err := s.CreateUser(ctx, "+15556628301")
 	if err != nil {
@@ -653,5 +654,82 @@ func TestPublicChannelPollExpiringDuringRead(t *testing.T) {
 		if !found {
 			t.Errorf("%s: the post is missing", name)
 		}
+	}
+}
+
+type statementCounter struct{ statements atomic.Int64 }
+
+func (c *statementCounter) TraceQueryStart(ctx context.Context, _ *pgx.Conn, _ pgx.TraceQueryStartData) context.Context {
+	c.statements.Add(1)
+	return ctx
+}
+
+func (*statementCounter) TraceQueryEnd(context.Context, *pgx.Conn, pgx.TraceQueryEndData) {}
+
+// A non-member's read has no rate limit, so its statement count must not grow
+// with the number of polls on the page.
+func TestPublicChannelPollStatementsDoNotGrowWithPolls(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	counter := &statementCounter{}
+	s, dsn := openStoreDSNWithOptions(t, store.WithQueryTracer(counter))
+	creator, err := s.CreateUser(ctx, "+15556628401")
+	if err != nil {
+		t.Fatalf("create creator: %v", err)
+	}
+	reader, err := s.CreateUser(ctx, "+15556628402")
+	if err != nil {
+		t.Fatalf("create reader: %v", err)
+	}
+	f := publicChannelFixture{s: s, dsn: dsn, creator: creator, reader: reader}
+
+	statements := func(username string, polls int) map[string]int64 {
+		t.Helper()
+		f.channel = f.publicChannel(t, username, false)
+		for i := range polls {
+			if _, _, _, _, err := s.PostChannelPollAs(ctx, f.channel.ID, creator.ID, int64(polls*100+i), "poll", store.PollDraft{
+				Question: []byte("Which?"),
+				Answers:  []store.PollAnswer{{Option: []byte("a"), Text: []byte("A")}, {Option: []byte("b"), Text: []byte("B")}},
+			}); err != nil {
+				t.Fatalf("post poll: %v", err)
+			}
+		}
+		counts := map[string]int64{}
+		for name, req := range f.reads(f.channel.ID, 2) {
+			if name == "getPeerSettings" || name == "getMessages" {
+				continue
+			}
+			counter.statements.Store(0)
+			result, err := api.PublicChannelReadForTest(s, reader.ID, req, nil)
+			if err != nil {
+				t.Fatalf("%s: %v", name, err)
+			}
+			counts[name] = counter.statements.Load()
+			var messages []tg.MessageClass
+			switch r := result.(type) {
+			case *tg.MessagesChannelMessages:
+				messages = r.Messages
+			case *tg.UpdatesChannelDifference:
+				messages = r.NewMessages
+			}
+			shown := 0
+			for _, class := range messages {
+				if message, ok := class.(*tg.Message); ok {
+					if _, ok := message.Media.(*tg.MessageMediaPoll); ok {
+						shown++
+					}
+				}
+			}
+			if shown == 0 || (name == "getHistory" && shown != polls) {
+				t.Fatalf("%s showed %d of %d polls", name, shown, polls)
+			}
+		}
+		return counts
+	}
+
+	one, many := statements("publiconepoll", 1), statements("publicmanypolls", 9)
+	t.Logf("statements with 1 poll %v, with 9 polls %v", one, many)
+	if !maps.Equal(one, many) {
+		t.Errorf("statements grow with polls: %v with 1, %v with 9", one, many)
 	}
 }

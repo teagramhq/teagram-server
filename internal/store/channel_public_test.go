@@ -3,6 +3,7 @@ package store_test
 import (
 	"context"
 	"errors"
+	"reflect"
 	"slices"
 	"testing"
 
@@ -267,5 +268,94 @@ func TestPublicChannelMemberHistoryLostAccessIsNotMember(t *testing.T) {
 	}
 	if _, _, err := s.ChannelHistoryWithOffset(ctx, private.ID, outsider.ID, 0, 0, 0, 0, 0, 10); !errors.Is(err, store.ErrNotMember) {
 		t.Errorf("history without a participant row = %v, want ErrNotMember", err)
+	}
+}
+
+// A non-member's page shows each poll as the same account saw it as a member:
+// its votes, the closed state, and the quiz answer only where it is revealed.
+func TestPublicChannelPollsMatchMemberPollViews(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	s := open(t)
+	creator := mustUser(t, s, "+15556630501")
+	reader := mustUser(t, s, "+15556630502")
+	channel := publicStoreChannel(t, s, creator.ID, "publicpolls", true)
+	hash, err := s.CreateChannelInvite(ctx, channel.ID, creator.ID)
+	if err != nil {
+		t.Fatalf("invite: %v", err)
+	}
+	if _, _, err := s.JoinChannelByInvite(ctx, hash, reader.ID); err != nil {
+		t.Fatalf("join: %v", err)
+	}
+
+	quiz := ordinaryPollDraft()
+	quiz.Quiz = true
+	quiz.Answers[1].Correct = true
+	quiz.Solution = []byte("because")
+	several := ordinaryPollDraft()
+	several.MultipleChoice = true
+	several.PublicVoters = true
+
+	cases := []struct {
+		name  string
+		draft store.PollDraft
+		vote  [][]byte
+		close bool
+	}{
+		{name: "unvoted", draft: ordinaryPollDraft()},
+		{name: "unvoted quiz", draft: quiz},
+		{name: "voted quiz", draft: quiz, vote: [][]byte{[]byte("a")}},
+		{name: "closed quiz", draft: quiz, close: true},
+		{name: "voted several", draft: several, vote: [][]byte{[]byte("a"), []byte("b")}},
+	}
+	refs := make([]store.PollMessageRef, len(cases))
+	for i, tc := range cases {
+		post, _, _, _, err := s.PostChannelPollAs(ctx, channel.ID, creator.ID, int64(i+1), tc.name, tc.draft)
+		if err != nil {
+			t.Fatalf("%s: post: %v", tc.name, err)
+		}
+		refs[i] = store.PollMessageRef{PeerType: store.PeerTypeChannel, PeerID: channel.ID, LocalID: post.LocalID}
+		// A second voter, so counts differ from the reader's own choice.
+		if _, err := s.CastPollVote(ctx, creator.ID, refs[i], [][]byte{[]byte("b")}); err != nil {
+			t.Fatalf("%s: creator vote: %v", tc.name, err)
+		}
+		if tc.vote != nil {
+			if _, err := s.CastPollVote(ctx, reader.ID, refs[i], tc.vote); err != nil {
+				t.Fatalf("%s: vote: %v", tc.name, err)
+			}
+		}
+		if tc.close {
+			if _, err := s.ClosePoll(ctx, creator.ID, refs[i]); err != nil {
+				t.Fatalf("%s: close: %v", tc.name, err)
+			}
+		}
+	}
+
+	member := make([]store.Poll, len(cases))
+	for i, tc := range cases {
+		if member[i], err = s.PollForMessage(ctx, reader.ID, refs[i]); err != nil {
+			t.Fatalf("%s: member view: %v", tc.name, err)
+		}
+	}
+	if left, err := s.LeaveChannel(ctx, channel.ID, reader.ID); err != nil || !left {
+		t.Fatalf("leave: left=%v err=%v", left, err)
+	}
+	read, err := s.PublicChannelHistory(ctx, channel.ID, reader.ID, 0, 0, 0, 0, 0, len(cases))
+	if err != nil {
+		t.Fatalf("public history: %v", err)
+	}
+	shown := map[int64]*store.Poll{}
+	for _, m := range read.Messages {
+		shown[m.LocalID] = m.Poll
+	}
+	for i, tc := range cases {
+		got := shown[refs[i].LocalID]
+		if got == nil {
+			t.Errorf("%s: no poll shown", tc.name)
+			continue
+		}
+		if !reflect.DeepEqual(*got, member[i]) {
+			t.Errorf("%s: shown %+v, member saw %+v", tc.name, *got, member[i])
+		}
 	}
 }
