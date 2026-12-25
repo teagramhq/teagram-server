@@ -715,6 +715,15 @@ WHERE f.id = ?1 AND f.access_hash = ?2 AND f.stored = true
                     AND (cm.expires_at IS NULL OR cm.expires_at > sqlite_now_unix_micros())
                     AND (cp.banned_until IS NULL OR cp.banned_until <= sqlite_now_unix_micros())
               )
+              OR EXISTS (
+                  SELECT 1 FROM channel_messages cm
+                  JOIN channel_public_readers reader
+                    ON reader.channel_id = cm.channel_id AND reader.user_id = ?3
+                  WHERE cm.file_id = f.id
+                    AND cm.action_type = 0
+                    AND cm.deleted = 0
+                    AND (cm.expires_at IS NULL OR cm.expires_at > sqlite_now_unix_micros())
+              )
           )
       )
   );
@@ -1460,6 +1469,15 @@ WHERE f.id = ?3
             AND (cp.banned_until IS NULL OR cp.banned_until <= sqlite_now_unix_micros())
       )
       OR EXISTS (
+          SELECT 1 FROM channel_messages cm
+          JOIN channel_public_readers reader
+            ON reader.channel_id = cm.channel_id AND reader.user_id = CAST(?5 AS INTEGER)
+          WHERE cm.file_id = f.id
+            AND cm.action_type = 0
+            AND cm.deleted = false
+            AND (cm.expires_at IS NULL OR cm.expires_at > sqlite_now_unix_micros())
+      )
+      OR EXISTS (
           SELECT 1 FROM chats c
           JOIN chat_participants cp ON cp.chat_id = c.id AND cp.user_id = CAST(?5 AS INTEGER)
           WHERE c.current_photo_file_id = f.id
@@ -1528,6 +1546,15 @@ WHERE f.id = ?1
             AND cm.local_id > cp.available_min_id
             AND (cm.expires_at IS NULL OR cm.expires_at > sqlite_now_unix_micros())
             AND (cp.banned_until IS NULL OR cp.banned_until <= sqlite_now_unix_micros())
+      )
+      OR EXISTS (
+          SELECT 1 FROM channel_messages cm
+          JOIN channel_public_readers reader
+            ON reader.channel_id = cm.channel_id AND reader.user_id = CAST(?3 AS INTEGER)
+          WHERE cm.file_id = f.id
+            AND cm.action_type = 0
+            AND cm.deleted = false
+            AND (cm.expires_at IS NULL OR cm.expires_at > sqlite_now_unix_micros())
       )
       OR EXISTS (
           SELECT 1 FROM chats c

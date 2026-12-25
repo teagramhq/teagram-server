@@ -1066,6 +1066,9 @@ func (h *handlers) handleGetChannelDifference(r *mtproto.Request) (bin.Encoder, 
 		h.log.Error("channel difference snapshot", "channel_id", channelID, "user_id", r.UserID, "err", err)
 		return nil, errInternal
 	}
+	if len(members) == 0 {
+		return h.publicChannelDifference(r, channelID, &req)
+	}
 	if len(members) != 1 || members[0].UserID != r.UserID || members[0].Banned(time.Now()) {
 		return nil, errPeerIDInvalid
 	}
@@ -1104,6 +1107,12 @@ func (h *handlers) handleGetChannelDifference(r *mtproto.Request) (bin.Encoder, 
 		return nil, errInternal
 	}
 
+	return channelDifferenceResponse(b), nil
+}
+
+// channelDifferenceResponse shapes one hydrated batch as the reply to
+// updates.getChannelDifference.
+func channelDifferenceResponse(b channelBatch) bin.Encoder {
 	// Channel differences carry posts in NewMessages and edits/read markers in
 	// OtherUpdates. Poll closure is a durable edit event in the same pts stream.
 	var newMessages []tg.MessageClass
@@ -1126,12 +1135,12 @@ func (h *handlers) handleGetChannelDifference(r *mtproto.Request) (bin.Encoder, 
 			Users:        b.users,
 		}
 		setDefaultChannelDifferenceTimeout(difference)
-		return difference, nil
+		return difference
 	}
 	if len(b.ups) == 0 {
 		empty := &tg.UpdatesChannelDifferenceEmpty{Pts: b.currentPts, Final: true}
 		setDefaultChannelDifferenceTimeout(empty)
-		return empty, nil
+		return empty
 	}
 	difference := &tg.UpdatesChannelDifference{
 		Final:        true,
@@ -1142,7 +1151,7 @@ func (h *handlers) handleGetChannelDifference(r *mtproto.Request) (bin.Encoder, 
 		Users:        b.users,
 	}
 	setDefaultChannelDifferenceTimeout(difference)
-	return difference, nil
+	return difference
 }
 
 func setDefaultChannelDifferenceTimeout(response bin.Encoder) {
@@ -1170,7 +1179,8 @@ func (h *handlers) handleGetChannelMessages(r *mtproto.Request) (bin.Encoder, er
 	if err != nil {
 		return nil, err
 	}
-	if _, err = h.requireChannelMember(r.Ctx, channelID, r.UserID); err != nil {
+	public, err := h.channelReadAccess(r.Ctx, channelID, r.UserID)
+	if err != nil {
 		return nil, err
 	}
 
@@ -1189,10 +1199,20 @@ func (h *handlers) handleGetChannelMessages(r *mtproto.Request) (bin.Encoder, er
 		localIDs = append(localIDs, int64(v.ID))
 	}
 
+	if public {
+		return h.publicChannelMessages(r, channelID, localIDs)
+	}
 	found, err := h.store.ChannelMessagesForMemberIncludingTombstones(r.Ctx, channelID, r.UserID, localIDs)
 	if err != nil {
 		h.log.Error("channel messages", "user_id", r.UserID, "channel_id", channelID, "err", err)
 		return nil, errInternal
+	}
+	if len(found) == 0 {
+		// The query answers a membership lost since the check above with no rows;
+		// that is a refusal, not an empty result.
+		if _, err = h.requireChannelMember(r.Ctx, channelID, r.UserID); err != nil {
+			return nil, err
+		}
 	}
 	// Preserve the caller's order and drop ids with no row, the way the wire
 	// expects: a client asks for what it is missing and gets back what exists.
@@ -1328,6 +1348,9 @@ func (h *handlers) channelHistory(r *mtproto.Request, channelID int64, req *tg.M
 		int64(req.MinID),
 		limit,
 	)
+	if errors.Is(err, store.ErrNotMember) {
+		return nil, errPeerIDInvalid
+	}
 	if err != nil {
 		h.log.Error("channel history", "user_id", r.UserID, "channel_id", channelID, "err", err)
 		return nil, errInternal
@@ -1426,19 +1449,16 @@ func (h *handlers) channelMessagesWithCountAndCaller(
 	if includeCaller {
 		authors[r.UserID] = true
 	}
-	tlMsgs := make([]tg.MessageClass, len(msgs))
-	for i, m := range msgs {
-		message, renderErr := h.channelMessageToTL(m, r.UserID, files, broadcast, h.dcID)
-		if renderErr != nil {
-			h.log.Error("render channel history message", "user_id", r.UserID, "channel_id", channelID, "local_id", m.LocalID, "err", renderErr)
-			return nil, errInternal
-		}
-		if rendered, ok := message.(*tg.Message); ok && m.Action == store.ChannelMessageActionNone {
-			rendered.SetReactions(channelReactionsToTL(channelReactions[m.LocalID], !broadcast))
-		}
-		tlMsgs[i] = message
-		if !m.Deleted && !broadcast {
-			authors[m.FromID] = true
+	tlMsgs, err := h.channelMessageListToTL(r.UserID, msgs, files, channelReactions, broadcast, !broadcast)
+	if err != nil {
+		h.log.Error("render channel history message", "user_id", r.UserID, "channel_id", channelID, "err", err)
+		return nil, errInternal
+	}
+	if !broadcast {
+		for _, m := range msgs {
+			if !m.Deleted {
+				authors[m.FromID] = true
+			}
 		}
 	}
 

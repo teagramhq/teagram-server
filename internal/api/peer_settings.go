@@ -54,6 +54,9 @@ func (h *handlers) handleGetPeerSettings(r *mtproto.Request) (bin.Encoder, error
 		return nil, errInternal
 	}
 	if !found {
+		if peerType == store.PeerTypeChannel {
+			return h.publicChannelPeerSettings(r, peerID)
+		}
 		return nil, errPeerIDInvalid
 	}
 

@@ -1,0 +1,414 @@
+package api_test
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	"log/slog"
+	"slices"
+	"testing"
+	"time"
+
+	"github.com/gotd/td/bin"
+	"github.com/gotd/td/mt"
+	"github.com/gotd/td/tg"
+
+	"github.com/teagramhq/teagram-server/internal/api"
+	"github.com/teagramhq/teagram-server/internal/config"
+	"github.com/teagramhq/teagram-server/internal/pgtest"
+)
+
+// reads runs the four requests a public channel serves to a non-member.
+func (f publicChannelFixture) reads(channelID int64, postID int) map[string]bin.Encoder {
+	input := api.InputChannel(f.reader.ID, channelID)
+	return map[string]bin.Encoder{
+		"getHistory": &tg.MessagesGetHistoryRequest{Peer: channelPeer(f.reader.ID, channelID), Limit: 10},
+		"getMessages": &tg.ChannelsGetMessagesRequest{
+			Channel: input, ID: []tg.InputMessageClass{&tg.InputMessageID{ID: postID}},
+		},
+		"getChannelDifference": &tg.UpdatesGetChannelDifferenceRequest{
+			Channel: input, Filter: &tg.ChannelMessagesFilterEmpty{}, Pts: 1, Limit: 10,
+		},
+		"getPeerSettings": &tg.MessagesGetPeerSettingsRequest{Peer: channelPeer(f.reader.ID, channelID)},
+	}
+}
+
+func (f publicChannelFixture) read(name string, req bin.Encoder) error {
+	var err error
+	if settings, ok := req.(*tg.MessagesGetPeerSettingsRequest); ok {
+		_, err = api.GetPeerSettingsForTest(f.s, f.reader.ID, settings)
+	} else {
+		_, err = api.PublicChannelReadForTest(f.s, f.reader.ID, req, nil)
+	}
+	return err
+}
+
+func (f publicChannelFixture) assertRefused(t *testing.T, channelID int64, postID int) {
+	t.Helper()
+	for name, req := range f.reads(channelID, postID) {
+		if err := f.read(name, req); err == nil {
+			t.Errorf("%s answered, want PEER_ID_INVALID", name)
+		} else {
+			rpcError(t, err, "PEER_ID_INVALID")
+		}
+	}
+}
+
+func (f publicChannelFixture) assertNoDownload(t *testing.T, location tg.InputFileLocationClass) {
+	t.Helper()
+	if _, err := f.download(f.reader.ID, location, 0); err == nil {
+		t.Errorf("%T downloaded, want LOCATION_INVALID", location)
+	} else {
+		rpcError(t, err, "LOCATION_INVALID")
+	}
+}
+
+// photoWithSmallSize posts a photo and gives it an m derivative, the size that
+// is served from the database rather than the blob store.
+func (f publicChannelFixture) photoWithSmallSize(t *testing.T, channelID, uploadID int64, small []byte) (int, *tg.Photo) {
+	t.Helper()
+	ctx := context.Background()
+	channelExec(t, ctx, f.dsn, fmt.Sprintf(`
+CREATE FUNCTION test_seed_small_size() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    IF OLD.stored = false AND NEW.stored = true AND NEW.media_kind = 'photo' THEN
+        INSERT INTO photo_derivatives (file_id, m_width, m_height, m_size, m_bytes, stripped)
+        VALUES (NEW.id, 320, 240, %d, decode('%x', 'hex'), decode('010a0a', 'hex'));
+    END IF;
+    RETURN NEW;
+END;
+$$`, len(small), small))
+	channelExec(t, ctx, f.dsn, `CREATE TRIGGER test_seed_small_size BEFORE UPDATE OF stored ON files
+		FOR EACH ROW EXECUTE FUNCTION test_seed_small_size()`)
+	body := jpegPhotoPayload(t, 640, 480)
+	saveParts(t, f.s, f.creator.ID, uploadID, body)
+	sent, err := sendPhotoToChannel(t, f.s, f.blobs, f.creator.ID, channelID, uploadID, body, "photo", uploadID)
+	if err != nil {
+		t.Fatalf("send photo: %v", err)
+	}
+	post, _ := channelPhotoPostOf(t, sent)
+	return post.ID, photoOfMessage(t, post)
+}
+
+func photoLocation(photo *tg.Photo, size string) *tg.InputPhotoFileLocation {
+	return &tg.InputPhotoFileLocation{ID: photo.ID, AccessHash: photo.AccessHash, ThumbSize: size}
+}
+
+func TestPublicChannelReadRefusals(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	for i, tc := range []struct {
+		name      string
+		megagroup bool
+		close     func(t *testing.T, f publicChannelFixture)
+	}{
+		{name: "private channel", close: func(t *testing.T, f publicChannelFixture) {
+			t.Helper()
+			if err := f.s.EditChannelUsername(ctx, f.channel.ID, f.creator.ID, ""); err != nil {
+				t.Fatalf("remove username: %v", err)
+			}
+		}},
+		{name: "deleted channel", close: func(t *testing.T, f publicChannelFixture) {
+			t.Helper()
+			if _, err := f.s.DeleteChannel(ctx, f.channel.ID, f.creator.ID); err != nil {
+				t.Fatalf("delete channel: %v", err)
+			}
+		}},
+		{name: "hidden earlier history", megagroup: true, close: func(t *testing.T, f publicChannelFixture) {
+			t.Helper()
+			channelExec(t, ctx, f.dsn, `UPDATE channels SET pre_history_hidden = true WHERE id = $1`, f.channel.ID)
+		}},
+		{name: "banned reader", close: func(t *testing.T, f publicChannelFixture) {
+			t.Helper()
+			joinChannelByInvite(t, f.s, f.channel, f.reader.ID)
+			until := time.Now().Add(time.Hour)
+			if err := f.s.SetChannelBan(ctx, f.channel.ID, f.creator.ID, f.reader.ID, &until, false); err != nil {
+				t.Fatalf("ban: %v", err)
+			}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			f := newPublicChannelFixture(t, []string{"201", "202", "203", "204"}[i], tc.megagroup)
+			docID, doc := f.document(t, f.channel.ID, 5201, []byte(downloadPayload))
+			_, photo := f.photoWithSmallSize(t, f.channel.ID, 5202, []byte("small bytes"))
+
+			// Readable first, so the refusals below come from the change alone.
+			for name, req := range f.reads(f.channel.ID, docID) {
+				if err := f.read(name, req); err != nil {
+					t.Fatalf("%s before closing: %v", name, err)
+				}
+			}
+			for _, location := range []tg.InputFileLocationClass{documentLocation(doc), photoLocation(photo, "x"), photoLocation(photo, "m")} {
+				if _, err := f.download(f.reader.ID, location, 0); err != nil {
+					t.Fatalf("download before closing: %v", err)
+				}
+			}
+
+			tc.close(t, f)
+
+			f.assertRefused(t, f.channel.ID, docID)
+			f.assertNoDownload(t, documentLocation(doc))
+			f.assertNoDownload(t, photoLocation(photo, "x"))
+			f.assertNoDownload(t, photoLocation(photo, "m"))
+		})
+	}
+}
+
+func TestPublicChannelReadRefusesUnknownChannel(t *testing.T) {
+	t.Parallel()
+	f := newPublicChannelFixture(t, "211", false)
+	f.assertRefused(t, f.channel.ID+1, 1)
+}
+
+// A file in a private channel stays refused until a public post carries it too,
+// and again once that post is gone.
+func TestPublicChannelFileFollowsItsPublicPost(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	f := newPublicChannelFixture(t, "221", false)
+	private, err := f.s.CreateChannel(ctx, f.creator.ID, "private", "", false)
+	if err != nil {
+		t.Fatalf("create private channel: %v", err)
+	}
+	_, doc := f.document(t, private.ID, 5221, []byte(downloadPayload))
+	f.assertNoDownload(t, documentLocation(doc))
+
+	postID := f.filePost(t, f.channel.ID, 5222, doc.ID)
+	if got, err := f.download(f.reader.ID, documentLocation(doc), 0); err != nil || string(got) != downloadPayload {
+		t.Fatalf("download through the public post = %q, %v", got, err)
+	}
+
+	if _, _, err := f.s.DeleteChannelMessages(ctx, f.channel.ID, f.creator.ID, []int64{int64(postID)}); err != nil {
+		t.Fatalf("delete post: %v", err)
+	}
+	f.assertNoDownload(t, documentLocation(doc))
+}
+
+// Publicness is decided with what is read, not by the check before it.
+func TestPublicChannelUsernameRemovedDuringRead(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	for i, name := range []string{"getHistory", "getMessages", "getChannelDifference"} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			f := newPublicChannelFixture(t, []string{"231", "232", "233"}[i], false)
+			postID := f.text(t, f.channel.ID, f.creator.ID, 1, "post")
+			hooked := false
+			result, err := api.PublicChannelReadForTest(f.s, f.reader.ID, f.reads(f.channel.ID, postID)[name], func() {
+				hooked = true
+				if err := f.s.EditChannelUsername(ctx, f.channel.ID, f.creator.ID, ""); err != nil {
+					t.Errorf("remove username: %v", err)
+				}
+			})
+			if !hooked {
+				t.Fatal("the read never passed its access check")
+			}
+			if err == nil {
+				t.Fatalf("read answered %T after the username was removed", result)
+			}
+			rpcError(t, err, "PEER_ID_INVALID")
+		})
+	}
+}
+
+func TestPublicChannelUsernameRemovedBetweenFileChunks(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	f := newPublicChannelFixture(t, "241", false)
+	body := bytes.Repeat([]byte("chunk"), 2000)
+	_, doc := f.document(t, f.channel.ID, 5241, body)
+	_, photo := f.photoWithSmallSize(t, f.channel.ID, 5242, bytes.Repeat([]byte("m"), 8000))
+
+	for _, location := range []tg.InputFileLocationClass{documentLocation(doc), photoLocation(photo, "m")} {
+		if got, err := f.download(f.reader.ID, location, 0); err != nil || len(got) != 4096 {
+			t.Fatalf("first chunk = %d bytes, %v", len(got), err)
+		}
+	}
+	if err := f.s.EditChannelUsername(ctx, f.channel.ID, f.creator.ID, ""); err != nil {
+		t.Fatalf("remove username: %v", err)
+	}
+	for _, location := range []tg.InputFileLocationClass{documentLocation(doc), photoLocation(photo, "m")} {
+		if _, err := f.download(f.reader.ID, location, 4096); err == nil {
+			t.Errorf("%T second chunk served", location)
+		} else {
+			rpcError(t, err, "LOCATION_INVALID")
+		}
+	}
+}
+
+func sortedUserIDs(users []tg.UserClass) []int64 {
+	ids := make([]int64, 0, len(users))
+	for _, user := range users {
+		ids = append(ids, user.GetID())
+	}
+	slices.Sort(ids)
+	return ids
+}
+
+// A public supergroup names the authors of the posts returned and nobody else.
+func TestPublicSupergroupNamesOnlyTheAuthorsReturned(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	f := newPublicChannelFixture(t, "251", true)
+	poster, err := f.s.CreateUser(ctx, "+1555662519")
+	if err != nil {
+		t.Fatalf("create poster: %v", err)
+	}
+	lurker, err := f.s.CreateUser(ctx, "+1555662518")
+	if err != nil {
+		t.Fatalf("create lurker: %v", err)
+	}
+	joinChannelByInvite(t, f.s, f.channel, poster.ID)
+	joinChannelByInvite(t, f.s, f.channel, lurker.ID)
+	fromPoster := f.text(t, f.channel.ID, poster.ID, 1, "from the poster")
+	f.text(t, f.channel.ID, f.creator.ID, 2, "from the creator")
+
+	assertUsers := func(label string, users []tg.UserClass, want ...int64) {
+		t.Helper()
+		slices.Sort(want)
+		if got := sortedUserIDs(users); !slices.Equal(got, want) {
+			t.Errorf("%s users = %v, want %v", label, got, want)
+		}
+		for _, class := range users {
+			user, ok := class.(*tg.User)
+			if !ok {
+				t.Errorf("%s user = %T, want the author rendered", label, class)
+				continue
+			}
+			if phone, set := user.GetPhone(); set && phone != "" {
+				t.Errorf("%s shows a phone number", label)
+			}
+		}
+	}
+
+	all, err := f.history(t, f.channel.ID, tg.MessagesGetHistoryRequest{})
+	if err != nil {
+		t.Fatalf("getHistory: %v", err)
+	}
+	assertUsers("history", all.Users, f.creator.ID, poster.ID)
+
+	one, err := api.GetChannelMessagesForTest(f.s, f.reader.ID, &tg.ChannelsGetMessagesRequest{
+		Channel: api.InputChannel(f.reader.ID, f.channel.ID),
+		ID:      []tg.InputMessageClass{&tg.InputMessageID{ID: fromPoster}},
+	})
+	if err != nil {
+		t.Fatalf("getMessages: %v", err)
+	}
+	assertUsers("getMessages", channelMessagesResult(t, one).Users, poster.ID)
+
+	difference, err := api.GetChannelDifferenceForTest(f.s, f.reader.ID, &tg.UpdatesGetChannelDifferenceRequest{
+		Channel: api.InputChannel(f.reader.ID, f.channel.ID), Filter: &tg.ChannelMessagesFilterEmpty{}, Pts: 1, Limit: 1,
+	})
+	if err != nil {
+		t.Fatalf("difference: %v", err)
+	}
+	page, ok := difference.(*tg.UpdatesChannelDifference)
+	if !ok || page.Final || len(page.NewMessages) != 1 {
+		t.Fatalf("difference = %#v, want one post and more to come", difference)
+	}
+	assertUsers("difference", page.Users, poster.ID)
+}
+
+// The channel's picture stays with its members, in the post announcing it too.
+func TestPublicChannelWithholdsChannelPicture(t *testing.T) {
+	t.Parallel()
+	f := newPublicChannelFixture(t, "261", false)
+	body := jpegPhotoPayload(t, 640, 480)
+	saveParts(t, f.s, f.creator.ID, 5261, body)
+	if _, err := api.EditChannelPhotoForTest(f.s, f.creator.ID, f.blobs, api.TestMaxUserStorageBytes, &tg.ChannelsEditPhotoRequest{
+		Channel: api.InputChannel(f.creator.ID, f.channel.ID),
+		Photo:   &tg.InputChatUploadedPhoto{File: &tg.InputFile{ID: 5261, Parts: 1, Name: "p.jpg"}},
+	}); err != nil {
+		t.Fatalf("edit photo: %v", err)
+	}
+
+	photoAction := func(userID int64) tg.PhotoClass {
+		t.Helper()
+		result, err := api.GetHistoryForTest(f.s, userID, &tg.MessagesGetHistoryRequest{Peer: channelPeer(userID, f.channel.ID), Limit: 10})
+		if err != nil {
+			t.Fatalf("history: %v", err)
+		}
+		for _, class := range channelMessagesResult(t, result).Messages {
+			service, ok := class.(*tg.MessageService)
+			if !ok {
+				continue
+			}
+			if action, ok := service.Action.(*tg.MessageActionChatEditPhoto); ok {
+				return action.Photo
+			}
+		}
+		t.Fatal("no photo service message")
+		return nil
+	}
+	members, ok := photoAction(f.creator.ID).(*tg.Photo)
+	if !ok {
+		t.Fatal("the creator does not see the picture")
+	}
+	if shown, ok := photoAction(f.reader.ID).(*tg.PhotoEmpty); !ok {
+		t.Errorf("non-member's service message carries %T", shown)
+	}
+	f.assertNoDownload(t, photoLocation(members, "x"))
+}
+
+// Everything outside the five reads keeps asking for a membership, and a poll in
+// a public post can be seen but not voted in.
+func TestPublicChannelNonMemberStaysRefused(t *testing.T) {
+	t.Parallel()
+	f := newPublicChannelFixture(t, "271", true)
+	poll := tg.Poll{
+		Question: tg.TextWithEntities{Text: "Which"},
+		Answers: []tg.PollAnswerClass{
+			&tg.PollAnswer{Text: tg.TextWithEntities{Text: "A"}, Option: []byte("a")},
+			&tg.PollAnswer{Text: tg.TextWithEntities{Text: "B"}, Option: []byte("b")},
+		},
+	}
+	poll.SetPublicVoters(true)
+	if _, err := api.SendMediaForTest(f.s, f.creator.ID, f.blobs, api.TestMaxUserStorageBytes, &tg.MessagesSendMediaRequest{
+		Peer: channelPeer(f.creator.ID, f.channel.ID), Media: &tg.InputMediaPoll{Poll: poll}, RandomID: 5271,
+	}); err != nil {
+		t.Fatalf("send poll: %v", err)
+	}
+	all, err := f.history(t, f.channel.ID, tg.MessagesGetHistoryRequest{Limit: 1})
+	if err != nil {
+		t.Fatalf("history: %v", err)
+	}
+	post, ok := all.Messages[0].(*tg.Message)
+	if !ok {
+		t.Fatalf("newest post = %T", all.Messages[0])
+	}
+	if media, ok := post.Media.(*tg.MessageMediaPoll); !ok || len(media.Poll.Answers) != 2 {
+		t.Fatalf("poll post media = %#v, want the poll", post.Media)
+	}
+	replyRoot := f.text(t, f.channel.ID, f.creator.ID, 1, "root words")
+
+	handler := api.New(f.s, 2, &tg.Config{}, slog.New(slog.DiscardHandler), false, api.TestMaxFileBytes, f.blobs,
+		api.TestMaxUserStorageBytes, pgtest.PeerDeriver(), pgtest.PhotoDeriver(),
+		config.RateLimitsConfig{}, config.RegistrationInvite)
+	peer := channelPeer(f.reader.ID, f.channel.ID)
+	input := api.InputChannel(f.reader.ID, f.channel.ID)
+	for name, req := range map[string]bin.Encoder{
+		"forward": &tg.MessagesForwardMessagesRequest{
+			FromPeer: peer, ID: []int{replyRoot}, RandomID: []int64{9}, ToPeer: &tg.InputPeerSelf{},
+		},
+		"search":        &tg.MessagesSearchRequest{Peer: peer, Q: "root", Filter: &tg.InputMessagesFilterEmpty{}, Limit: 10},
+		"replies":       &tg.MessagesGetRepliesRequest{Peer: peer, MsgID: replyRoot, Limit: 10},
+		"reaction list": &tg.MessagesGetMessageReactionsListRequest{Peer: peer, ID: replyRoot, Limit: 10},
+		"vote":          &tg.MessagesSendVoteRequest{Peer: peer, MsgID: post.ID, Options: [][]byte{[]byte("a")}},
+		"poll results":  &tg.MessagesGetPollResultsRequest{Peer: peer, MsgID: post.ID},
+		"poll votes":    &tg.MessagesGetPollVotesRequest{Peer: peer, ID: post.ID, Limit: 10},
+		"read history":  &tg.ChannelsReadHistoryRequest{Channel: input, MaxID: replyRoot},
+		"message link":  &tg.ChannelsExportMessageLinkRequest{Channel: input, ID: replyRoot},
+		"participants":  &tg.ChannelsGetParticipantsRequest{Channel: input, Filter: &tg.ChannelParticipantsRecent{}, Limit: 10},
+	} {
+		body := dispatchRegisteredSend(t, handler, f.reader.ID, false, req)
+		var refused mt.RPCError
+		if err := refused.Decode(&bin.Buffer{Buf: body}); err != nil {
+			t.Errorf("%s answered a non-member", name)
+			continue
+		}
+		if refused.ErrorCode != 400 {
+			t.Errorf("%s = %d %s, want a 400 refusal", name, refused.ErrorCode, refused.ErrorMessage)
+		}
+	}
+}

@@ -519,6 +519,7 @@ type Querier interface {
 	IsBlocked(ctx context.Context, arg db.IsBlockedParams) (bool, error)
 	IsChannelMember(ctx context.Context, arg db.IsChannelMemberParams) (bool, error)
 	IsChatMember(ctx context.Context, arg db.IsChatMemberParams) (bool, error)
+	IsPublicChannelReader(ctx context.Context, arg db.IsPublicChannelReaderParams) (bool, error)
 	IsServerAdministrator(ctx context.Context, userID *int64) (bool, error)
 	ListContacts(ctx context.Context, ownerID int64) ([]db.ListContactsRow, error)
 	ListDialogFilterEntities(ctx context.Context, ownerID int64) ([]db.UserDialogFilterEntity, error)
@@ -641,6 +642,7 @@ type Querier interface {
 	ProfilePhotosByOwner(ctx context.Context, arg db.ProfilePhotosByOwnerParams) ([]db.ProfilePhotosByOwnerRow, error)
 	ProfileUploadReceipt(ctx context.Context, arg db.ProfileUploadReceiptParams) (db.ProfileUploadReceipt, error)
 	PromotePendingUser(ctx context.Context, arg db.PromotePendingUserParams) (int64, error)
+	PublicChannelForReader(ctx context.Context, arg db.PublicChannelForReaderParams) (db.PublicChannelForReaderRow, error)
 	PruneChatRemovalClientStateHistoryForAuthKey(ctx context.Context, arg db.PruneChatRemovalClientStateHistoryForAuthKeyParams) error
 	PruneNotifySettingsForOwner(ctx context.Context, ownerID int64) error
 	ReactionsByMessage(ctx context.Context, arg db.ReactionsByMessageParams) ([]db.MessageReaction, error)

@@ -203,10 +203,23 @@ type ChannelPostSummaryState struct {
 	ExpiringReady bool
 }
 
+type ChannelPublicReader struct {
+	ChannelID int64
+	UserID    int64
+}
+
 type ChannelReadState struct {
 	ChannelID int64
 	UserID    int64
 	ReadMaxID int64
+}
+
+type ChannelReader struct {
+	ChannelID      int64
+	UserID         int64
+	AvailableMinID int64
+	BannedUntil    pgtype.Timestamptz
+	PublicReader   bool
 }
 
 type ChannelState struct {

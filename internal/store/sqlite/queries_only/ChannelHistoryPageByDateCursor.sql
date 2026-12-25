@@ -1,7 +1,7 @@
 -- name: ChannelHistoryPageByDateCursor :one
 WITH clock AS MATERIALIZED (SELECT sqlite_now_unix_micros() AS now), member AS MATERIALIZED (
     SELECT participant.channel_id, participant.available_min_id
-    FROM channel_participants participant
+    FROM channel_readers participant
     JOIN channels channel
       ON channel.id = participant.channel_id AND channel.deleted_at IS NULL
     WHERE participant.channel_id = ?1

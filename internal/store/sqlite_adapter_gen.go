@@ -8855,6 +8855,28 @@ func (q *sqliteQuerier) IsChatMember(ctx context.Context, arg db.IsChatMemberPar
 	return convertedResult, nil
 }
 
+func (q *sqliteQuerier) IsPublicChannelReader(ctx context.Context, arg db.IsPublicChannelReaderParams) (bool, error) {
+	sqliteArg0, err := sqliteConvert[dbsqlite.IsPublicChannelReaderParams](arg)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero bool
+		return zero, err
+	}
+	sqliteResult, err := q.queries.IsPublicChannelReader(ctx, sqliteArg0)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero bool
+		return zero, err
+	}
+	convertedResult, err := sqliteConvert[bool](sqliteResult)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero bool
+		return zero, err
+	}
+	return convertedResult, nil
+}
+
 func (q *sqliteQuerier) IsServerAdministrator(ctx context.Context, userID *int64) (bool, error) {
 	sqliteArg0, err := sqliteConvert[*int64](userID)
 	if err != nil {
@@ -11374,6 +11396,28 @@ func (q *sqliteQuerier) PromotePendingUser(ctx context.Context, arg db.PromotePe
 	if err != nil {
 		err = normalizeSQLiteQueryError(err)
 		var zero int64
+		return zero, err
+	}
+	return convertedResult, nil
+}
+
+func (q *sqliteQuerier) PublicChannelForReader(ctx context.Context, arg db.PublicChannelForReaderParams) (db.PublicChannelForReaderRow, error) {
+	sqliteArg0, err := sqliteConvert[dbsqlite.PublicChannelForReaderParams](arg)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero db.PublicChannelForReaderRow
+		return zero, err
+	}
+	sqliteResult, err := q.queries.PublicChannelForReader(ctx, sqliteArg0)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero db.PublicChannelForReaderRow
+		return zero, err
+	}
+	convertedResult, err := sqliteConvert[db.PublicChannelForReaderRow](sqliteResult)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero db.PublicChannelForReaderRow
 		return zero, err
 	}
 	return convertedResult, nil

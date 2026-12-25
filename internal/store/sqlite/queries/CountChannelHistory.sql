@@ -3,9 +3,9 @@ WITH RECURSIVE
 clock AS (
     SELECT sqlite_now_unix_micros() AS now
 ),
-member AS (
+member AS MATERIALIZED (
     SELECT participant.available_min_id
-    FROM channel_participants AS participant
+    FROM channel_readers AS participant
     JOIN channels AS channel
       ON channel.id = participant.channel_id AND channel.deleted_at IS NULL
     JOIN users AS viewer
