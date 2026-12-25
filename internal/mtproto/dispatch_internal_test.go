@@ -531,6 +531,46 @@ func TestPeerFrameReaderBoundsInflatedBodies(t *testing.T) {
 	}
 }
 
+// A session switch makes one recheck open every frame queued under the new
+// session. The bound on inflated bodies holds through that pass too.
+func TestQueuedRecheckBoundsInflatedBodies(t *testing.T) {
+	t.Parallel()
+
+	key := ackTestKey()
+	c := NewTestConn(newRegistrationTestFrameConn(), key)
+	c.setSession(41)
+	c.admitAckBinding(New(exchange.PrivateKey{}, 2, &logoutReadAheadAckStore{key: key}, nil, nil))
+
+	// Two of these do not fit together.
+	large := append(encodeDispatchTestBody(t, &tg.HelpGetConfigRequest{}), make([]byte, peerQueueBytes*6/10)...)
+	queue := make([]peerFrameResult, 4)
+	for i := range queue {
+		queue[i] = readAheadTestFrame(c, ackTestFrame(t, key, int64(i+1)<<32, &proto.GZIP{Data: large}))
+		if queue[i].ackAdmission.inspection.changes.listed {
+			t.Fatalf("frame %d was opened under another session", i+1)
+		}
+	}
+
+	c.setSession(42)
+	c.admitAckBinding(New(exchange.PrivateKey{}, 2, &logoutReadAheadAckStore{key: key}, nil, nil))
+	reader := peerFrameReader{conn: c}
+	if reader.resumeHeldAcks(queue) {
+		t.Fatal("queued reads held")
+	}
+
+	retained := 0
+	for i, frame := range queue {
+		inspection := frame.ackAdmission.inspection
+		if !inspection.changes.listed {
+			t.Errorf("frame %d was not listed", i+1)
+		}
+		retained += inspection.retained
+	}
+	if retained > peerQueueBytes {
+		t.Errorf("queued frames keep %d inflated bytes, want at most %d", retained, peerQueueBytes)
+	}
+}
+
 // A recheck judges what was listed from a queued frame the first time against
 // the answered requests and msg_id window of now, without reading the body again.
 func TestQueuedFrameIsListedOnce(t *testing.T) {

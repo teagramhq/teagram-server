@@ -239,6 +239,8 @@ func (r *peerFrameReader) resumeHeldAcks(queue []peerFrameResult) bool {
 			}
 			a = r.conn.classifyReadAheadAcks(frame.frame.Buf, binding, handlerAllowsInvokeWithReCaptcha(r.handler), a.inspection)
 			frame.ackAdmission = a
+			// One pass can open every queued frame, so trim as it goes.
+			boundInflated(queue)
 		}
 		if a.authBinding {
 			hold, r.queuedLapse = true, a.lapses
