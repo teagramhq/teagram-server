@@ -12,9 +12,8 @@ import (
 )
 
 // Every read of a profile photo stops at a deleted account or a file that is not
-// a photo, and the photo that
-// comes with UsersByIDForViewer is the one CurrentProfilePhotoIDsForViewer
-// gives. Runs on both dialects.
+// a photo, and the photos that come with UsersByIDForViewer and ContactsWithUsers
+// are the ones CurrentProfilePhotoIDsForViewer gives. Runs on both dialects.
 func TestProfilePhotoReadsFollowViewerAndDeletion(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
@@ -59,6 +58,11 @@ func TestProfilePhotoReadsFollowViewerAndDeletion(t *testing.T) {
 		t.Fatalf("select photo: %v", err)
 	}
 
+	// The contact page carries the photo too, and it lists deleted contacts.
+	if _, err := s.AddContact(ctx, viewer.ID, owner.ID); err != nil {
+		t.Fatalf("add contact: %v", err)
+	}
+
 	check := func(state string, visible bool) {
 		t.Helper()
 		want := map[int64]int64{}
@@ -84,6 +88,14 @@ func TestProfilePhotoReadsFollowViewerAndDeletion(t *testing.T) {
 		}
 		if len(users) != 2 || !maps.Equal(withUsers, want) {
 			t.Errorf("%s: users = %d with photos %v, want 2 with %v", state, len(users), withUsers, want)
+		}
+
+		contacts, _, err := s.ContactsWithUsers(ctx, viewer.ID)
+		if err != nil {
+			t.Fatalf("%s: contacts with users: %v", state, err)
+		}
+		if len(contacts) != 1 || contacts[0].PhotoID != want[owner.ID] {
+			t.Errorf("%s: contacts = %+v, want one with photo %d", state, contacts, want[owner.ID])
 		}
 
 		reads := map[string]error{}
