@@ -39,6 +39,12 @@ const (
 	rpcReplayMaxSources = 32
 )
 
+// The two lines for a content request dropped over who it first ran for.
+const (
+	otherAuthorizationMessage = "skipped request that already ran under another authorization"
+	otherUserResultMessage    = "skipped resend of a result produced for another user"
+)
+
 // badMsgIDTooLow is the bad_msg_notification code for an old msg_id or an
 // unseen msg_id below the replay cache's low-water mark.
 const badMsgIDTooLow = 16
@@ -468,6 +474,25 @@ func droppedRequestLogAttrs(req *Request) []any {
 	return []any{"msg_id", req.MsgID, "user_id", req.UserID, "auth_key_id", requestAuthKeyID(req)}
 }
 
+// logDroppedRequest says why req gets no rpc_result. A client repeats a msg_id
+// at will, so the line is sampled.
+func (c *Conn) logDroppedRequest(sampler *logSampler, message string, req *Request) {
+	if suppressed, ok := sampler.allow(c.clock.Now(), preAuthLogInterval); ok {
+		c.log.Info(message, append(droppedRequestLogAttrs(req), "suppressed", suppressed)...)
+	}
+}
+
+// flushDroppedRequestLogs writes the counts still held when the connection ends.
+func (c *Conn) flushDroppedRequestLogs() {
+	now := c.clock.Now()
+	if suppressed, ok := c.otherAuthorizationLog.flush(now); ok {
+		c.log.Info(otherAuthorizationMessage, "suppressed", suppressed)
+	}
+	if suppressed, ok := c.otherUserResultLog.flush(now); ok {
+		c.log.Info(otherUserResultMessage, "suppressed", suppressed)
+	}
+}
+
 // admitContentRPC reports whether req, a content request, should be executed.
 // A duplicate of an answered request is answered again with the stored
 // rpc_result under a fresh server msg_id; a duplicate of a running request, of
@@ -495,7 +520,7 @@ func (c *Conn) admitContentRPC(req *Request) (bool, error) {
 	case rpcReplayExecute:
 		c.writeMu.Unlock()
 		if !sameOwner {
-			c.log.Info("skipped request that already ran under another authorization", droppedRequestLogAttrs(req)...)
+			c.logDroppedRequest(&c.otherAuthorizationLog, otherAuthorizationMessage, req)
 		}
 		return sameOwner, nil
 	case rpcReplayDrop:
@@ -504,7 +529,7 @@ func (c *Conn) admitContentRPC(req *Request) (bool, error) {
 	case rpcReplayAnswer:
 		if !result.answers(req.UserID) {
 			c.writeMu.Unlock()
-			c.log.Info("skipped resend of a result produced for another user", droppedRequestLogAttrs(req)...)
+			c.logDroppedRequest(&c.otherUserResultLog, otherUserResultMessage, req)
 			return false, nil
 		}
 		c.answeredLocked(req.MsgID)

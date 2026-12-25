@@ -6,6 +6,8 @@ import (
 	"io"
 	"log/slog"
 	"net/netip"
+	"slices"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -612,46 +614,142 @@ func TestFrameMismatchLogNamesBothMessages(t *testing.T) {
 	requireLogAttrs(t, sink, "frame mismatch", map[string]any{"msg_id": msgID, "admitted_msg_id": admittedID})
 }
 
+const droppedMsgID, droppedSession, droppedFirstUser, droppedSecondUser = int64(1 << 32), int64(123), int64(7), int64(8)
+
+// droppedRequestCases holds, per log line, the history that gets req dropped,
+// and what has to happen before a copy of req writes that line again.
+var droppedRequestCases = map[string]struct {
+	earlier func(t *testing.T, c *Conn, req Request)
+	again   func(c *Conn)
+}{
+	"already ran under another authorization": {
+		earlier: func(_ *testing.T, c *Conn, req Request) {
+			c.rpcOwners.claim(
+				rpcMessage{scope: rpcScope{authKey: requestCipherKeyID(&req), session: droppedSession}, msgID: droppedMsgID},
+				rpcOwner{userID: droppedFirstUser, authKeyID: requestAuthKeyID(&req)},
+			)
+		},
+		// The replay cache drops later copies without a line until a session
+		// switch clears it.
+		again: func(c *Conn) { c.rpcReplay.reset(0, 0) },
+	},
+	"resend of a result produced for another user": {
+		earlier: func(t *testing.T, c *Conn, req Request) {
+			t.Helper()
+			req.UserID = droppedFirstUser
+			if execute, err := c.admitContentRPC(&req); err != nil || !execute {
+				t.Fatalf("admit first request = (%t, %v), want it executed", execute, err)
+			}
+			c.rpcReplay.record(requestCipherKeyID(&req), droppedSession, droppedMsgID, rpcReplayResult{userID: droppedFirstUser, wire: []byte{1}})
+		},
+		again: func(*Conn) {},
+	},
+}
+
+func newDroppedRequestConn(t *testing.T) (*Conn, *serverErrorLogSink, Request) {
+	t.Helper()
+	key := ackTestKey()
+	c := NewTestConn(newRegistrationTestFrameConn(), key)
+	sink := &serverErrorLogSink{}
+	c.SetLog(slog.New(sink))
+	return c, sink, Request{
+		Ctx: t.Context(), AuthKeyID: key.ID, cipherAuthKeyID: key.IntID(),
+		SessionID: droppedSession, MsgID: droppedMsgID, UserID: droppedSecondUser,
+	}
+}
+
+func requireSuppressedCounts(t *testing.T, sink *serverErrorLogSink, reason string, want ...int64) {
+	t.Helper()
+	var got []int64
+	for _, record := range sink.snapshot() {
+		if !strings.Contains(record.message, reason) {
+			continue
+		}
+		suppressed, ok := record.attrs["suppressed"].(int64)
+		if !ok {
+			t.Fatalf("%q log has no suppressed count: %v", reason, record.attrs)
+		}
+		got = append(got, suppressed)
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("%q lines carry suppressed counts %v, want %v", reason, got, want)
+	}
+}
+
 // A dropped request gets no rpc_result, so its log line is all that ties the
 // client's wait to a cause.
 func TestDroppedRequestLogNamesRequest(t *testing.T) {
 	t.Parallel()
-	const msgID, session, first, second = int64(1 << 32), int64(123), int64(7), int64(8)
-	for reason, earlier := range map[string]func(t *testing.T, c *Conn, req Request){
-		"already ran under another authorization": func(_ *testing.T, c *Conn, req Request) {
-			c.rpcOwners.claim(
-				rpcMessage{scope: rpcScope{authKey: requestCipherKeyID(&req), session: session}, msgID: msgID},
-				rpcOwner{userID: first, authKeyID: requestAuthKeyID(&req)},
-			)
-		},
-		"resend of a result produced for another user": func(t *testing.T, c *Conn, req Request) {
-			t.Helper()
-			req.UserID = first
-			if execute, err := c.admitContentRPC(&req); err != nil || !execute {
-				t.Fatalf("admit first request = (%t, %v), want it executed", execute, err)
-			}
-			c.rpcReplay.record(requestCipherKeyID(&req), session, msgID, rpcReplayResult{userID: first, wire: []byte{1}})
-		},
-	} {
+	for reason, tt := range droppedRequestCases {
 		t.Run(reason, func(t *testing.T) {
 			t.Parallel()
-			key := ackTestKey()
-			c := NewTestConn(newRegistrationTestFrameConn(), key)
-			sink := &serverErrorLogSink{}
-			c.SetLog(slog.New(sink))
-			req := Request{
-				Ctx: t.Context(), AuthKeyID: key.ID, cipherAuthKeyID: key.IntID(),
-				SessionID: session, MsgID: msgID, UserID: second,
-			}
-			earlier(t, c, req)
+			c, sink, req := newDroppedRequestConn(t)
+			tt.earlier(t, c, req)
 			if execute, err := c.admitContentRPC(&req); err != nil || execute {
 				t.Fatalf("admit = (%t, %v), want the request dropped", execute, err)
 			}
 			requireLogAttrs(t, sink, reason, map[string]any{
-				"msg_id": msgID, "user_id": second, "auth_key_id": key.IntID(),
+				"msg_id": droppedMsgID, "user_id": droppedSecondUser, "auth_key_id": ackTestKey().IntID(),
 			})
 		})
 	}
+}
+
+// A client repeats a msg_id at will, so a burst of copies costs one line per
+// interval, and the line says how many it stands for.
+func TestRepeatedDroppedRequestLogsOncePerInterval(t *testing.T) {
+	t.Parallel()
+	for reason, tt := range droppedRequestCases {
+		t.Run(reason, func(t *testing.T) {
+			t.Parallel()
+			c, sink, req := newDroppedRequestConn(t)
+			clk := &fixedAuthorizationClock{now: time.Unix(1_800_000_000, 0)}
+			c.SetClock(clk)
+			tt.earlier(t, c, req)
+			burst := func() {
+				t.Helper()
+				for range 100 {
+					if execute, err := c.admitContentRPC(&req); err != nil || execute {
+						t.Fatalf("admit = (%t, %v), want the request dropped", execute, err)
+					}
+					tt.again(c)
+				}
+			}
+			burst()
+			requireSuppressedCounts(t, sink, reason, 0)
+			clk.now = clk.now.Add(preAuthLogInterval)
+			burst()
+			requireSuppressedCounts(t, sink, reason, 0, 99)
+		})
+	}
+}
+
+// A connection that ends has no later line to carry the count.
+func TestConnectionDropReportsSuppressedRequestLogs(t *testing.T) {
+	t.Parallel()
+	const firstID, repeatedID = droppedMsgID, droppedMsgID + 4
+	key := ackTestKey()
+	store := &logoutReadAheadAckStore{key: key}
+	store.user.Store(droppedSecondUser)
+	repeated := ackTestFrame(t, key, repeatedID, &tg.HelpGetConfigRequest{})
+	frames := [][]byte{ackTestFrame(t, key, firstID, &tg.HelpGetConfigRequest{}), repeated, repeated, repeated}
+	// The first request leaves a result for another user under the msg_id the
+	// later frames repeat.
+	handler := HandlerFunc(func(c *Conn, req *Request) error {
+		c.writeMu.Lock()
+		defer c.writeMu.Unlock()
+		c.rpcReplay.begin(requestCipherKeyID(req), req.SessionID, repeatedID, false)
+		c.rpcReplay.record(requestCipherKeyID(req), req.SessionID, repeatedID, rpcReplayResult{userID: droppedFirstUser, wire: []byte{1}})
+		return nil
+	})
+	sink := &serverErrorLogSink{}
+	server := New(exchange.PrivateKey{}, 2, store, handler, slog.New(sink))
+
+	err := server.serveConn(t.Context(), newRegistrationTestFrameConn(frames...), netip.MustParseAddr("203.0.113.7"), nil)
+	if err != nil && !isDisconnect(err) {
+		t.Fatal(err)
+	}
+	requireSuppressedCounts(t, sink, "resend of a result produced for another user", 0, 2)
 }
 
 // Past the bound on per-session floors, the oldest ones merge into a floor that

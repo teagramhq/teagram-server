@@ -1578,6 +1578,7 @@ func (s *Server) serveConnModeWithDiagnostics(readCtx, requestCtx context.Contex
 	// The drop writes whatever it owes, before the socket closes and never
 	// under any counter lock the sampler would have — there is none.
 	defer conn.FlushUnimplementedLog()
+	defer conn.flushDroppedRequestLogs()
 	b := new(bin.Buffer)
 	var lastTouch touchState
 	var exchangeAttempts int
