@@ -792,5 +792,8 @@ func (h *handlers) chatInfoUsers(ctx context.Context, snapshot store.ChatInfoSna
 		}
 		users = append(users, h.userToTL(user, viewerID, id == viewerID, contactStates[id], visibility[id]))
 	}
+	if err := h.attachUserListPhotos(ctx, viewerID, users); err != nil {
+		return nil, err
+	}
 	return users, nil
 }

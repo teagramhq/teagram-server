@@ -598,7 +598,7 @@ func (h *handlers) renderUsersToTL(ctx context.Context, users []store.User, view
 		out[i] = h.userToTLWithAccessHash(user, markSelf && user.ID == viewerID, contactState, visibility[user.ID], accessHashes[i])
 	}
 	if profilePhotoIDs == nil {
-		if err := h.attachCurrentProfilePhotos(ctx, viewerID, users, out); err != nil {
+		if err := h.attachCurrentProfilePhotos(ctx, viewerID, out); err != nil {
 			return nil, err
 		}
 	} else {
@@ -1100,7 +1100,7 @@ func (h *handlers) loadUsersWithAuthorizedIDs(ctx context.Context, ids map[int64
 	for id := range ids {
 		list = append(list, id)
 	}
-	users, err := h.store.UsersByID(ctx, list)
+	users, err := h.store.UsersByIDForViewer(ctx, list, viewerID)
 	if err != nil {
 		return nil, err
 	}
@@ -1124,7 +1124,9 @@ func (h *handlers) loadUsersWithAuthorizedIDs(ctx context.Context, ids map[int64
 	return h.renderUsers(ctx, users, viewerID, entitled, authorizedIDs)
 }
 
-func (h *handlers) renderUsers(ctx context.Context, users map[int64]store.User, viewerID int64, entitled, authorizedIDs map[int64]bool) ([]tg.UserClass, error) {
+// renderUsers renders users, loaded for viewerID, each with the photo that came
+// with them.
+func (h *handlers) renderUsers(ctx context.Context, users map[int64]store.ViewerUser, viewerID int64, entitled, authorizedIDs map[int64]bool) ([]tg.UserClass, error) {
 	visibleIDs := make([]int64, 0, len(users))
 	for id := range users {
 		if id == viewerID || entitled[id] || authorizedIDs[id] {
@@ -1137,7 +1139,7 @@ func (h *handlers) renderUsers(ctx context.Context, users map[int64]store.User, 
 	}
 	visibleUsers := make([]store.User, 0, len(visibleIDs))
 	for _, id := range visibleIDs {
-		visibleUsers = append(visibleUsers, users[id])
+		visibleUsers = append(visibleUsers, users[id].User)
 	}
 	privacySubjects := lastSeenPrivacySubjects(visibleUsers, viewerID)
 	visibility := make(map[int64]store.LastSeenVisibility, len(privacySubjects))
@@ -1153,7 +1155,9 @@ func (h *handlers) renderUsers(ctx context.Context, users map[int64]store.User, 
 			out = append(out, &tg.UserEmpty{ID: id})
 			continue
 		}
-		out = append(out, h.userToTL(u, viewerID, id == viewerID, contactStates[id], visibility[id]))
+		user := h.userToTL(u.User, viewerID, id == viewerID, contactStates[id], visibility[id])
+		setUserProfilePhoto(user, u.ProfilePhotoID, h.dcID)
+		out = append(out, user)
 	}
 	return out, nil
 }

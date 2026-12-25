@@ -834,4 +834,5 @@ type Querier interface {
 	UserStoredBytes(ctx context.Context, uploaderID int64) (int64, error)
 	UsernameHandleTaken(ctx context.Context, handle string) (bool, error)
 	UsersByID(ctx context.Context, ids []int64) ([]db.UsersByIDRow, error)
+	UsersByIDForViewer(ctx context.Context, arg db.UsersByIDForViewerParams) ([]db.UsersByIDForViewerRow, error)
 }

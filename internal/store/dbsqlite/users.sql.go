@@ -678,3 +678,92 @@ func (q *Queries) UsersByID(ctx context.Context, ids []int64) ([]UsersByIDRow, e
 	}
 	return items, nil
 }
+
+const usersByIDForViewer = `-- name: UsersByIDForViewer :many
+WITH visible_photos AS (
+    SELECT s.user_id, s.current_file_id
+    FROM profile_photo_state s
+    JOIN users owner ON owner.id = s.user_id
+    JOIN user_photos up ON up.user_id = s.user_id AND up.file_id = s.current_file_id
+    JOIN files f ON f.id = up.file_id AND f.uploader_id = up.user_id
+    WHERE s.user_id IN (SELECT value FROM json_each(CAST(?1 AS TEXT)))
+      AND s.current_file_id IS NOT NULL
+      AND owner.deleted_at IS NULL
+      AND f.stored = true
+      AND f.media_kind = 'photo'
+      AND NOT EXISTS (
+          SELECT 1 FROM blocked_users bu
+          WHERE bu.blocker_id = up.user_id AND bu.blocked_id = CAST(?2 AS INTEGER)
+      )
+)
+SELECT u.id, u.phone, u.first_name, u.last_name, u.created_at, u.is_online, u.last_seen_at, u.deleted_at,
+       un.handle AS username, u.kind,
+       COALESCE(u.emoji_status_document_id, CAST(0 AS INTEGER)) AS emoji_status_document_id,
+       visible_photos.current_file_id AS photo_file_id
+FROM users u
+LEFT JOIN usernames un ON un.owner_type = 'user' AND un.owner_id = u.id
+LEFT JOIN visible_photos ON visible_photos.user_id = u.id
+WHERE u.id IN (SELECT value FROM json_each(CAST(?1 AS TEXT)));
+
+
+
+
+
+`
+
+type UsersByIDForViewerParams struct {
+	Ids      []int64
+	ViewerID int64
+}
+
+type UsersByIDForViewerRow struct {
+	ID                    int64
+	Phone                 *string
+	FirstName             string
+	LastName              string
+	CreatedAt             pgtype.Timestamptz
+	IsOnline              bool
+	LastSeenAt            pgtype.Timestamptz
+	DeletedAt             pgtype.Timestamptz
+	Username              *string
+	Kind                  string
+	EmojiStatusDocumentID *int64
+	PhotoFileID           *int64
+}
+
+// UsersByID plus the current profile photo viewer_id may see. Some answers have
+// no room in their statement budget for a separate photo lookup, so the photo
+// comes with the users. visible_photos repeats every condition of
+// CurrentProfilePhotoIDsForViewer and must change with it.
+func (q *Queries) UsersByIDForViewer(ctx context.Context, arg UsersByIDForViewerParams) ([]UsersByIDForViewerRow, error) {
+	rows, err := q.db.QueryContext(ctx, usersByIDForViewer, arg.Ids, arg.ViewerID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []UsersByIDForViewerRow
+	for rows.Next() {
+		var i UsersByIDForViewerRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.Phone,
+			&i.FirstName,
+			&i.LastName,
+			&i.CreatedAt,
+			&i.IsOnline,
+			&i.LastSeenAt,
+			&i.DeletedAt,
+			&i.Username,
+			&i.Kind,
+			&i.EmojiStatusDocumentID,
+			&i.PhotoFileID,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}

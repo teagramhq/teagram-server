@@ -318,6 +318,50 @@ func (s *Store) UsersByID(ctx context.Context, ids []int64) (map[int64]User, err
 	return out, nil
 }
 
+// ViewerUser is a user as one viewer sees them: the account and the current
+// profile photo that viewer may see.
+type ViewerUser struct {
+	User
+
+	// ProfilePhotoID is 0 when there is no photo to show.
+	ProfilePhotoID int64
+}
+
+// UsersByIDForViewer is UsersByID plus, in the same query, the current profile
+// photo of each user as viewerID may see it.
+func (s *Store) UsersByIDForViewer(ctx context.Context, ids []int64, viewerID int64) (map[int64]ViewerUser, error) {
+	if len(ids) == 0 {
+		return map[int64]ViewerUser{}, nil
+	}
+	statusSnapshot := s.userStatusSnapshotFor(ids)
+	rows, err := s.q.UsersByIDForViewer(ctx, db.UsersByIDForViewerParams{Ids: ids, ViewerID: viewerID})
+	if err != nil {
+		return nil, fmt.Errorf("users by id for viewer: %w", err)
+	}
+	users := make(map[int64]ViewerUser, len(rows))
+	for _, r := range rows {
+		users[r.ID] = s.viewerUserFromDB(r, statusSnapshot)
+	}
+	return users, nil
+}
+
+func (s *Store) viewerUserFromDB(r db.UsersByIDForViewerRow, statusSnapshot map[int64]cachedUserStatus) ViewerUser {
+	user := ViewerUser{User: s.userFromDB(userRowFromViewerRow(r), statusSnapshot)}
+	if r.PhotoFileID != nil {
+		user.ProfilePhotoID = *r.PhotoFileID
+	}
+	return user
+}
+
+// userRowFromViewerRow drops the photo from a row, leaving the user columns.
+func userRowFromViewerRow(r db.UsersByIDForViewerRow) db.UserByIDRow {
+	return db.UserByIDRow{
+		ID: r.ID, Phone: r.Phone, FirstName: r.FirstName, LastName: r.LastName,
+		CreatedAt: r.CreatedAt, IsOnline: r.IsOnline, LastSeenAt: r.LastSeenAt, DeletedAt: r.DeletedAt,
+		Username: r.Username, Kind: r.Kind, EmojiStatusDocumentID: r.EmojiStatusDocumentID,
+	}
+}
+
 // EntitledUserIDs returns the subset of ids the viewer is entitled to see
 // live, in one query. An id is entitled iff any of the four live edges holds:
 // the id is the viewer, the two share a 1:1 dialog row, both are current

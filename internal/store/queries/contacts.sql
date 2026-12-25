@@ -37,8 +37,9 @@ ORDER BY uc.contact_id;
 -- Load the full contact page, user records, and visible current photos
 -- together. The materialized contact list also feeds the result directly, so
 -- the owner's edges are not scanned twice. Mutual state stays bounded to the
--- viewer's contact IDs; photos retain the gallery, storage, media-kind, and
--- block checks. Store restores contact-ID order without sorting the wide row.
+-- viewer's contact IDs; photos retain the live-owner, gallery, storage,
+-- media-kind, and block checks. Store restores contact-ID order without sorting
+-- the wide row.
 WITH owned_contacts AS MATERIALIZED (
     SELECT contact_id
     FROM user_contacts
@@ -56,9 +57,11 @@ visible_photos AS MATERIALIZED (
     SELECT s.user_id, s.current_file_id
     FROM owned_contacts owned
     JOIN profile_photo_state s ON s.user_id = owned.contact_id
+    JOIN users owner ON owner.id = s.user_id
     JOIN user_photos up ON up.user_id = s.user_id AND up.file_id = s.current_file_id
     JOIN files f ON f.id = up.file_id AND f.uploader_id = up.user_id
     WHERE s.current_file_id IS NOT NULL
+      AND owner.deleted_at IS NULL
       AND f.stored = true
       AND f.media_kind = 'photo'
       AND NOT EXISTS (

@@ -529,7 +529,6 @@ func (h *handlers) handleGetUsers(r *mtproto.Request) (bin.Encoder, error) {
 	}
 
 	out := make([]tg.UserClass, len(ids))
-	renderedOwners := make([]store.User, 0, len(ids))
 	renderedUsers := make([]*tg.User, 0, len(ids))
 	for i, id := range ids {
 		user, ok := users[id]
@@ -539,10 +538,9 @@ func (h *handlers) handleGetUsers(r *mtproto.Request) (bin.Encoder, error) {
 		}
 		rendered := h.userToTL(user, r.UserID, id == r.UserID, contactStates[id], visibility[id])
 		out[i] = rendered
-		renderedOwners = append(renderedOwners, user)
 		renderedUsers = append(renderedUsers, rendered)
 	}
-	if err := h.attachCurrentProfilePhotos(r.Ctx, r.UserID, renderedOwners, renderedUsers); err != nil {
+	if err := h.attachCurrentProfilePhotos(r.Ctx, r.UserID, renderedUsers); err != nil {
 		h.log.Error("get users: load profile photos", "user_id", r.UserID, "err", err)
 		return nil, errInternal
 	}
@@ -593,7 +591,7 @@ func (h *handlers) handleGetFullUser(r *mtproto.Request) (bin.Encoder, error) {
 		return nil, errPeerIDInvalid
 	}
 
-	visibility, err := h.lastSeenVisibilityForUsers(r.Ctx, []store.User{snapshot.User}, r.UserID)
+	visibility, err := h.lastSeenVisibilityForUsers(r.Ctx, []store.User{snapshot.User.User}, r.UserID)
 	if err != nil {
 		h.log.Error("get full user: evaluate status privacy", "user_id", r.UserID, "peer_id", target, "err", err)
 		return nil, errInternal
@@ -640,11 +638,8 @@ func (h *handlers) handleGetFullUser(r *mtproto.Request) (bin.Encoder, error) {
 	if about != "" {
 		fullUser.SetAbout(about)
 	}
-	wireUser := h.userToTL(snapshot.User, r.UserID, self, viewerContactEdge(snapshot, target), visibility[target])
-	if err := h.attachCurrentProfilePhotos(r.Ctx, r.UserID, []store.User{snapshot.User}, []*tg.User{wireUser}); err != nil {
-		h.log.Error("get full user: load profile photo", "user_id", r.UserID, "peer_id", target, "err", err)
-		return nil, errInternal
-	}
+	wireUser := h.userToTL(snapshot.User.User, r.UserID, self, viewerContactEdge(snapshot, target), visibility[target])
+	setUserProfilePhoto(wireUser, snapshot.User.ProfilePhotoID, h.dcID)
 	return &tg.UsersUserFull{
 		FullUser: fullUser,
 		Chats:    []tg.ChatClass{},
