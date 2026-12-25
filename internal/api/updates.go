@@ -347,10 +347,12 @@ func (h *handlers) documentToTL(f store.File) *tg.Document {
 		Size:          f.Size,
 		DCID:          h.dcID,
 	}
+	d.Attributes = append(d.Attributes, documentAttributesToTL(f.Attributes)...)
+	// The web client reads attributes in order and the video one sets the type
+	// to video, so the animated marker must follow it to make a GIF.
 	if slices.Contains(f.SubtypeRights, "send_gifs") {
 		d.Attributes = append(d.Attributes, &tg.DocumentAttributeAnimated{})
 	}
-	d.Attributes = append(d.Attributes, documentAttributesToTL(f.Attributes)...)
 	if f.FileName != "" {
 		d.Attributes = append(d.Attributes, &tg.DocumentAttributeFilename{FileName: f.FileName})
 	}

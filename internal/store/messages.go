@@ -961,7 +961,8 @@ func (s *Store) SearchFilteredMessages(
 // or not an outgoing message the caller authored, or either account is deleted.
 //
 // A chat edit updates the copies of live members and returns the chat id.
-// The caller must still be a live member of that chat.
+// The caller must still be a live member of that chat, and ErrChatWriteForbidden
+// refuses a member whom the chat's default restrictions stop from sending it.
 func (s *Store) EditMessage(ctx context.Context, ownerID, localID int64, text string) (int64, int, error) {
 	return s.EditMessageWithEntities(ctx, ownerID, localID, text, nil)
 }
@@ -1353,6 +1354,11 @@ func (s *Store) editChatMessage(ctx context.Context, tx Tx, qtx Querier, pre db.
 		}
 	}
 	if err = s.lockMessageCopiesForSearchPostings(ctx, qtx, refs); err != nil {
+		return 0, err
+	}
+	// Read after every lock this edit takes, so an edit that had to wait follows
+	// the restrictions saved in the meantime.
+	if err = checkChatEditRestriction(ctx, qtx, msg); err != nil {
 		return 0, err
 	}
 

@@ -9,6 +9,7 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	"github.com/teagramhq/teagram-server/internal/demo"
+	"github.com/teagramhq/teagram-server/internal/store/db"
 )
 
 var chatMediaSubtypeRights = [...]string{
@@ -64,6 +65,35 @@ func checkMessageRestriction(rights []string, exempt, media bool, mediaRights []
 		return ErrChatWriteForbidden
 	}
 	return nil
+}
+
+// checkChatEditRestriction applies a basic chat's default restrictions to an
+// edit of msg as to a send of it: the text right for a text, the right of the
+// stored media for a caption. The creator is exempt.
+//
+// The chat row is read without its lock, so a save that commits while this edit
+// runs may or may not be seen. A save already committed at this read always is.
+func checkChatEditRestriction(ctx context.Context, qtx Querier, msg db.Message) error {
+	chat, err := qtx.ChatByID(ctx, msg.PeerID)
+	if err != nil {
+		return fmt.Errorf("load chat %d restrictions: %w", msg.PeerID, err)
+	}
+	if msg.OwnerID == chat.CreatorID || len(chat.DefaultBannedRights) == 0 {
+		return nil
+	}
+	var mediaRights []string
+	switch {
+	case msg.StickerDocumentID != nil:
+		mediaRights = []string{"send_stickers"}
+	case msg.FileID != 0:
+		media, err := qtx.FileMediaRightsForPost(ctx, msg.FileID)
+		if err != nil {
+			return fmt.Errorf("load file %d media rights: %w", msg.FileID, err)
+		}
+		mediaRights = media.SubtypeRights
+	}
+	isMedia := msg.FileID != 0 || msg.StickerDocumentID != nil
+	return checkDefaultMessageRestriction(chat.DefaultBannedRights, false, isMedia, mediaRights)
 }
 
 func isDemoGeneralChatChannel(ctx context.Context, q Querier, channelID int64) (bool, error) {
