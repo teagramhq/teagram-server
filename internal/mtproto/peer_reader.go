@@ -75,6 +75,7 @@ func (r *peerFrameReader) run() {
 	lookupCtx, cancelLookups := context.WithCancel(parent)
 	defer cancelLookups()
 	var queue []peerFrameResult
+	var buffered int
 	var receiving <-chan peerFrameResult
 	// Receipts wait on the frame the serve loop has taken, or on a queued one.
 	var loopHold *frameHold
@@ -97,7 +98,9 @@ func (r *peerFrameReader) run() {
 	}
 	defer stopLapseTimer()
 	for {
-		if receiving == nil && !ended && (enabled || requested) && len(queue) < peerQueueFrames && queuedBytes(queue) < peerQueueBytes {
+		// Whatever last classified a queued frame may have inflated it.
+		boundInflated(queue)
+		if receiving == nil && !ended && (enabled || requested) && len(queue) < peerQueueFrames && buffered < peerQueueBytes {
 			result := make(chan peerFrameResult, 1)
 			receiving = result
 			requested = false
@@ -175,6 +178,7 @@ func (r *peerFrameReader) run() {
 			// may have moved on from the frame it repeats.
 			r.adoptReceipts(result.ackAdmission, queue)
 			queue = append(queue, result)
+			buffered += result.frame.Len()
 			recheck()
 		case output <- first:
 			r.taken = first.ackAdmission
@@ -186,23 +190,29 @@ func (r *peerFrameReader) run() {
 				loopHold = &frameHold{oldestMsgTime: r.server.oldestExecutableMsgTime}
 				loopHold.lapses.Store(a.lapses)
 			}
+			buffered -= first.frame.Len()
 			queue[0] = peerFrameResult{}
 			queue = queue[1:]
 		}
 	}
 }
 
-// queuedBytes is the memory queue holds: the frames and what has been inflated
-// out of them.
-func queuedBytes(queue []peerFrameResult) int {
-	total := 0
+// boundInflated keeps the inflated bodies of queued frames within
+// peerQueueBytes, apart from the bytes read, so that a small frame that inflates
+// far never stops the reader. A frame whose bodies do not fit gives them up and
+// keeps what was listed from them: no recheck inflates again, only dispatch.
+func boundInflated(queue []peerFrameResult) {
+	kept := 0
 	for _, frame := range queue {
-		total += frame.frame.Len()
-		if a := frame.ackAdmission; a != nil && a.inspection != nil {
-			total += a.inspection.retained
+		a := frame.ackAdmission
+		if a == nil || a.inspection == nil {
+			continue
 		}
+		if kept+a.inspection.retained > peerQueueBytes {
+			a.inspection.release()
+		}
+		kept += a.inspection.retained
 	}
-	return total
 }
 
 // A receive can overlap admission. Recheck frames classified under another

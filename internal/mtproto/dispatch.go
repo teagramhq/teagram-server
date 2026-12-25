@@ -405,8 +405,8 @@ func declaredLayerFromBody(body *bin.Buffer) (int, bool) {
 const inspectGZIPBudget = 10 << 20
 
 // frameInspection is what has been read out of one frame's body. The reader, the
-// checks ahead of dispatch and dispatch share it, so that each gzip is inflated
-// once and they all draw on one budget. One goroutine holds it at a time.
+// checks ahead of dispatch and dispatch share it, so that they reuse what one of
+// them inflated and draw on one budget. One goroutine holds it at a time.
 type frameInspection struct {
 	limit    int
 	retained int
@@ -440,6 +440,12 @@ func (f *frameInspection) inflate(b *bin.Buffer) (*bin.Buffer, error) {
 		f.retained += len(b.Buf) + len(packed.Data)
 	}
 	return &bin.Buffer{Buf: packed.Data}, err
+}
+
+// release gives up the inflated bodies, and with them what they charged to the
+// budget. The listing stays.
+func (f *frameInspection) release() {
+	f.gzips, f.retained = nil, 0
 }
 
 // inspect is inflate for a check ahead of dispatch: past the budget it inflates

@@ -3,7 +3,9 @@ package mtproto
 import (
 	"context"
 	"net/netip"
+	"slices"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/gotd/td/bin"
@@ -423,8 +425,50 @@ func TestContainerGZIPEntriesAreInflatedOnce(t *testing.T) {
 	}
 }
 
-// What inflating a queued frame holds counts against the reader's queue bound.
-func TestPeerFrameReaderCountsInflatedBytes(t *testing.T) {
+// A small gzip that inflates past what the reader keeps must not stop it reading:
+// the requests behind it are still acknowledged while an earlier one runs.
+func TestAckStaysTimelyBehindLargeInflation(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		const slowID, largeID, lastID = 1 << 32, 2 << 32, 3 << 32
+		slow := make(chan struct{})
+		var ran []int64 // the serve loop runs one request at a time
+		store := &logoutReadAheadAckStore{key: ackTestKey()}
+		store.user.Store(7)
+		s := serveHoldRelease(t, store, HandlerFunc(func(c *Conn, req *Request) error {
+			ran = append(ran, req.MsgID)
+			if req.MsgID == slowID {
+				<-slow
+			}
+			return c.SendResult(req, &tg.BoolTrue{})
+		}))
+
+		s.send(slowID, &tg.HelpGetConfigRequest{})
+		large := append(encodeDispatchTestBody(t, &tg.HelpGetConfigRequest{}), make([]byte, 2*peerQueueBytes)...)
+		s.send(largeID, &proto.GZIP{Data: large})
+		select {
+		case s.wire.in <- ackTestFrame(t, s.key, lastID, &tg.HelpGetConfigRequest{}):
+		case <-time.After(time.Minute):
+			t.Error("reader stopped behind the large gzip")
+		}
+		synctest.Wait()
+		for _, msgID := range []int64{largeID, lastID} {
+			if !s.ackedAtDeadline(msgID) {
+				t.Errorf("request %d was not acknowledged by ackDelay", msgID>>32)
+			}
+		}
+
+		close(slow)
+		s.close()
+		if want := []int64{slowID, largeID, lastID}; !slices.Equal(ran, want) {
+			t.Errorf("ran %v, want %v", ran, want)
+		}
+	})
+}
+
+// Queued frames keep a bounded amount of what was inflated out of them. One that
+// does not fit gives it up, and keeps what was listed from it.
+func TestPeerFrameReaderBoundsInflatedBodies(t *testing.T) {
 	t.Parallel()
 
 	key := ackTestKey()
@@ -436,15 +480,18 @@ func TestPeerFrameReaderCountsInflatedBytes(t *testing.T) {
 	conn.admitAckBinding(srv)
 	reader := &peerFrameReader{server: srv, transport: server, conn: conn}
 
-	// A few KiB on the wire, past the bound once inflated.
-	logOut := append(encodeDispatchTestBody(t, &tg.AuthLogOutRequest{}), make([]byte, peerQueueBytes)...)
-	first := ackTestFrame(t, key, 1<<32, &proto.GZIP{Data: logOut})
-	second := ackTestFrame(t, key, 2<<32, &proto.GZIP{Data: logOut})
-	sent := make(chan struct{}, 2)
+	// Two of these do not fit together. The last frame is only read once the
+	// three ahead of it are queued.
+	logOut := append(encodeDispatchTestBody(t, &tg.AuthLogOutRequest{}), make([]byte, peerQueueBytes*6/10)...)
+	frames := make([][]byte, 4)
+	for i := range frames {
+		frames[i] = ackTestFrame(t, key, int64(i+1)<<32, &proto.GZIP{Data: logOut})
+	}
+	sent := make(chan struct{}, len(frames))
 	senderDone := make(chan struct{})
 	go func() {
 		defer close(senderDone)
-		for _, frame := range [][]byte{first, second} {
+		for _, frame := range frames {
 			if err := client.Send(context.Background(), &bin.Buffer{Buf: frame}); err != nil {
 				return
 			}
@@ -463,15 +510,24 @@ func TestPeerFrameReaderCountsInflatedBytes(t *testing.T) {
 	})
 
 	reader.prefetch(nil)
-	select {
-	case <-sent:
-	case <-time.After(5 * time.Second):
-		t.Fatal("reader read nothing")
+	for i := range frames {
+		select {
+		case <-sent:
+		case <-time.After(30 * time.Second):
+			t.Fatalf("reader stopped before frame %d", i+1)
+		}
 	}
-	select {
-	case <-sent:
-		t.Fatal("reader queued a frame past the byte bound")
-	case <-time.After(100 * time.Millisecond):
+	for i, want := range []int{1, 0, 0} {
+		_, _, admission, err := reader.next(context.Background(), time.Time{}, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := len(admission.inspection.gzips); got != want {
+			t.Errorf("frame %d kept %d inflated bodies, want %d", i+1, got, want)
+		}
+		if got := len(admission.inspection.changes.requests); got != 1 {
+			t.Errorf("frame %d listed %d changes, want 1", i+1, got)
+		}
 	}
 }
 
