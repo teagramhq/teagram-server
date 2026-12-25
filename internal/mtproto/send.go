@@ -267,7 +267,7 @@ type Conn struct {
 	rpcOutcomes    [64]rpcOutcome
 	rpcOutcomeNext int
 	rpcOutcomeSize int
-	// lastUserRemovedResultAt is when the answer started to reach the socket for
+	// lastUserRemovedResultAt is when the last write started of the answer to
 	// the request that took the key's user away: a self-revocation or a staged
 	// password login. Other RPC results cannot move this boundary.
 	lastUserRemovedResultAt atomic.Int64
@@ -1352,8 +1352,8 @@ func (c *Conn) sendLocked(ctx context.Context, t proto.MessageType, b *bin.Buffe
 	return c.sendLockedWithWriteTime(ctx, t, b, nil, nil)
 }
 
-// onStart, when set, runs as the message starts to reach the socket, or just
-// before Send on a transport that cannot tell. onWrite runs once Send succeeds.
+// onStart, when set, runs as each socket write of the message starts, on a
+// transport that can tell. onWrite runs once Send succeeds.
 func (c *Conn) sendLockedWithWriteTime(ctx context.Context, t proto.MessageType, b *bin.Buffer, onStart func(), onWrite func(time.Time)) error {
 	if err := c.writeContextError(ctx); err != nil {
 		return fmt.Errorf("send: %w", err)
@@ -1400,10 +1400,8 @@ func (c *Conn) sendLockedWithWriteTime(ctx context.Context, t proto.MessageType,
 	})
 	defer writeDeadlineTimer.Stop()
 	if onStart != nil {
-		if starter, ok := c.transport.(writeStarter); ok && starter.atNextWrite(onStart) {
-			defer starter.atNextWrite(nil)
-		} else {
-			onStart()
+		if starter, ok := c.transport.(writeStarter); ok && starter.watchWrites(onStart) {
+			defer starter.watchWrites(nil)
 		}
 	}
 	err := c.transport.Send(ctx, b)
@@ -2047,14 +2045,20 @@ func (c *Conn) sendResult(req *Request, msg bin.Encoder, onSuccess func()) error
 			// A result still unclassified here is a success once written.
 			removedUser := req.rpcResult == RPCResultPasswordRequired ||
 				((req.rpcResult == "" || req.rpcResult == RPCResultSuccess) && requestIsSelfRevocation(req))
-			var stampRemoval func()
+			// The client can have the answer, and send its next frame, as soon as
+			// the last write of it starts. A frame received while the answer still
+			// waits to be written cannot be a reply to it. A transport that cannot
+			// tell leaves the time read here.
+			var startedAt int64
+			var markStart func()
 			if removedUser {
-				// Stamped as the write starts: the client can have the answer, and
-				// send its next frame, before the write call returns. A frame
-				// received while the write still waits cannot be a reply to it.
-				stampRemoval = func() { c.lastUserRemovedResultAt.CompareAndSwap(0, time.Now().UnixNano()) }
+				startedAt = time.Now().UnixNano()
+				markStart = func() { startedAt = time.Now().UnixNano() }
 			}
-			sendErr = c.sendLockedWithWriteTime(writeCtx, proto.MessageServerResponse, &wire, stampRemoval, func(writtenAt time.Time) {
+			sendErr = c.sendLockedWithWriteTime(writeCtx, proto.MessageServerResponse, &wire, markStart, func(writtenAt time.Time) {
+				if removedUser {
+					c.lastUserRemovedResultAt.CompareAndSwap(0, startedAt)
+				}
 				if req.rpcResult == "" {
 					req.rpcResult = RPCResultSuccess
 				}

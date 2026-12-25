@@ -140,10 +140,25 @@ type webSocketAcceptedConn struct {
 	connectionID   string
 	openedAt       time.Time
 	upgradeResult  chan struct{}
+	// writes watches this server's messages reaching the socket.
+	writes writeHook
 	// lifecycleCloseCauseSet distinguishes an explicit nil server-close cause
 	// from a socket closed by the peer.
 	lifecycleCloseCause    error
 	lifecycleCloseCauseSet bool
+}
+
+// webSocketBinaryFrame is the first byte of an unfragmented binary frame, the
+// only kind this server's messages are sent as.
+const webSocketBinaryFrame = 0x82
+
+// Write runs beneath the WebSocket library's locks. Its control frames and the
+// upgrade response are not messages and leave the watch alone.
+func (c *webSocketAcceptedConn) Write(p []byte) (int, error) {
+	if len(p) > 0 && p[0] == webSocketBinaryFrame {
+		c.writes.run()
+	}
+	return c.Conn.Write(p)
 }
 
 func (c *webSocketAcceptedConn) Close() error {
@@ -938,7 +953,7 @@ func (s *Server) handleWebSocket(w http.ResponseWriter, r *http.Request, handler
 		s.logNegotiation(errors.Join(errors.New("clear WebSocket negotiation deadline"), err), nil)
 		return
 	}
-	drainingConn := webSocketDrainConn{Conn: conn, socket: ws, shutdown: s.shutdown, readDeadline: stream}
+	drainingConn := webSocketDrainConn{Conn: conn, socket: ws, shutdown: s.shutdown, readDeadline: stream, writes: &state.socket.writes}
 	closeErr = s.serveConnWithHandlerContextsAndTransportDiagnostics(s.shutdown.requestCtx, s.shutdown.requestCtx, drainingConn, state.addr, state.slot, func() bool {
 		return state.socket.markServing()
 	}, websocketPath, handler, closeDiagnostics)
@@ -997,6 +1012,7 @@ type webSocketDrainConn struct {
 	socket       *websocket.Conn
 	shutdown     *serverShutdown
 	readDeadline *webSocketDrainReadDeadlineConn
+	writes       *writeHook
 }
 
 func (c webSocketDrainConn) preserveReadDeadlineForDrain() error {
@@ -1006,9 +1022,10 @@ func (c webSocketDrainConn) preserveReadDeadlineForDrain() error {
 	return c.readDeadline.preserveReadDeadlineForDrain()
 }
 
-func (c webSocketDrainConn) atNextWrite(hook func()) bool {
-	starter, ok := c.Conn.(writeStarter)
-	return ok && starter.atNextWrite(hook)
+// watchWrites watches the accepted socket: a write into the WebSocket stream
+// can still wait for the library's locks.
+func (c webSocketDrainConn) watchWrites(hook func()) bool {
+	return c.writes != nil && c.writes.watchWrites(hook)
 }
 
 func (c webSocketDrainConn) Close() error {

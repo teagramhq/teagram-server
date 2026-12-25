@@ -478,36 +478,49 @@ func TestFrameReadBeforeAnswerWriteReturnsIsNotQueued(t *testing.T) {
 }
 
 // blockedWriteFrameConn holds a Send before it writes anything, as a transport
-// waiting for its write lock does.
+// waiting for a write lock does, or between the two writes of its message.
 type blockedWriteFrameConn struct {
 	*afterAnswerFrameConn
 
-	beforeWrite func()
-	atWrite     func()
+	beforeWrite  func()
+	lengthIsSent bool
+	atWrite      func()
 }
 
-func (c *blockedWriteFrameConn) atNextWrite(hook func()) bool {
+func (c *blockedWriteFrameConn) watchWrites(hook func()) bool {
 	c.atWrite = hook
 	return true
 }
 
 func (c *blockedWriteFrameConn) Send(ctx context.Context, b *bin.Buffer) error {
-	if wait := c.beforeWrite; wait != nil {
-		c.beforeWrite = nil
+	started := func() {
+		if c.atWrite != nil {
+			c.atWrite()
+		}
+	}
+	wait := c.beforeWrite
+	c.beforeWrite = nil
+	if wait != nil {
+		if c.lengthIsSent {
+			started()
+			time.Sleep(time.Nanosecond)
+		}
 		wait()
 	}
-	if hook := c.atWrite; hook != nil {
-		c.atWrite = nil
-		hook()
-	}
+	started()
 	return c.afterAnswerFrameConn.Send(ctx, b)
 }
 
-// A frame received while the answer still waits to be written cannot have been
+// A frame received before the last write of the answer starts cannot have been
 // sent in reply to it, so it stays behind the revocation.
 func TestFrameReadBeforeAnswerWriteStartsIsQueued(t *testing.T) {
 	t.Parallel()
-	for name, resendSameID := range map[string]bool{"same message ID": true, "new message ID": false} {
+	for name, test := range map[string]struct{ resendSameID, lengthIsSent bool }{
+		"same message ID":                     {resendSameID: true},
+		"new message ID":                      {},
+		"same message ID, before the payload": {resendSameID: true, lengthIsSent: true},
+		"new message ID, before the payload":  {lengthIsSent: true},
+	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			synctest.Test(t, func(t *testing.T) {
@@ -517,10 +530,10 @@ func TestFrameReadBeforeAnswerWriteStartsIsQueued(t *testing.T) {
 				const logoutID int64 = 1 << 32
 				resendID := logoutID
 				var resend bin.Encoder = &tg.AuthLogOutRequest{}
-				if !resendSameID {
+				if !test.resendSameID {
 					resendID, resend = logoutID+4, &tg.HelpGetConfigRequest{}
 				}
-				frames := &blockedWriteFrameConn{afterAnswerFrameConn: &afterAnswerFrameConn{
+				frames := &blockedWriteFrameConn{lengthIsSent: test.lengthIsSent, afterAnswerFrameConn: &afterAnswerFrameConn{
 					heldEOFRegistrationFrameConn: newHeldEOFRegistrationFrameConn(
 						ackTestFrame(t, key, logoutID, &tg.AuthLogOutRequest{}),
 						ackTestFrame(t, key, resendID, resend),
@@ -533,7 +546,7 @@ func TestFrameReadBeforeAnswerWriteStartsIsQueued(t *testing.T) {
 				dispatcher.HandleFunc(tg.AuthLogOutRequestTypeID, func(c *Conn, req *Request) error {
 					store.user.Store(0)
 					frames.beforeWrite = func() {
-						// Deliver the second frame while this write has not started.
+						// Deliver the second frame while the client cannot have the answer.
 						time.Sleep(time.Nanosecond)
 						frames.markAnswerWritten()
 						<-frames.secondFrameRead
@@ -566,7 +579,7 @@ func TestFrameReadBeforeAnswerWriteStartsIsQueued(t *testing.T) {
 					}
 				}
 				wantAnswers := 0
-				if resendSameID {
+				if test.resendSameID {
 					wantAnswers = 1 // the logOut's own answer
 				}
 				if answers != wantAnswers || later.Load() != 0 {
