@@ -225,7 +225,7 @@ func TestSentDocumentKeepsNameAndAttributes(t *testing.T) {
 				&tg.DocumentAttributeAnimated{}, &tg.DocumentAttributeVideo{W: 100, H: 50, Duration: 1}, fileName("loop.mp4"),
 			},
 			want: []tg.DocumentAttributeClass{
-				&tg.DocumentAttributeAnimated{}, &tg.DocumentAttributeVideo{W: 100, H: 50, Duration: 1}, fileName("loop.mp4"),
+				&tg.DocumentAttributeVideo{W: 100, H: 50, Duration: 1}, &tg.DocumentAttributeAnimated{}, fileName("loop.mp4"),
 			},
 		},
 	})
@@ -410,10 +410,11 @@ func TestSentDocumentAttributesOnEveryReadPath(t *testing.T) {
 	gif := []tg.DocumentAttributeClass{
 		&tg.DocumentAttributeAnimated{}, &tg.DocumentAttributeVideo{W: 100, H: 50, Duration: 1}, fileName("loop.mp4"),
 	}
+	sentGIF := []tg.DocumentAttributeClass{gif[1], gif[0], gif[2]}
 	reply, err = api.SendMediaForTest(s, a.ID, blobs, api.TestMaxUserStorageBytes, &tg.MessagesSendMediaRequest{
 		Peer: api.InputPeerUser(a.ID, b.ID), Media: upload(5705, "video/mp4", gif), RandomID: 5756,
 	})
-	animation := assertReplyDocuments(t, "gif send result", reply, err, 1, gif)[0]
+	animation := assertReplyDocuments(t, "gif send result", reply, err, 1, sentGIF)[0]
 	if animation.ID == sent[0].ID {
 		t.Fatal("gif reused the music document")
 	}
@@ -423,5 +424,5 @@ func TestSentDocumentAttributesOnEveryReadPath(t *testing.T) {
 		t.Fatalf("save gif: %v", err)
 	}
 	saved, err := api.GetSavedGifsForTest(s, b.ID)
-	assertReplyDocuments(t, "saved gifs", saved, err, 1, gif)
+	assertReplyDocuments(t, "saved gifs", saved, err, 1, sentGIF)
 }
