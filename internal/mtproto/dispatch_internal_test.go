@@ -3,10 +3,12 @@ package mtproto
 import (
 	"context"
 	"net/netip"
+	"runtime"
 	"slices"
 	"testing"
 	"testing/synctest"
 	"time"
+	"weak"
 
 	"github.com/gotd/td/bin"
 	"github.com/gotd/td/exchange"
@@ -422,6 +424,71 @@ func TestContainerGZIPEntriesAreInflatedOnce(t *testing.T) {
 	}
 	if dispatched != len(methods) {
 		t.Errorf("dispatched %d entries, want %d", dispatched, len(methods))
+	}
+}
+
+// A queued request lasts as long as its handler, so it must not keep what was
+// inflated out of the rest of its container.
+func TestQueuedConcurrentRPCReleasesContainerFrame(t *testing.T) {
+	t.Parallel()
+
+	const counterID, gzipID = 1 << 32, 2 << 32
+	key := ackTestKey()
+	c := NewTestConn(newRegistrationTestFrameConn(), key)
+	server := New(exchange.PrivateKey{}, 2, NewMemoryAuthKeyStore(), nil, nil)
+	var inflated weak.Pointer[byte]
+	started := make(chan *Request, 1)
+	release := make(chan struct{})
+	handler := ConcurrentRPCs(UnpackInvoke(HandlerFunc(func(_ *Conn, req *Request) error {
+		if req.MsgID == counterID {
+			started <- req
+			<-release
+			return nil
+		}
+		inflated = weak.Make(&req.BodyBuffer().Buf[0])
+		return nil
+	})), tg.MessagesGetSearchCountersRequestTypeID)
+
+	// The layer declaration makes the container lend its barrier to the counter.
+	counter := encodeDispatchTestBody(t, &tg.InvokeWithLayerRequest{
+		Layer: 228,
+		Query: &tg.MessagesGetSearchCountersRequest{Peer: &tg.InputPeerEmpty{}},
+	})
+	large := append(encodeDispatchTestBody(t, &tg.HelpGetConfigRequest{}), make([]byte, peerQueueBytes)...)
+	packed := encodeDispatchTestBody(t, &proto.GZIP{Data: large})
+	frame := ackTestFrame(t, key, 3<<32, &proto.MessageContainer{Messages: []proto.Message{
+		{ID: counterID, SeqNo: 1, Bytes: len(counter), Body: counter},
+		{ID: gzipID, SeqNo: 3, Bytes: len(packed), Body: packed},
+	}})
+	err := server.rpcHandle(t.Context(), c, &bin.Buffer{Buf: frame}, 0, false, netip.Addr{}, nil, nil, handler, nil)
+	defer func() {
+		close(release)
+		if err := c.concurrentRPCs.wait(); err != nil {
+			t.Error(err)
+		}
+	}()
+	if err != nil {
+		t.Fatalf("handle container: %v", err)
+	}
+
+	var queued *Request
+	select {
+	case queued = <-started:
+	case <-time.After(30 * time.Second):
+		t.Fatal("counter request did not start")
+	}
+	if queued.frame != nil {
+		t.Error("queued request kept the frame inspection")
+	}
+	if queued.barrierLender != nil {
+		t.Error("queued request kept the container request")
+	}
+	if inflated == (weak.Pointer[byte]{}) {
+		t.Fatal("gzip entry did not run")
+	}
+	runtime.GC()
+	if inflated.Value() != nil {
+		t.Error("the inflated body is still reachable while the queued request runs")
 	}
 }
 

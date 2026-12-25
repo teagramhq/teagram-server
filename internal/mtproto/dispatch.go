@@ -184,11 +184,15 @@ func (r *Request) completeSessionCreatedBarrier(c *Conn, err error) error {
 	}
 	barrier := r.sessionCreatedBarrier
 	r.sessionCreatedBarrier = nil
+	// Drop the lender here: a queued request would otherwise keep the
+	// container's frame, with all that was inflated from it, while it runs.
+	lender := r.barrierLender
+	r.barrierLender = nil
 	// An entry that ends without an accepted declaration returns the barrier:
 	// a later entry may still declare the layer queued pushes must use.
-	if r.barrierLender != nil && !r.declaredLayerRecorded && err == nil {
+	if lender != nil && !r.declaredLayerRecorded && err == nil {
 		barrier.allowIndependentPushes()
-		r.barrierLender.sessionCreatedBarrier = barrier
+		lender.sessionCreatedBarrier = barrier
 		return nil
 	}
 	return c.completeSessionCreated(barrier, err)
