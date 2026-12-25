@@ -493,6 +493,30 @@ func TestAnswersKeepAnUnrelatedUserEmpty(t *testing.T) {
 	}
 }
 
+func TestBasicGroupHistoryReadsPhotosWithItsUsers(t *testing.T) {
+	t.Parallel()
+	s, dsn := openStoreDSN(t)
+	w := newPhotoAnswers(t, s, dsn, "+15551564327", "+15551564328")
+	// The page and its users come from one snapshot, so a photo removed while it
+	// is being read is still the one that goes with them.
+	store.SetChatHistorySnapshotHook(s, func() {
+		store.SetChatHistorySnapshotHook(s, nil)
+		channelExec(t, t.Context(), dsn, "UPDATE profile_photo_state SET current_file_id = NULL WHERE user_id = $1", w.owner)
+	})
+	t.Cleanup(func() { store.SetChatHistorySnapshotHook(s, nil) })
+
+	result, err := api.GetHistoryForTest(s, w.viewer, &tg.MessagesGetHistoryRequest{
+		Peer: api.InputPeerChat(w.viewer, w.chatID), Limit: 100,
+	})
+	if err != nil {
+		t.Fatalf("messages.getHistory: %v", err)
+	}
+	users := resultAs[*tg.MessagesMessages](t, result).Users
+	if got := userPhoto(t, users, w.owner); got != w.photoID {
+		t.Errorf("owner photo = %d, want %d from the history snapshot", got, w.photoID)
+	}
+}
+
 func TestSignInAnswerCarriesTheCurrentPhoto(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
@@ -522,16 +546,13 @@ func TestSignInAnswerCarriesTheCurrentPhoto(t *testing.T) {
 	}
 
 	handlers := api.SharedHandlersForTest(f.s)
-	// userID is the account the server resolves for the key: none while the
-	// login is pending, the owner once an attempt has promoted it.
-	var userID int64
 	request := func(body bin.Encoder) *mtproto.Request {
 		t.Helper()
 		var buf bin.Buffer
 		if err := body.Encode(&buf); err != nil {
 			t.Fatalf("encode request: %v", err)
 		}
-		return &mtproto.Request{Ctx: ctx, UserID: userID, AuthKeyID: authKeyID, Buf: &buf}
+		return &mtproto.Request{Ctx: ctx, AuthKeyID: authKeyID, Buf: &buf}
 	}
 	checkPassword := func() (bin.Encoder, error) {
 		t.Helper()
@@ -552,9 +573,16 @@ func TestSignInAnswerCarriesTheCurrentPhoto(t *testing.T) {
 	if got := rpcMessage(t, err); got != "INTERNAL" {
 		t.Fatalf("auth.checkPassword without the photo lookup = %s, want INTERNAL", got)
 	}
+	// A refused sign-in authorizes nothing: the login stays pending.
+	key, found, err := f.s.AuthKeyByID(ctx, keyID)
+	if err != nil || !found {
+		t.Fatalf("load auth key: found=%t err=%v", found, err)
+	}
+	if key.UserID != 0 {
+		t.Fatalf("auth key is bound to %d after a refused sign-in, want unbound", key.UserID)
+	}
 	channelExec(t, ctx, f.dsn, "ALTER TABLE profile_photo_state_gone RENAME TO profile_photo_state")
 
-	userID = f.owner
 	result, err := checkPassword()
 	if err != nil {
 		t.Fatalf("auth.checkPassword: %v", err)

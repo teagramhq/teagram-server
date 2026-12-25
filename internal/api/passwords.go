@@ -264,6 +264,19 @@ func (h *handlers) handleCheckPasswordWithConn(c *mtproto.Conn, r *mtproto.Reque
 		return nil, errInternal
 	}
 
+	// Build the answer before authorizing the key, so that a failed read
+	// refuses the sign-in and leaves the pending login as it was.
+	user, found, err := h.store.UserByID(r.Ctx, userID)
+	if err != nil || !found {
+		h.log.Error("check password: load user", "user_id", userID, "ok", found, "err", err)
+		return nil, errInternal
+	}
+	self := h.userTL(user)
+	if err := h.attachCurrentProfilePhotos(r.Ctx, userID, []store.User{user}, []*tg.User{self}); err != nil {
+		h.log.Error("check password: load profile photo", "user_id", userID, "err", err)
+		return nil, errInternal
+	}
+
 	keyID := mtproto.AuthKeyIDInt64(r.AuthKeyID)
 	if pending.StartedAt.IsZero() {
 		// An already-authorized key can repeat checkPassword only for its own
@@ -291,16 +304,6 @@ func (h *handlers) handleCheckPasswordWithConn(c *mtproto.Conn, r *mtproto.Reque
 		c.RecordAuthorizationBinding(userID)
 	}
 
-	user, found, err := h.store.UserByID(r.Ctx, userID)
-	if err != nil || !found {
-		h.log.Error("check password: load user", "user_id", userID, "ok", found, "err", err)
-		return nil, errInternal
-	}
-	self := h.userTL(user)
-	if err := h.attachCurrentProfilePhotos(r.Ctx, userID, []store.User{user}, []*tg.User{self}); err != nil {
-		h.log.Error("check password: load profile photo", "user_id", userID, "err", err)
-		return nil, errInternal
-	}
 	return &tg.AuthAuthorization{User: self}, nil
 }
 
