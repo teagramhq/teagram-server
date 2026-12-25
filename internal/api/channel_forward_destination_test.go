@@ -750,7 +750,7 @@ func TestForwardedPostsReachPublicReaderAsStrangers(t *testing.T) {
 			}
 			text := chatText(t, s, c.admin.ID, other.ID, 2, "from the sender", 0)
 			before := c.pts(t)
-			var ids []int
+			ids := make([]int, 0, 2)
 			for _, req := range []*tg.MessagesForwardMessagesRequest{
 				c.request(c.admin.ID, api.InputPeerUser(c.admin.ID, other.ID), text),
 				c.request(c.admin.ID, api.InputPeerChannel(c.admin.ID, source.ID), int(post.LocalID)),
