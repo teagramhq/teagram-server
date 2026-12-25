@@ -53,6 +53,7 @@ SMOKE_SCENARIOS=(
   channel
   channel-edit-photo
   channel-delete
+  public-channel-read
   channel-membership-revocation
   mtproto-service-messages
   channel-polls
