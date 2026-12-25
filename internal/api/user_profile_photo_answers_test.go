@@ -2,13 +2,16 @@ package api_test
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"reflect"
 	"testing"
 
 	"github.com/gotd/td/bin"
+	"github.com/gotd/td/mt"
 	"github.com/gotd/td/telegram/auth"
 	"github.com/gotd/td/tg"
+	"github.com/gotd/td/tgerr"
 
 	"github.com/teagramhq/teagram-server/internal/api"
 	"github.com/teagramhq/teagram-server/internal/mtproto"
@@ -110,7 +113,17 @@ func (w *photoAnswers) answers(viewer int64) []photoAnswer {
 		{"messages.getHistory supergroup", history(channelPeer(viewer, w.groupID))},
 		{"messages.getFullChat", func(t *testing.T) ([]tg.UserClass, error) {
 			t.Helper()
-			return getFullChat(t, fullChannelDispatcher(w.s), viewer, w.chatID).Users, nil
+			body := dispatchChatMethod(t, fullChannelDispatcher(w.s), viewer, "messages.getFullChat",
+				&tg.MessagesGetFullChatRequest{ChatID: w.chatID})
+			var full tg.MessagesChatFull
+			if err := full.Decode(&bin.Buffer{Buf: body}); err == nil {
+				return full.Users, nil
+			}
+			var refusal mt.RPCError
+			if err := refusal.Decode(&bin.Buffer{Buf: body}); err != nil {
+				t.Fatalf("decode getFullChat result: %v", err)
+			}
+			return nil, tgerr.New(refusal.ErrorCode, refusal.ErrorMessage)
 		}},
 		{"channels.getParticipants", func(*testing.T) ([]tg.UserClass, error) {
 			return users(api.GetChannelParticipantsForTest(w.s, viewer, &tg.ChannelsGetParticipantsRequest{
@@ -152,15 +165,16 @@ func (w *photoAnswers) answers(viewer int64) []photoAnswer {
 }
 
 // pushed returns the users of the one update deliver writes to a new connection
-// of viewer. A push that cannot be built writes nothing and returns no users.
+// of viewer. Delivery returns only after its writes, so a connection with
+// nothing on it by then was sent no update, which is an error.
 func (w *photoAnswers) pushed(t *testing.T, viewer int64, deliver func(*api.Updater)) ([]tg.UserClass, error) {
 	t.Helper()
 	registry := mtproto.NewSessionRegistry()
 	updater := api.NewUpdater(w.s, 2, registry, nil, pgtest.PeerDeriver())
 	_, transport := newConnFor(t, registry, viewer)
 	deliver(updater)
-	if !waitSent(transport) {
-		t.Fatal("no update was pushed")
+	if transport.sentMessages() == 0 {
+		return nil, errors.New("no update was pushed")
 	}
 	var updates tg.Updates
 	if err := updates.Decode(&bin.Buffer{Buf: decryptPushedFrame(t, transport.lastSentMessage())}); err != nil {
@@ -304,9 +318,7 @@ func TestAnswersForADeletedOwnerCarryNoPhoto(t *testing.T) {
 		t.Run(answer.name, func(t *testing.T) {
 			users, err := answer.call(t)
 			if err != nil {
-				// A deleted account is not addressable everywhere, and an
-				// answer that is refused shows no photo.
-				t.Skipf("refused: %v", err)
+				t.Fatal(err)
 			}
 			for _, class := range users {
 				if user, ok := class.(*tg.User); ok && user.ID == w.owner {
@@ -364,13 +376,8 @@ func TestEveryAnswerFailsWhenThePhotoCannotBeLookedUp(t *testing.T) {
 	answers := w.answers(w.viewer)
 	channelExec(t, t.Context(), dsn, "ALTER TABLE profile_photo_state RENAME TO profile_photo_state_gone")
 
+	// For a live answer the error means that nothing was written.
 	for _, answer := range answers {
-		// A push that cannot be built writes nothing, and getFullChat's helper
-		// fails the test itself on an error, so only RPC answers are read here.
-		switch answer.name {
-		case "live private update", "live channel post", "messages.getFullChat":
-			continue
-		}
 		t.Run(answer.name, func(t *testing.T) {
 			if users, err := answer.call(t); err == nil {
 				t.Errorf("answered with %d users, want an error", len(users))
