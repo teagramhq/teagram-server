@@ -147,6 +147,11 @@ type ChannelMessage struct {
 	ExpiresAt         pgtype.Timestamptz
 	Entities          []byte
 	StickerDocumentID *int64
+	FwdFromID         *int64
+	FwdDate           pgtype.Timestamptz
+	FwdChannelID      *int64
+	FwdChannelPost    *int32
+	FwdPostAuthor     *string
 }
 
 type ChannelMessageReaction struct {

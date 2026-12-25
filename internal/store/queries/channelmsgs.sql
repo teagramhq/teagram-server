@@ -49,9 +49,15 @@ INSERT INTO channel_events (channel_id, pts, type, local_id) VALUES ($1, $2, $3,
 -- name: InsertChannelMessage :exec
 INSERT INTO channel_messages (
     channel_id, local_id, from_id, message, random_id, file_id,
-    sticker_document_id, reply_to_msg_id, post_author, entities
+    sticker_document_id, reply_to_msg_id, post_author, entities,
+    fwd_from_id, fwd_date, fwd_channel_id, fwd_channel_post, fwd_post_author, grouped_id
 )
-VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, NULLIF(sqlc.arg(entities)::text, '')::jsonb);
+VALUES (
+    $1, $2, $3, $4, $5, $6, $7, $8, $9, NULLIF(sqlc.arg(entities)::text, '')::jsonb,
+    sqlc.narg(fwd_from_id)::bigint, sqlc.narg(fwd_date)::timestamptz, sqlc.narg(fwd_channel_id)::bigint,
+    sqlc.narg(fwd_channel_post)::int, sqlc.narg(fwd_post_author)::text,
+    sqlc.narg(grouped_id)::bigint
+);
 
 -- name: SetChannelMessageEditDate :execrows
 UPDATE channel_messages SET edit_date = now()
@@ -91,7 +97,8 @@ WHERE cm.channel_id = $1 AND cm.local_id = $2
 -- name: ChannelMessageByLocal :one
 SELECT channel_id, local_id, from_id, date, message, edit_date, deleted,
        random_id, grouped_id, file_id, sticker_document_id, reply_to_msg_id,
-       action_type, ttl_period, post_author, entities
+       action_type, ttl_period, post_author, entities,
+       fwd_from_id, fwd_date, fwd_channel_id, fwd_channel_post, fwd_post_author
 FROM channel_messages WHERE channel_id = $1 AND local_id = $2
   AND (expires_at IS NULL OR expires_at > statement_timestamp());
 
@@ -100,7 +107,8 @@ FROM channel_messages WHERE channel_id = $1 AND local_id = $2
 -- name: ChannelMessagesForDelete :many
 SELECT channel_id, local_id, from_id, date, message, edit_date, deleted,
        random_id, grouped_id, file_id, sticker_document_id, reply_to_msg_id,
-       action_type, ttl_period, post_author, entities
+       action_type, ttl_period, post_author, entities,
+       fwd_from_id, fwd_date, fwd_channel_id, fwd_channel_post, fwd_post_author
 FROM channel_messages
 WHERE channel_id = sqlc.arg(channel_id)::bigint
   AND local_id = ANY(sqlc.arg(local_ids)::bigint[])
@@ -142,7 +150,8 @@ FOR UPDATE OF post;
 -- name: ChannelMessageByRandomID :one
 SELECT channel_id, local_id, from_id, date, message, edit_date, deleted,
        random_id, grouped_id, file_id, sticker_document_id, reply_to_msg_id,
-       action_type, ttl_period, post_author, entities
+       action_type, ttl_period, post_author, entities,
+       fwd_from_id, fwd_date, fwd_channel_id, fwd_channel_post, fwd_post_author
 FROM channel_messages
 WHERE channel_id = $1 AND random_id = $2 AND random_id <> 0
   AND (expires_at IS NULL OR expires_at > statement_timestamp());
@@ -161,7 +170,8 @@ SELECT EXISTS (
 -- name: ChannelMessagesByLocalIDs :many
 SELECT channel_id, local_id, from_id, date, message, edit_date, deleted,
        random_id, grouped_id, file_id, sticker_document_id, reply_to_msg_id,
-       action_type, ttl_period, post_author, entities
+       action_type, ttl_period, post_author, entities,
+       fwd_from_id, fwd_date, fwd_channel_id, fwd_channel_post, fwd_post_author
 FROM channel_messages
 WHERE channel_id = $1 AND local_id = ANY(sqlc.arg(local_ids)::bigint[]) AND deleted = false
   AND (expires_at IS NULL OR expires_at > statement_timestamp())
@@ -174,7 +184,8 @@ WHERE channel_id = $1 AND local_id = ANY(sqlc.arg(local_ids)::bigint[]) AND dele
 SELECT cm.channel_id, cm.local_id, cm.from_id, cm.date, cm.message, cm.edit_date, cm.deleted,
        cm.random_id, cm.grouped_id, cm.file_id, cm.sticker_document_id, cm.reply_to_msg_id,
        cm.action_type, cm.ttl_period,
-       cm.post_author, cm.entities
+       cm.post_author, cm.entities,
+       cm.fwd_from_id, cm.fwd_date, cm.fwd_channel_id, cm.fwd_channel_post, cm.fwd_post_author
 FROM channel_messages cm
 JOIN channel_participants cp ON cp.channel_id = cm.channel_id AND cp.user_id = sqlc.arg(user_id)::bigint
 JOIN users AS viewer ON viewer.id = cp.user_id AND viewer.deleted_at IS NULL
@@ -223,7 +234,8 @@ WHERE channel_id = $1 AND local_id = ANY(sqlc.arg(local_ids)::bigint[]) AND dele
 SELECT cm.channel_id, cm.local_id, cm.from_id, cm.date, cm.message, cm.edit_date, cm.deleted,
        cm.random_id, cm.grouped_id, cm.file_id, cm.sticker_document_id, cm.reply_to_msg_id,
        cm.action_type, cm.ttl_period,
-       cm.post_author, cm.entities
+       cm.post_author, cm.entities,
+       cm.fwd_from_id, cm.fwd_date, cm.fwd_channel_id, cm.fwd_channel_post, cm.fwd_post_author
 FROM channel_messages cm
 WHERE cm.channel_id = sqlc.arg(channel_id)::bigint
   AND cm.local_id = ANY(sqlc.arg(local_ids)::bigint[])
@@ -247,7 +259,8 @@ FOR SHARE OF cm SKIP LOCKED;
 -- name: ChannelHistoryPage :many
 SELECT channel_id, local_id, from_id, date, message, edit_date, deleted,
        random_id, grouped_id, file_id, sticker_document_id, reply_to_msg_id,
-       action_type, ttl_period, post_author, entities
+       action_type, ttl_period, post_author, entities,
+       fwd_from_id, fwd_date, fwd_channel_id, fwd_channel_post, fwd_post_author
 FROM channel_messages
 WHERE channel_id = sqlc.arg(channel_id) AND deleted = false
   AND (expires_at IS NULL OR expires_at > statement_timestamp())
@@ -267,7 +280,8 @@ WITH page AS (
     SELECT cm.channel_id, cm.local_id, cm.from_id, cm.date, cm.message, cm.edit_date, cm.deleted,
            cm.random_id, cm.grouped_id, cm.file_id, cm.sticker_document_id, cm.reply_to_msg_id,
            cm.action_type, cm.ttl_period,
-           cm.post_author, cm.entities
+           cm.post_author, cm.entities,
+       cm.fwd_from_id, cm.fwd_date, cm.fwd_channel_id, cm.fwd_channel_post, cm.fwd_post_author
     FROM channel_messages cm
     JOIN channel_participants cp
       ON cp.channel_id = cm.channel_id
@@ -288,7 +302,8 @@ WITH page AS (
 )
 SELECT channel_id, local_id, from_id, date, message, edit_date, deleted,
        random_id, grouped_id, file_id, sticker_document_id, reply_to_msg_id,
-       action_type, ttl_period, post_author, entities
+       action_type, ttl_period, post_author, entities,
+       fwd_from_id, fwd_date, fwd_channel_id, fwd_channel_post, fwd_post_author
 FROM page
 WHERE (sqlc.arg(max_id)::bigint <= 0 OR local_id < sqlc.arg(max_id)::bigint)
   AND (sqlc.arg(min_id)::bigint <= 0 OR local_id > sqlc.arg(min_id)::bigint)
@@ -397,13 +412,19 @@ WITH member AS MATERIALIZED (
     SELECT hydrated.channel_id, hydrated.local_id, hydrated.from_id, hydrated.date, hydrated.message,
            hydrated.edit_date, hydrated.deleted, hydrated.random_id, hydrated.grouped_id,
            hydrated.file_id, hydrated.sticker_document_id, hydrated.reply_to_msg_id,
-           hydrated.action_type, hydrated.ttl_period, hydrated.post_author, hydrated.entities
+           hydrated.action_type, hydrated.ttl_period, hydrated.post_author, hydrated.entities,
+       hydrated.fwd_from_id,
+       hydrated.fwd_date,
+       hydrated.fwd_channel_id,
+       hydrated.fwd_channel_post,
+       hydrated.fwd_post_author
     FROM page_ids
     CROSS JOIN LATERAL (
         SELECT cm.channel_id, cm.local_id, cm.from_id, cm.date, cm.message, cm.edit_date, cm.deleted,
                cm.random_id, cm.grouped_id, cm.file_id, cm.sticker_document_id, cm.reply_to_msg_id,
                cm.action_type, cm.ttl_period,
-               cm.post_author, cm.entities
+               cm.post_author, cm.entities,
+       cm.fwd_from_id, cm.fwd_date, cm.fwd_channel_id, cm.fwd_channel_post, cm.fwd_post_author
         FROM channel_messages cm
         WHERE cm.channel_id = sqlc.arg(channel_id)::bigint
           AND cm.local_id = page_ids.local_id
@@ -412,7 +433,8 @@ WITH member AS MATERIALIZED (
 )
 SELECT channel_id, local_id, from_id, date, message, edit_date, deleted,
        random_id, grouped_id, file_id, sticker_document_id, reply_to_msg_id,
-       action_type, ttl_period, post_author, entities
+       action_type, ttl_period, post_author, entities,
+       fwd_from_id, fwd_date, fwd_channel_id, fwd_channel_post, fwd_post_author
 FROM page
 WHERE (sqlc.arg(max_id)::bigint <= 0 OR local_id < sqlc.arg(max_id)::bigint)
   AND (sqlc.arg(min_id)::bigint <= 0 OR local_id > sqlc.arg(min_id)::bigint)
@@ -442,7 +464,8 @@ WITH page_offset AS (
     SELECT cm.channel_id, cm.local_id, cm.from_id, cm.date, cm.message, cm.edit_date, cm.deleted,
            cm.random_id, cm.grouped_id, cm.file_id, cm.sticker_document_id, cm.reply_to_msg_id,
            cm.action_type, cm.ttl_period,
-           cm.post_author, cm.entities
+           cm.post_author, cm.entities,
+       cm.fwd_from_id, cm.fwd_date, cm.fwd_channel_id, cm.fwd_channel_post, cm.fwd_post_author
     FROM channel_messages cm
     JOIN channel_participants cp
       ON cp.channel_id = cm.channel_id
@@ -463,7 +486,8 @@ WITH page_offset AS (
 )
 SELECT channel_id, local_id, from_id, date, message, edit_date, deleted,
        random_id, grouped_id, file_id, sticker_document_id, reply_to_msg_id,
-       action_type, ttl_period, post_author, entities
+       action_type, ttl_period, post_author, entities,
+       fwd_from_id, fwd_date, fwd_channel_id, fwd_channel_post, fwd_post_author
 FROM page
 WHERE (sqlc.arg(max_id)::bigint <= 0 OR local_id < sqlc.arg(max_id)::bigint)
   AND (sqlc.arg(min_id)::bigint <= 0 OR local_id > sqlc.arg(min_id)::bigint)
@@ -587,12 +611,18 @@ WITH member AS MATERIALIZED (
     SELECT hydrated.channel_id, hydrated.local_id, hydrated.from_id, hydrated.date, hydrated.message,
            hydrated.edit_date, hydrated.deleted, hydrated.random_id, hydrated.grouped_id,
            hydrated.file_id, hydrated.sticker_document_id, hydrated.reply_to_msg_id,
-           hydrated.action_type, hydrated.ttl_period, hydrated.post_author, hydrated.entities
+           hydrated.action_type, hydrated.ttl_period, hydrated.post_author, hydrated.entities,
+       hydrated.fwd_from_id,
+       hydrated.fwd_date,
+       hydrated.fwd_channel_id,
+       hydrated.fwd_channel_post,
+       hydrated.fwd_post_author
     FROM page_ids
     CROSS JOIN LATERAL (
         SELECT cm.channel_id, cm.local_id, cm.from_id, cm.date, cm.message, cm.edit_date, cm.deleted,
                cm.random_id, cm.grouped_id, cm.file_id, cm.sticker_document_id, cm.reply_to_msg_id,
-               cm.action_type, cm.ttl_period, cm.post_author, cm.entities
+               cm.action_type, cm.ttl_period, cm.post_author, cm.entities,
+       cm.fwd_from_id, cm.fwd_date, cm.fwd_channel_id, cm.fwd_channel_post, cm.fwd_post_author
         FROM channel_messages cm
         WHERE cm.channel_id = sqlc.arg(channel_id)::bigint
           AND cm.local_id = page_ids.local_id
@@ -601,7 +631,8 @@ WITH member AS MATERIALIZED (
 )
 SELECT channel_id, local_id, from_id, date, message, edit_date, deleted,
        random_id, grouped_id, file_id, sticker_document_id, reply_to_msg_id,
-       action_type, ttl_period, post_author, entities
+       action_type, ttl_period, post_author, entities,
+       fwd_from_id, fwd_date, fwd_channel_id, fwd_channel_post, fwd_post_author
 FROM page
 WHERE (sqlc.arg(max_id)::bigint <= 0 OR local_id < sqlc.arg(max_id)::bigint)
   AND (sqlc.arg(min_id)::bigint <= 0 OR local_id > sqlc.arg(min_id)::bigint)
@@ -1211,7 +1242,8 @@ WITH member AS MATERIALIZED (
 ), page AS (
     SELECT cm.channel_id, cm.local_id, cm.from_id, cm.date, cm.message, cm.edit_date, cm.deleted,
            cm.random_id, cm.grouped_id, cm.file_id, cm.sticker_document_id, cm.reply_to_msg_id,
-           cm.action_type, cm.ttl_period, cm.post_author, cm.entities
+           cm.action_type, cm.ttl_period, cm.post_author, cm.entities,
+       cm.fwd_from_id, cm.fwd_date, cm.fwd_channel_id, cm.fwd_channel_post, cm.fwd_post_author
     FROM channel_messages cm
     JOIN channel_participants cp
       ON cp.channel_id = cm.channel_id
@@ -1232,7 +1264,8 @@ WITH member AS MATERIALIZED (
 )
 SELECT channel_id, local_id, from_id, date, message, edit_date, deleted,
        random_id, grouped_id, file_id, sticker_document_id, reply_to_msg_id,
-       action_type, ttl_period, post_author, entities
+       action_type, ttl_period, post_author, entities,
+       fwd_from_id, fwd_date, fwd_channel_id, fwd_channel_post, fwd_post_author
 FROM page
 WHERE (sqlc.arg(max_id)::bigint <= 0 OR local_id < sqlc.arg(max_id)::bigint)
   AND (sqlc.arg(min_id)::bigint <= 0 OR local_id > sqlc.arg(min_id)::bigint)
@@ -1457,7 +1490,7 @@ WITH access AS (
            cm.reply_to_msg_id,
            cm.action_type,
            cm.ttl_period,
-           cm.entities
+           cm.entities, cm.fwd_from_id, cm.fwd_date, cm.fwd_channel_id, cm.fwd_channel_post, cm.fwd_post_author
     FROM page_ids
     JOIN channel_messages cm
       ON cm.channel_id = sqlc.arg(channel_id)::bigint
@@ -1484,7 +1517,12 @@ SELECT status.channel_exists,
        selected.reply_to_msg_id,
        selected.action_type,
        selected.ttl_period,
-       selected.entities
+       selected.entities,
+       selected.fwd_from_id,
+       selected.fwd_date,
+       selected.fwd_channel_id,
+       selected.fwd_channel_post,
+       selected.fwd_post_author
 FROM status
 LEFT JOIN selected ON true
 ORDER BY selected.local_id DESC;
@@ -1497,7 +1535,8 @@ ORDER BY selected.local_id DESC;
 SELECT post.channel_id, post.local_id, post.from_id, post.date, post.message,
        post.edit_date, post.deleted, post.random_id, post.grouped_id, post.file_id,
        post.sticker_document_id,
-       post.reply_to_msg_id, post.action_type, post.ttl_period, post.post_author, post.entities
+       post.reply_to_msg_id, post.action_type, post.ttl_period, post.post_author, post.entities,
+       post.fwd_from_id, post.fwd_date, post.fwd_channel_id, post.fwd_channel_post, post.fwd_post_author
 FROM channel_messages post
 JOIN channel_participants cp
   ON cp.channel_id = post.channel_id
@@ -1582,7 +1621,8 @@ WHERE post.channel_id = sqlc.arg(channel_id)::bigint
 SELECT post.channel_id, post.local_id, post.from_id, post.date, post.message,
        post.edit_date, post.deleted, post.random_id, post.grouped_id,
        post.file_id, post.sticker_document_id, post.reply_to_msg_id,
-       post.action_type, post.ttl_period, post.post_author, post.entities
+       post.action_type, post.ttl_period, post.post_author, post.entities,
+       post.fwd_from_id, post.fwd_date, post.fwd_channel_id, post.fwd_channel_post, post.fwd_post_author
 FROM channel_messages post
 WHERE post.channel_id = sqlc.arg(channel_id)::bigint
   AND post.deleted = false
@@ -1640,7 +1680,8 @@ LIMIT sqlc.arg(lim)::int;
 SELECT post.channel_id, post.local_id, post.from_id, post.date, post.message,
        post.edit_date, post.deleted, post.random_id, post.grouped_id,
        post.file_id, post.sticker_document_id, post.reply_to_msg_id,
-       post.action_type, post.ttl_period, post.post_author, post.entities
+       post.action_type, post.ttl_period, post.post_author, post.entities,
+       post.fwd_from_id, post.fwd_date, post.fwd_channel_id, post.fwd_channel_post, post.fwd_post_author
 FROM channels c
 JOIN channel_participants participant
   ON participant.channel_id = c.id

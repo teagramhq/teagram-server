@@ -2329,6 +2329,11 @@ func (s *Store) ChannelDialogsForUserWithPins(ctx context.Context, userID int64,
 				r.TopTtlPeriod,
 				r.TopPostAuthor,
 				r.TopEntities,
+				r.TopFwdFromID,
+				r.TopFwdDate,
+				r.TopFwdChannelID,
+				r.TopFwdChannelPost,
+				r.TopFwdPostAuthor,
 			})
 			row.Top = &top
 		}

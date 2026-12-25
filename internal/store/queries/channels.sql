@@ -605,6 +605,11 @@ SELECT
     COALESCE(top.ttl_period, 0)::integer AS top_ttl_period,
     top.post_author AS top_post_author,
     top.entities AS top_entities,
+    top.fwd_from_id AS top_fwd_from_id,
+    top.fwd_date AS top_fwd_date,
+    top.fwd_channel_id AS top_fwd_channel_id,
+    top.fwd_channel_post AS top_fwd_channel_post,
+    top.fwd_post_author AS top_fwd_post_author,
     EXISTS (
         SELECT 1 FROM user_dialog_pins pin
         WHERE pin.owner_id = p.user_id AND pin.peer_type = 3
@@ -634,7 +639,8 @@ LEFT JOIN LATERAL (
     SELECT cm.channel_id, cm.local_id, cm.from_id, cm.date, cm.message, cm.edit_date,
            cm.deleted, cm.random_id, cm.grouped_id, cm.file_id, cm.sticker_document_id,
            cm.reply_to_msg_id, cm.action_type,
-           cm.ttl_period, cm.post_author, cm.entities
+           cm.ttl_period, cm.post_author, cm.entities,
+       cm.fwd_from_id, cm.fwd_date, cm.fwd_channel_id, cm.fwd_channel_post, cm.fwd_post_author
     FROM channel_messages cm
     WHERE cm.channel_id = c.id AND cm.deleted = false
       AND cm.local_id > p.available_min_id

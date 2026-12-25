@@ -122,6 +122,13 @@ type ChannelMessage struct {
 	Poll         *Poll
 	PostAuthor   *string
 	Entities     string
+	// The forward header, with the meaning of the same fields on Message. All
+	// zero on a post that is not a forward.
+	FwdFromID      int64
+	FwdDate        time.Time
+	FwdChannelID   int64
+	FwdChannelPost int32
+	FwdPostAuthor  *string
 }
 
 // ChannelRepliesSnapshot carries the authorization and page result from one
@@ -171,6 +178,11 @@ type channelMsgFields struct {
 	TtlPeriod         int32
 	PostAuthor        *string
 	Entities          []byte
+	FwdFromID         *int64
+	FwdDate           pgtype.Timestamptz
+	FwdChannelID      *int64
+	FwdChannelPost    *int32
+	FwdPostAuthor     *string
 }
 
 // channelMessageFromFields is the sole row-to-struct converter for channel
@@ -205,6 +217,20 @@ func channelMessageFromFields(r channelMsgFields) ChannelMessage {
 		nil,
 		r.PostAuthor,
 		string(r.Entities),
+		0,
+		r.FwdDate.Time,
+		0,
+		0,
+		r.FwdPostAuthor,
+	}
+	if r.FwdFromID != nil {
+		message.FwdFromID = *r.FwdFromID
+	}
+	if r.FwdChannelID != nil {
+		message.FwdChannelID = *r.FwdChannelID
+	}
+	if r.FwdChannelPost != nil {
+		message.FwdChannelPost = *r.FwdChannelPost
 	}
 	if message.Deleted {
 		message.FromID = 0
@@ -218,6 +244,11 @@ func channelMessageFromFields(r channelMsgFields) ChannelMessage {
 		message.Action = ChannelMessageActionNone
 		message.PostAuthor = nil
 		message.Entities = ""
+		message.FwdFromID = 0
+		message.FwdDate = time.Time{}
+		message.FwdChannelID = 0
+		message.FwdChannelPost = 0
+		message.FwdPostAuthor = nil
 	}
 	return message
 }
@@ -1028,22 +1059,12 @@ func (s *Store) postChannelMessage(
 	}
 
 	if checkRights && megagroup && role == channelRoleMember {
-		state, e := qtx.ChannelSlowModePostState(ctx, db.ChannelSlowModePostStateParams{
-			ChannelID: channelID,
-			UserID:    fromID,
-		})
-		switch {
-		case errors.Is(e, pgx.ErrNoRows):
-			return ChannelMessage{}, 0, false, ErrNotMember
-		case e != nil:
-			return ChannelMessage{}, 0, false, fmt.Errorf("channel slow-mode post state: %w", e)
+		state, e := channelSlowModeState(ctx, qtx, channelID, fromID)
+		if e != nil {
+			return ChannelMessage{}, 0, false, e
 		}
-		if state.SlowmodeSeconds > 0 && state.LastPostAt.Valid {
-			remaining := time.Duration(state.SlowmodeSeconds)*time.Second - state.CheckedAt.Time.Sub(state.LastPostAt.Time)
-			if remaining > 0 {
-				waitSeconds := int((remaining + time.Second - 1) / time.Second)
-				return ChannelMessage{}, 0, false, &SlowModeWaitError{Seconds: waitSeconds}
-			}
+		if e = slowModeWait(state); e != nil {
+			return ChannelMessage{}, 0, false, e
 		}
 	}
 
@@ -1139,6 +1160,32 @@ func (s *Store) postChannelMessage(
 		message.Poll = pollResult
 	}
 	return message, int(b.Pts), false, nil
+}
+
+func channelSlowModeState(ctx context.Context, qtx Querier, channelID, userID int64) (db.ChannelSlowModePostStateRow, error) {
+	state, err := qtx.ChannelSlowModePostState(ctx, db.ChannelSlowModePostStateParams{
+		ChannelID: channelID,
+		UserID:    userID,
+	})
+	switch {
+	case errors.Is(err, pgx.ErrNoRows):
+		return state, ErrNotMember
+	case err != nil:
+		return state, fmt.Errorf("channel slow-mode post state: %w", err)
+	}
+	return state, nil
+}
+
+// slowModeWait returns a SlowModeWaitError while the member's window is open.
+func slowModeWait(state db.ChannelSlowModePostStateRow) error {
+	if state.SlowmodeSeconds <= 0 || !state.LastPostAt.Valid {
+		return nil
+	}
+	remaining := time.Duration(state.SlowmodeSeconds)*time.Second - state.CheckedAt.Time.Sub(state.LastPostAt.Time)
+	if remaining <= 0 {
+		return nil
+	}
+	return &SlowModeWaitError{Seconds: int((remaining + time.Second - 1) / time.Second)}
 }
 
 func channelPostAuthorName(ctx context.Context, qtx Querier, userID int64) (string, error) {
@@ -1646,6 +1693,12 @@ func (s *Store) ChannelRepliesWithOffset(
 			ActionType:   *row.ActionType,
 			TtlPeriod:    *row.TtlPeriod,
 			Entities:     row.Entities,
+
+			FwdFromID:      row.FwdFromID,
+			FwdDate:        row.FwdDate,
+			FwdChannelID:   row.FwdChannelID,
+			FwdChannelPost: row.FwdChannelPost,
+			FwdPostAuthor:  row.FwdPostAuthor,
 		}))
 	}
 	return snapshot, nil

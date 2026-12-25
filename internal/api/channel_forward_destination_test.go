@@ -1,0 +1,928 @@
+package api_test
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/gotd/td/bin"
+	"github.com/gotd/td/tg"
+	"github.com/gotd/td/tgerr"
+	"github.com/jackc/pgx/v5"
+
+	"github.com/teagramhq/teagram-server/internal/api"
+	"github.com/teagramhq/teagram-server/internal/pgtest"
+	"github.com/teagramhq/teagram-server/internal/store"
+)
+
+// forwardCast is a destination channel with everybody a forward into it
+// concerns: its creator, an admin, a plain member and an outsider.
+type forwardCast struct {
+	s                              *store.Store
+	owner, admin, member, outsider store.User
+	channel                        store.Channel
+	nextRandomID                   int64
+}
+
+func newForwardCast(t *testing.T, s *store.Store, megagroup bool) *forwardCast {
+	t.Helper()
+	ctx := context.Background()
+	c := &forwardCast{
+		s:            s,
+		owner:        mustUser(t, s, "+15555662001"),
+		admin:        mustUser(t, s, "+15555662002"),
+		member:       mustUser(t, s, "+15555662003"),
+		outsider:     mustUser(t, s, "+15555662004"),
+		nextRandomID: 566200000,
+	}
+	var err error
+	if c.channel, err = s.CreateChannel(ctx, c.owner.ID, "destination", "", megagroup); err != nil {
+		t.Fatalf("create destination: %v", err)
+	}
+	joinByInvite(t, s, c.channel, c.admin.ID)
+	joinByInvite(t, s, c.channel, c.member.ID)
+	if err = s.SetChannelRole(ctx, c.channel.ID, c.owner.ID, c.admin.ID, 1); err != nil {
+		t.Fatalf("promote admin: %v", err)
+	}
+	return c
+}
+
+func joinByInvite(t *testing.T, s *store.Store, channel store.Channel, userID int64) {
+	t.Helper()
+	ctx := context.Background()
+	hash, err := s.CreateChannelInvite(ctx, channel.ID, channel.CreatorID)
+	if err != nil {
+		t.Fatalf("create invite: %v", err)
+	}
+	if _, _, err = s.JoinChannelByInvite(ctx, hash, userID); err != nil {
+		t.Fatalf("join channel: %v", err)
+	}
+}
+
+// chatText is a text in a 1:1 chat from author to viewer, returning viewer's id
+// for it.
+func chatText(t *testing.T, s *store.Store, viewerID, authorID, randomID int64, text string, fileID int64) int {
+	t.Helper()
+	ctx := context.Background()
+	if _, _, _, _, err := s.SendMessage(ctx, authorID, viewerID, text, randomID, fileID, 0); err != nil {
+		t.Fatalf("send %q: %v", text, err)
+	}
+	history := oldestFirstHistory(t, s, viewerID, api.InputPeerUser(viewerID, authorID))
+	return history[len(history)-1].ID
+}
+
+// request forwards ids from a peer into the destination under fresh random ids.
+func (c *forwardCast) request(userID int64, from tg.InputPeerClass, ids ...int) *tg.MessagesForwardMessagesRequest {
+	req := &tg.MessagesForwardMessagesRequest{FromPeer: from, ID: ids, ToPeer: api.InputPeerChannel(userID, c.channel.ID)}
+	for range ids {
+		c.nextRandomID++
+		req.RandomID = append(req.RandomID, c.nextRandomID)
+	}
+	return req
+}
+
+func (c *forwardCast) forward(userID int64, req *tg.MessagesForwardMessagesRequest) (*tg.Updates, error) {
+	enc, err := api.ForwardMessagesForTest(c.s, userID, req)
+	if err != nil {
+		return nil, err
+	}
+	updates, ok := enc.(*tg.Updates)
+	if !ok {
+		return nil, fmt.Errorf("forward answered %T", enc)
+	}
+	return updates, nil
+}
+
+func (c *forwardCast) pts(t *testing.T) int {
+	t.Helper()
+	pts, err := c.s.ChannelState(context.Background(), c.channel.ID)
+	if err != nil {
+		t.Fatalf("channel pts: %v", err)
+	}
+	return pts
+}
+
+// posted returns the ids of the posts an answer carries, checking that each
+// takes exactly the next pts step.
+func posted(t *testing.T, updates *tg.Updates, after int) []int {
+	t.Helper()
+	var ids []int
+	for _, update := range updates.Updates {
+		up, ok := update.(*tg.UpdateNewChannelMessage)
+		if !ok {
+			continue
+		}
+		message, ok := up.Message.(*tg.Message)
+		if !ok {
+			t.Fatalf("posted update = %T", up.Message)
+		}
+		if up.PtsCount != 1 || up.Pts != after+len(ids)+1 {
+			t.Fatalf("post %d pts = %d count %d, want %d count 1", len(ids), up.Pts, up.PtsCount, after+len(ids)+1)
+		}
+		ids = append(ids, message.ID)
+	}
+	return ids
+}
+
+func channelDifference(t *testing.T, s *store.Store, userID, channelID int64, pts int) *tg.UpdatesChannelDifference {
+	t.Helper()
+	enc, err := api.GetChannelDifferenceForTest(s, userID, &tg.UpdatesGetChannelDifferenceRequest{
+		Channel: api.InputChannel(userID, channelID), Filter: &tg.ChannelMessagesFilterEmpty{}, Pts: pts, Limit: 100,
+	})
+	if err != nil {
+		t.Fatalf("channel difference: %v", err)
+	}
+	difference, ok := enc.(*tg.UpdatesChannelDifference)
+	if !ok {
+		t.Fatalf("channel difference = %T", enc)
+	}
+	return difference
+}
+
+func plainMessages(classes []tg.MessageClass) []*tg.Message {
+	var out []*tg.Message
+	for _, class := range classes {
+		if message, ok := class.(*tg.Message); ok {
+			out = append(out, message)
+		}
+	}
+	return out
+}
+
+func refUserIDs(users []tg.UserClass) []int64 {
+	ids := make([]int64, 0, len(users))
+	for _, user := range users {
+		ids = append(ids, user.GetID())
+	}
+	return ids
+}
+
+func chatIDsOf(chats []tg.ChatClass) []int64 {
+	ids := make([]int64, 0, len(chats))
+	for _, chat := range chats {
+		ids = append(ids, chat.GetID())
+	}
+	return ids
+}
+
+func TestForwardIntoChannelFromEverySource(t *testing.T) {
+	t.Parallel()
+	for _, megagroup := range []bool{false, true} {
+		t.Run(fmt.Sprintf("megagroup=%v", megagroup), func(t *testing.T) {
+			t.Parallel()
+			runForwardIntoChannelFromEverySource(t, megagroup)
+		})
+	}
+}
+
+// An admin forwards into a broadcast channel, a plain member into a supergroup.
+func runForwardIntoChannelFromEverySource(t *testing.T, megagroup bool) {
+	t.Helper()
+	ctx := context.Background()
+	s := openStore(t)
+	c := newForwardCast(t, s, megagroup)
+	forwarder := c.admin
+	if megagroup {
+		forwarder = c.member
+	}
+	other := mustUser(t, s, "+15555662005")
+
+	stickerSet := getStickerSet(t, fullChannelDispatcher(s), other.ID, &tg.InputStickerSetShortName{ShortName: "twemoji_reactions"}, 0)
+	stickerDocument, ok := stickerSet.Documents[0].(*tg.Document)
+	if !ok {
+		t.Fatalf("sticker document = %T", stickerSet.Documents[0])
+	}
+	sticker := stickerDocument.ID
+
+	// Private chat.
+	photo, file := savedForwardFile(t, s, other.ID, true), savedForwardFile(t, s, other.ID, false)
+	chatText(t, s, forwarder.ID, other.ID, 101, "private text", 0)
+	chatText(t, s, forwarder.ID, other.ID, 102, "private photo", photo.ID)
+	chatText(t, s, forwarder.ID, other.ID, 103, "private file", file.ID)
+	if _, _, _, _, err := s.SendStickerMessageWithEntities(ctx, other.ID, forwarder.ID, "", 104, sticker, 0, nil); err != nil {
+		t.Fatalf("send private sticker: %v", err)
+	}
+	if _, err := s.SendUserAlbum(ctx, forwarder.ID, savedForwardAlbum(t, s, other.ID, 110)); err != nil {
+		t.Fatalf("send private album: %v", err)
+	}
+	// Group.
+	chat, err := s.CreateChat(ctx, other.ID, "source group", []int64{forwarder.ID})
+	if err != nil {
+		t.Fatalf("create chat: %v", err)
+	}
+	for i, f := range []store.FanOut{
+		{Text: "group text"},
+		{Text: "group photo", FileID: savedForwardFile(t, s, other.ID, true).ID},
+		{Text: "group file", FileID: savedForwardFile(t, s, other.ID, false).ID},
+		{StickerDocumentID: &sticker},
+	} {
+		f.ChatID, f.FromID, f.RandomID = chat.ID, other.ID, 200+int64(i)
+		if _, _, _, err := s.SendChatMessage(ctx, f); err != nil {
+			t.Fatalf("send group: %v", err)
+		}
+	}
+	if _, err := s.SendChatAlbum(ctx, chat.ID, savedForwardAlbum(t, s, other.ID, 210)); err != nil {
+		t.Fatalf("send group album: %v", err)
+	}
+	// Another channel.
+	source, err := s.CreateChannel(ctx, other.ID, "source channel", "", false)
+	if err != nil {
+		t.Fatalf("create source channel: %v", err)
+	}
+	joinByInvite(t, s, source, forwarder.ID)
+	if _, _, _, err = s.PostChannelMessage(ctx, source.ID, other.ID, "channel text", 300, nil, 0); err != nil {
+		t.Fatalf("post text: %v", err)
+	}
+	if _, _, _, err = s.PostChannelPhotoAs(ctx, source.ID, other.ID, 301, "channel photo", savedForwardFile(t, s, other.ID, true).ID, 0); err != nil {
+		t.Fatalf("post photo: %v", err)
+	}
+	channelFile := savedForwardFile(t, s, other.ID, false).ID
+	if _, _, _, err = s.PostChannelMessage(ctx, source.ID, other.ID, "channel file", 302, &channelFile, 0); err != nil {
+		t.Fatalf("post file: %v", err)
+	}
+	if _, _, _, err = s.PostChannelStickerAsWithEntities(ctx, source.ID, other.ID, "", 303, sticker, 0, nil); err != nil {
+		t.Fatalf("post sticker: %v", err)
+	}
+	if _, err = s.PostChannelAlbumAs(ctx, source.ID, 0, savedForwardAlbum(t, s, other.ID, 310)); err != nil {
+		t.Fatalf("post album: %v", err)
+	}
+
+	before := c.pts(t)
+	var want []savedCopy
+	var postedIDs []int
+	for _, batch := range []struct {
+		name string
+		from tg.InputPeerClass
+	}{
+		{"private", api.InputPeerUser(forwarder.ID, other.ID)},
+		{"group", api.InputPeerChat(forwarder.ID, chat.ID)},
+		{"channel", api.InputPeerChannel(forwarder.ID, source.ID)},
+	} {
+		sources := oldestFirstHistory(t, s, forwarder.ID, batch.from)
+		if len(sources) != 6 {
+			t.Fatalf("%s sources = %d, want 6", batch.name, len(sources))
+		}
+		var ids []int
+		for _, m := range sources {
+			ids = append(ids, m.ID)
+			copied := savedCopy{content: messageContent(t, m), header: fwdHeader(&tg.PeerUser{UserID: other.ID}, m.Date, 0, "")}
+			if batch.name == "channel" {
+				copied.header = fwdHeader(&tg.PeerChannel{ChannelID: source.ID}, m.Date, m.ID, "")
+			}
+			if groupedID, ok := m.GetGroupedID(); ok {
+				copied.album, copied.sourceGroupedID = batch.name, groupedID
+			}
+			want = append(want, copied)
+		}
+		at := c.pts(t)
+		updates, err := c.forward(forwarder.ID, c.request(forwarder.ID, batch.from, ids...))
+		if err != nil {
+			t.Fatalf("forward from %s: %v", batch.name, err)
+		}
+		got := posted(t, updates, at)
+		if len(got) != len(ids) {
+			t.Fatalf("forward from %s posted %v, want %d posts", batch.name, got, len(ids))
+		}
+		postedIDs = append(postedIDs, got...)
+		answered := refUserIDs(updates.Users)
+		if !megagroup && slices.Contains(answered, forwarder.ID) {
+			t.Fatalf("broadcast answer names the admin: %v", answered)
+		}
+		if batch.name == "channel" {
+			if !slices.Contains(chatIDsOf(updates.Chats), source.ID) {
+				t.Fatalf("answer chats %v lack the source channel", chatIDsOf(updates.Chats))
+			}
+		} else if !slices.Contains(answered, other.ID) {
+			t.Fatalf("answer users %v lack the original sender", answered)
+		}
+	}
+
+	subscriber := c.owner
+	peer := api.InputPeerChannel(subscriber.ID, c.channel.ID)
+	difference := channelDifference(t, s, subscriber.ID, c.channel.ID, before)
+	live := plainMessages(difference.NewMessages)
+	assertCopies(t, "live", live, want)
+	history := oldestFirstHistory(t, s, subscriber.ID, peer)
+	assertCopies(t, "reload", history, want)
+	for _, messages := range [][]*tg.Message{live, history} {
+		for i, m := range messages {
+			from, hasFrom := m.GetFromID()
+			if m.ID != postedIDs[i] || m.Post == megagroup || hasFrom != megagroup {
+				t.Fatalf("post %d = id %d post %v from %v", i, m.ID, m.Post, from)
+			}
+		}
+	}
+	if !slices.Contains(refUserIDs(difference.Users), other.ID) || !slices.Contains(chatIDsOf(difference.Chats), source.ID) {
+		t.Fatalf("difference refs: users %v chats %v", refUserIDs(difference.Users), chatIDsOf(difference.Chats))
+	}
+	if !megagroup && slices.Contains(refUserIDs(difference.Users), forwarder.ID) {
+		t.Fatalf("broadcast difference names the admin: %v", refUserIDs(difference.Users))
+	}
+	assertForwardRefsInReads(t, s, subscriber.ID, c.channel.ID, other.ID, source.ID)
+
+	enc, err := api.GetPeerDialogsForTest(s, subscriber.ID, &tg.MessagesGetPeerDialogsRequest{
+		Peers: []tg.InputDialogPeerClass{&tg.InputDialogPeer{Peer: peer}},
+	})
+	if err != nil {
+		t.Fatalf("peer dialogs: %v", err)
+	}
+	dialogs, ok := enc.(*tg.MessagesPeerDialogs)
+	if !ok || len(dialogs.Dialogs) != 1 {
+		t.Fatalf("peer dialogs = %#v", enc)
+	}
+	dialog, ok := dialogs.Dialogs[0].(*tg.Dialog)
+	if !ok || dialog.UnreadCount != len(want) || dialog.TopMessage != postedIDs[len(postedIDs)-1] {
+		t.Fatalf("subscriber dialog = %+v, want %d unread", dialogs.Dialogs[0], len(want))
+	}
+}
+
+// assertForwardRefsInReads checks that every other read of the channel's top
+// post, a forward from the source channel, carries what its header names, and
+// that a forward from a person carries that person.
+func assertForwardRefsInReads(t *testing.T, s *store.Store, viewerID, channelID, senderID, sourceID int64) {
+	t.Helper()
+	peer := api.InputPeerChannel(viewerID, channelID)
+	history := func() ([]tg.UserClass, []tg.ChatClass) {
+		enc, err := api.GetHistoryForTest(s, viewerID, &tg.MessagesGetHistoryRequest{Peer: peer, Limit: 100})
+		if err != nil {
+			t.Fatalf("history: %v", err)
+		}
+		res, ok := enc.(*tg.MessagesChannelMessages)
+		if !ok {
+			t.Fatalf("history = %T", enc)
+		}
+		return res.Users, res.Chats
+	}
+	users, chats := history()
+	if !slices.Contains(refUserIDs(users), senderID) || !slices.Contains(chatIDsOf(chats), sourceID) {
+		t.Fatalf("history refs: users %v chats %v", refUserIDs(users), chatIDsOf(chats))
+	}
+
+	enc, err := api.GetDialogsForTest(s, viewerID)
+	if err != nil {
+		t.Fatalf("dialogs: %v", err)
+	}
+	dialogs, ok := enc.(*tg.MessagesDialogs)
+	if !ok || !slices.Contains(chatIDsOf(dialogs.Chats), sourceID) {
+		t.Fatalf("dialogs = %#v, want the source channel", enc)
+	}
+	enc, err = api.GetPeerDialogsForTest(s, viewerID, &tg.MessagesGetPeerDialogsRequest{
+		Peers: []tg.InputDialogPeerClass{&tg.InputDialogPeer{Peer: peer}},
+	})
+	if err != nil {
+		t.Fatalf("peer dialogs: %v", err)
+	}
+	peerDialogs, ok := enc.(*tg.MessagesPeerDialogs)
+	if !ok || !slices.Contains(chatIDsOf(peerDialogs.Chats), sourceID) {
+		t.Fatalf("peer dialogs = %#v, want the source channel", enc)
+	}
+}
+
+// restrict sets a supergroup's default banned rights.
+func (c *forwardCast) restrict(t *testing.T, rights ...string) {
+	t.Helper()
+	if _, _, err := c.s.SetChannelDefaultBannedRights(context.Background(), c.channel.ID, c.owner.ID, rights); err != nil {
+		t.Fatalf("set default rights %v: %v", rights, err)
+	}
+}
+
+// assertRefused forwards and requires the wire error and an unchanged channel.
+func (c *forwardCast) assertRefused(t *testing.T, userID int64, req *tg.MessagesForwardMessagesRequest, want string) {
+	t.Helper()
+	before := c.pts(t)
+	_, err := c.forward(userID, req)
+	rpcError(t, err, want)
+	if after := c.pts(t); after != before {
+		t.Fatalf("refused forward moved the channel pts from %d to %d", before, after)
+	}
+}
+
+func TestForwardIntoChannelRefusesWhoMayNotPost(t *testing.T) {
+	t.Parallel()
+	for _, megagroup := range []bool{false, true} {
+		t.Run(fmt.Sprintf("megagroup=%v", megagroup), func(t *testing.T) {
+			t.Parallel()
+			ctx := context.Background()
+			s := openStore(t)
+			c := newForwardCast(t, s, megagroup)
+			former := mustUser(t, s, "+15555662006")
+			banned := mustUser(t, s, "+15555662007")
+			other := mustUser(t, s, "+15555662008")
+			joinByInvite(t, s, c.channel, former.ID)
+			joinByInvite(t, s, c.channel, banned.ID)
+			if err := s.SetChannelRole(ctx, c.channel.ID, c.owner.ID, former.ID, 1); err != nil {
+				t.Fatalf("promote: %v", err)
+			}
+			if err := s.SetChannelRole(ctx, c.channel.ID, c.owner.ID, former.ID, 0); err != nil {
+				t.Fatalf("demote: %v", err)
+			}
+			if err := s.SetChannelBan(ctx, c.channel.ID, c.owner.ID, banned.ID, nil, true); err != nil {
+				t.Fatalf("ban: %v", err)
+			}
+
+			refused := []store.User{banned, c.outsider}
+			if !megagroup {
+				// In a broadcast channel a subscriber and a former admin may not post.
+				refused = append(refused, c.member, former)
+			}
+			for _, user := range refused {
+				id := chatText(t, s, user.ID, other.ID, user.ID, "hello", 0)
+				req := c.request(user.ID, api.InputPeerUser(user.ID, other.ID), id)
+				c.assertRefused(t, user.ID, req, "PEER_ID_INVALID")
+				_, err := api.SendMessageForTest(s, user.ID, &tg.MessagesSendMessageRequest{
+					Peer: req.ToPeer, Message: "typed", RandomID: req.RandomID[0],
+				})
+				rpcError(t, err, "PEER_ID_INVALID")
+			}
+		})
+	}
+}
+
+func TestForwardIntoSupergroupAppliesDefaultRestrictions(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	s := openStore(t)
+	c := newForwardCast(t, s, true)
+	other := mustUser(t, s, "+15555662009")
+	stickerSet := getStickerSet(t, fullChannelDispatcher(s), other.ID, &tg.InputStickerSetShortName{ShortName: "twemoji_reactions"}, 0)
+	sticker, ok := stickerSet.Documents[0].(*tg.Document)
+	if !ok {
+		t.Fatalf("sticker document = %T", stickerSet.Documents[0])
+	}
+	from := api.InputPeerUser(c.member.ID, other.ID)
+	text := chatText(t, s, c.member.ID, other.ID, 1, "text", 0)
+	photo := chatText(t, s, c.member.ID, other.ID, 2, "photo", savedForwardFile(t, s, other.ID, true).ID)
+	file := chatText(t, s, c.member.ID, other.ID, 3, "file", savedForwardFile(t, s, other.ID, false).ID)
+	if _, _, _, _, err := s.SendStickerMessageWithEntities(ctx, other.ID, c.member.ID, "", 4, sticker.ID, 0, nil); err != nil {
+		t.Fatalf("send sticker: %v", err)
+	}
+	history := oldestFirstHistory(t, s, c.member.ID, from)
+	stickerID := history[len(history)-1].ID
+
+	c.restrict(t, "send_media")
+	for _, id := range []int{photo, file, stickerID} {
+		c.assertRefused(t, c.member.ID, c.request(c.member.ID, from, id), "CHAT_WRITE_FORBIDDEN")
+	}
+	// The text ahead of the forbidden photo is not stored either.
+	c.assertRefused(t, c.member.ID, c.request(c.member.ID, from, text, photo), "CHAT_WRITE_FORBIDDEN")
+	if _, err := c.forward(c.member.ID, c.request(c.member.ID, from, text)); err != nil {
+		t.Fatalf("text under a media ban: %v", err)
+	}
+
+	c.restrict(t, "send_messages")
+	for _, id := range []int{text, photo, file, stickerID} {
+		c.assertRefused(t, c.member.ID, c.request(c.member.ID, from, id), "CHAT_WRITE_FORBIDDEN")
+	}
+	adminFrom := api.InputPeerUser(c.admin.ID, other.ID)
+	adminText := chatText(t, s, c.admin.ID, other.ID, 5, "for the admin", 0)
+	if _, err := c.forward(c.admin.ID, c.request(c.admin.ID, adminFrom, adminText)); err != nil {
+		t.Fatalf("admin under a send ban: %v", err)
+	}
+}
+
+func TestForwardIntoChannelRefusesUnreadableSource(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	s := openStore(t)
+	c := newForwardCast(t, s, false)
+	other := mustUser(t, s, "+15555662010")
+
+	chat, err := s.CreateChat(ctx, other.ID, "not the admin's", []int64{c.outsider.ID})
+	if err != nil {
+		t.Fatalf("create chat: %v", err)
+	}
+	c.assertRefused(t, c.admin.ID, c.request(c.admin.ID, api.InputPeerChat(c.admin.ID, chat.ID), 1), "PEER_ID_INVALID")
+
+	public, err := s.CreateChannel(ctx, other.ID, "public source", "", false)
+	if err != nil {
+		t.Fatalf("create source: %v", err)
+	}
+	if err = s.EditChannelUsername(ctx, public.ID, other.ID, "forwardsource5662"); err != nil {
+		t.Fatalf("set username: %v", err)
+	}
+	post, _, _, err := s.PostChannelMessage(ctx, public.ID, other.ID, "public text", 1, nil, 0)
+	if err != nil {
+		t.Fatalf("post: %v", err)
+	}
+	// Never joined.
+	from := api.InputPeerChannel(c.admin.ID, public.ID)
+	c.assertRefused(t, c.admin.ID, c.request(c.admin.ID, from, int(post.LocalID)), "PEER_ID_INVALID")
+
+	joinByInvite(t, s, public, c.admin.ID)
+	if _, _, err = s.DeleteChannelMessages(ctx, public.ID, other.ID, []int64{post.LocalID}); err != nil {
+		t.Fatalf("delete post: %v", err)
+	}
+	c.assertRefused(t, c.admin.ID, c.request(c.admin.ID, from, int(post.LocalID)), "MESSAGE_ID_INVALID")
+
+	// Posted before the admin joined, with the earlier history hidden.
+	hidden, err := s.CreateChannel(ctx, other.ID, "hidden history source", "", true)
+	if err != nil {
+		t.Fatalf("create hidden source: %v", err)
+	}
+	if _, _, _, err = s.SetChannelPreHistoryHidden(ctx, hidden.ID, other.ID, true); err != nil {
+		t.Fatalf("hide earlier history: %v", err)
+	}
+	earlier, _, _, err := s.PostChannelMessage(ctx, hidden.ID, other.ID, "before the admin", 2, nil, 0)
+	if err != nil {
+		t.Fatalf("post hidden: %v", err)
+	}
+	joinByInvite(t, s, hidden, c.admin.ID)
+	from = api.InputPeerChannel(c.admin.ID, hidden.ID)
+	c.assertRefused(t, c.admin.ID, c.request(c.admin.ID, from, int(earlier.LocalID)), "MESSAGE_ID_INVALID")
+}
+
+func TestForwardIntoChannelRetry(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	s := openStore(t)
+	c := newForwardCast(t, s, false)
+	other := mustUser(t, s, "+15555662011")
+	from := api.InputPeerUser(c.admin.ID, other.ID)
+	first := chatText(t, s, c.admin.ID, other.ID, 1, "first", 0)
+	second := chatText(t, s, c.admin.ID, other.ID, 2, "second", savedForwardFile(t, s, other.ID, false).ID)
+
+	req := c.request(c.admin.ID, from, first, second)
+	// The same random_id in one of the admin's chats must not answer for the channel.
+	saved := *req
+	saved.ToPeer = &tg.InputPeerSelf{}
+	saved.ID, saved.RandomID = req.ID[:1], req.RandomID[:1]
+	if _, err := api.ForwardMessagesForTest(s, c.admin.ID, &saved); err != nil {
+		t.Fatalf("forward to self: %v", err)
+	}
+	before := c.pts(t)
+	updates, err := c.forward(c.admin.ID, req)
+	if err != nil {
+		t.Fatalf("forward: %v", err)
+	}
+	want := posted(t, updates, before)
+	if len(want) != 2 {
+		t.Fatalf("posted %v, want two posts", want)
+	}
+	retried, err := c.forward(c.admin.ID, req)
+	if err != nil {
+		t.Fatalf("retry: %v", err)
+	}
+	if got := posted(t, retried, before); !slices.Equal(got, want) || c.pts(t) != before+2 {
+		t.Fatalf("retry = %v at pts %d, want %v and nothing added", got, c.pts(t), want)
+	}
+	assertContainsMessageID(t, retried, req.RandomID, want)
+
+	// Another author's random_id is never answered with their post.
+	ownerText := chatText(t, s, c.owner.ID, other.ID, 3, "owner's", 0)
+	stolen := c.request(c.owner.ID, api.InputPeerUser(c.owner.ID, other.ID), ownerText)
+	stolen.RandomID = req.RandomID[:1]
+	c.assertRefused(t, c.owner.ID, stolen, "RANDOM_ID_DUPLICATE")
+
+	if err = s.SetChannelRole(ctx, c.channel.ID, c.owner.ID, c.admin.ID, 0); err != nil {
+		t.Fatalf("demote: %v", err)
+	}
+	c.assertRefused(t, c.admin.ID, req, "PEER_ID_INVALID")
+}
+
+func assertContainsMessageID(t *testing.T, updates *tg.Updates, randomIDs []int64, ids []int) {
+	t.Helper()
+	got := map[int64]int{}
+	for _, update := range updates.Updates {
+		if up, ok := update.(*tg.UpdateMessageID); ok {
+			got[up.RandomID] = up.ID
+		}
+	}
+	for i, randomID := range randomIDs {
+		if got[randomID] != ids[i] {
+			t.Fatalf("random_id %d answered %d, want %d", randomID, got[randomID], ids[i])
+		}
+	}
+}
+
+func TestForwardIntoSlowModeSupergroup(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	s := openStore(t)
+	c := newForwardCast(t, s, true)
+	other := mustUser(t, s, "+15555662012")
+	from := api.InputPeerUser(c.member.ID, other.ID)
+	first := chatText(t, s, c.member.ID, other.ID, 1, "first", 0)
+	second := chatText(t, s, c.member.ID, other.ID, 2, "second", 0)
+	if _, err := s.SendUserAlbum(ctx, c.member.ID, savedForwardAlbum(t, s, other.ID, 10)); err != nil {
+		t.Fatalf("send album: %v", err)
+	}
+	history := oldestFirstHistory(t, s, c.member.ID, from)
+	album := []int{history[len(history)-2].ID, history[len(history)-1].ID}
+	if _, _, err := s.SetChannelSlowMode(ctx, c.channel.ID, c.owner.ID, 60); err != nil {
+		t.Fatalf("set slow mode: %v", err)
+	}
+
+	c.assertRefused(t, c.member.ID, c.request(c.member.ID, from, first, second), "SLOWMODE_MULTI_MSGS_DISABLED")
+	c.assertRefused(t, c.member.ID, c.request(c.member.ID, from, append(slices.Clone(album), first)...), "SLOWMODE_MULTI_MSGS_DISABLED")
+	// An album's ids repeated are not one album.
+	repeated := append(slices.Clone(album), album...)
+	c.assertRefused(t, c.member.ID, c.request(c.member.ID, from, repeated...), "SLOWMODE_MULTI_MSGS_DISABLED")
+
+	req := c.request(c.member.ID, from, album...)
+	if _, err := c.forward(c.member.ID, req); err != nil {
+		t.Fatalf("forward one album: %v", err)
+	}
+	// The forward counts as the member's last post.
+	next := c.request(c.member.ID, from, first)
+	before := c.pts(t)
+	_, err := c.forward(c.member.ID, next)
+	var rpc *tgerr.Error
+	if !errors.As(err, &rpc) || rpc.Code != 420 || rpc.Type != "SLOWMODE_WAIT" {
+		t.Fatalf("forward inside the window = %v, want 420 SLOWMODE_WAIT", err)
+	}
+	_, err = api.SendMessageForTest(s, c.member.ID, &tg.MessagesSendMessageRequest{
+		Peer: next.ToPeer, Message: "typed", RandomID: 99,
+	})
+	if !errors.As(err, &rpc) || rpc.Type != "SLOWMODE_WAIT" || c.pts(t) != before {
+		t.Fatalf("send after forward = %v, want 420 SLOWMODE_WAIT", err)
+	}
+	// A retry of what is stored is not a new post.
+	if _, err = c.forward(c.member.ID, req); err != nil {
+		t.Fatalf("retry inside the window: %v", err)
+	}
+
+	adminFirst := chatText(t, s, c.admin.ID, other.ID, 3, "admin one", 0)
+	adminSecond := chatText(t, s, c.admin.ID, other.ID, 4, "admin two", 0)
+	adminReq := c.request(c.admin.ID, api.InputPeerUser(c.admin.ID, other.ID), adminFirst, adminSecond)
+	if _, err = c.forward(c.admin.ID, adminReq); err != nil {
+		t.Fatalf("admin under slow mode: %v", err)
+	}
+}
+
+func TestForwardIntoSignedChannelAndPrivateSource(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	s := openStore(t)
+	c := newForwardCast(t, s, false)
+	if _, err := api.UpdateProfileForTest(s, c.admin.ID, &tg.AccountUpdateProfileRequest{FirstName: "Ada", LastName: "Admin"}); err != nil {
+		t.Fatalf("name admin: %v", err)
+	}
+	if _, _, err := s.SetChannelSignatures(ctx, c.channel.ID, c.owner.ID, true); err != nil {
+		t.Fatalf("enable signatures: %v", err)
+	}
+	other := mustUser(t, s, "+15555662013")
+	source, err := s.CreateChannel(ctx, other.ID, "private source", "", false)
+	if err != nil {
+		t.Fatalf("create source: %v", err)
+	}
+	joinByInvite(t, s, source, c.admin.ID)
+	post, _, _, err := s.PostChannelMessage(ctx, source.ID, other.ID, "private post", 1, nil, 0)
+	if err != nil {
+		t.Fatalf("post: %v", err)
+	}
+	if _, err = c.forward(c.admin.ID, c.request(c.admin.ID, api.InputPeerChannel(c.admin.ID, source.ID), int(post.LocalID))); err != nil {
+		t.Fatalf("forward: %v", err)
+	}
+	enc, err := api.GetHistoryForTest(s, c.member.ID, &tg.MessagesGetHistoryRequest{
+		Peer: api.InputPeerChannel(c.member.ID, c.channel.ID), Limit: 10,
+	})
+	if err != nil {
+		t.Fatalf("history: %v", err)
+	}
+	res, ok := enc.(*tg.MessagesChannelMessages)
+	if !ok {
+		t.Fatalf("history = %T", enc)
+	}
+	messages := plainMessages(res.Messages)
+	if len(messages) != 1 {
+		t.Fatalf("posts = %d, want 1", len(messages))
+	}
+	// Editing it would put new words under the source's name.
+	_, err = api.EditMessageForTest(s, c.admin.ID, &tg.MessagesEditMessageRequest{
+		Peer: api.InputPeerChannel(c.admin.ID, c.channel.ID), ID: messages[0].ID, Message: "rewritten",
+	})
+	rpcError(t, err, "MESSAGE_ID_INVALID")
+	if author, _ := messages[0].GetPostAuthor(); author != "Ada Admin" {
+		t.Fatalf("post_author = %q, want the forwarder's signature", author)
+	}
+	fwd, ok := messages[0].GetFwdFrom()
+	if !ok {
+		t.Fatal("no forward header")
+	}
+	if from, _ := fwd.GetFromID(); from.String() != (&tg.PeerChannel{ChannelID: source.ID}).String() {
+		t.Fatalf("header from = %v, want the source channel", from)
+	}
+	for _, chat := range res.Chats {
+		if chat.GetID() != source.ID {
+			continue
+		}
+		var buf bin.Buffer
+		if err := chat.Encode(&buf); err != nil {
+			t.Fatalf("encode source chat: %v", err)
+		}
+		if strings.Contains(string(buf.Buf), "private source") {
+			t.Fatalf("a stranger sees the private source's title: %#v", chat)
+		}
+	}
+	if slices.Contains(refUserIDs(res.Users), other.ID) {
+		t.Fatalf("broadcast source author reached users: %v", refUserIDs(res.Users))
+	}
+}
+
+func TestForwardServiceMessageIsRefusedEverywhere(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	s := openStore(t)
+	c := newForwardCast(t, s, false)
+	other := mustUser(t, s, "+15555662014")
+	chat, err := s.CreateChat(ctx, c.admin.ID, "service source", []int64{other.ID})
+	if err != nil {
+		t.Fatalf("create chat: %v", err)
+	}
+	if _, _, _, err = s.SendChatMessage(ctx, store.FanOut{
+		ChatID: chat.ID, FromID: c.admin.ID, Text: "service source", Action: store.ChatActionCreate,
+	}); err != nil {
+		t.Fatalf("group created message: %v", err)
+	}
+	photo, err := s.AllocateAndCompletePhotoFile(ctx, c.admin.ID, 19, "image/jpeg", "group.jpg", api.TestMaxUserStorageBytes,
+		func(store.File) (store.PhotoDimensions, error) {
+			return store.PhotoDimensions{Width: 640, Height: 480}, nil
+		})
+	if err != nil {
+		t.Fatalf("assemble photo: %v", err)
+	}
+	if _, _, _, _, err = s.SetChatPhoto(ctx, chat.ID, c.admin.ID, photo.ID); err != nil {
+		t.Fatalf("set chat photo: %v", err)
+	}
+	if _, _, _, err = s.SendChatMessage(ctx, store.FanOut{ChatID: chat.ID, FromID: c.admin.ID, RandomID: 1, Text: "real"}); err != nil {
+		t.Fatalf("send: %v", err)
+	}
+	from := api.InputPeerChat(c.admin.ID, chat.ID)
+	enc, err := api.GetHistoryForTest(s, c.admin.ID, &tg.MessagesGetHistoryRequest{Peer: from, Limit: 10})
+	if err != nil {
+		t.Fatalf("history: %v", err)
+	}
+	var services []int
+	var ordinary int
+	switch res := enc.(type) {
+	case *tg.MessagesMessages:
+		for _, class := range res.Messages {
+			switch m := class.(type) {
+			case *tg.MessageService:
+				services = append(services, m.ID)
+			case *tg.Message:
+				ordinary = m.ID
+			}
+		}
+	default:
+		t.Fatalf("history = %T", enc)
+	}
+	if len(services) != 2 || ordinary == 0 {
+		t.Fatalf("services = %v ordinary = %d", services, ordinary)
+	}
+	destinationChat, err := s.CreateChat(ctx, c.admin.ID, "service destination", []int64{other.ID})
+	if err != nil {
+		t.Fatalf("create destination chat: %v", err)
+	}
+
+	before := c.pts(t)
+	randomID := int64(1000)
+	for _, to := range []tg.InputPeerClass{
+		&tg.InputPeerSelf{},
+		api.InputPeerUser(c.admin.ID, other.ID),
+		api.InputPeerChat(c.admin.ID, destinationChat.ID),
+		api.InputPeerChannel(c.admin.ID, c.channel.ID),
+	} {
+		for _, ids := range [][]int{{services[0]}, {services[1]}, {ordinary, services[0]}} {
+			state := ownerUpdateState(t, s, c.admin.ID)
+			req := &tg.MessagesForwardMessagesRequest{FromPeer: from, ID: ids, ToPeer: to}
+			for range ids {
+				randomID++
+				req.RandomID = append(req.RandomID, randomID)
+			}
+			_, err := api.ForwardMessagesForTest(s, c.admin.ID, req)
+			rpcError(t, err, "MESSAGE_ID_INVALID")
+			if after := ownerUpdateState(t, s, c.admin.ID); after.Pts != state.Pts || c.pts(t) != before {
+				t.Fatalf("refused forward to %T stored something", to)
+			}
+		}
+	}
+}
+
+func TestForwardIntoDemoGeneralChat(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	s := openStore(t)
+	general := createGeneralChat(t, s)
+	other := mustUser(t, s, "+15555662015")
+	newMember := func(phone string) store.User {
+		t.Helper()
+		user := mustUser(t, s, phone)
+		if _, _, err := s.JoinChannelByUsername(ctx, general.ID, user.ID); err != nil {
+			t.Fatalf("join General: %v", err)
+		}
+		return user
+	}
+	randomID := int64(5000)
+	forward := func(userID int64, ids ...int) error {
+		req := &tg.MessagesForwardMessagesRequest{
+			FromPeer: api.InputPeerUser(userID, other.ID), ID: ids, ToPeer: api.InputPeerChannel(userID, general.ID),
+		}
+		for range ids {
+			randomID++
+			req.RandomID = append(req.RandomID, randomID)
+		}
+		_, err := api.ForwardMessagesForTestWithDemoGeneralChat(s, userID, req)
+		return err
+	}
+	pts := func() int {
+		t.Helper()
+		value, err := s.ChannelState(ctx, general.ID)
+		if err != nil {
+			t.Fatalf("General pts: %v", err)
+		}
+		return value
+	}
+	refused := func(userID int64, want string, ids ...int) {
+		t.Helper()
+		before := pts()
+		rpcError(t, forward(userID, ids...), want)
+		if pts() != before {
+			t.Fatalf("refused forward with %s stored a post", want)
+		}
+	}
+
+	// A file is refused for everybody, the creator included.
+	document := savedForwardFile(t, s, other.ID, false)
+	for _, userID := range []int64{general.CreatorID, newMember("+15555662016").ID} {
+		text := chatText(t, s, userID, other.ID, userID*10+1, "ahead of the file", 0)
+		file := chatText(t, s, userID, other.ID, userID*10+2, "file", document.ID)
+		refused(userID, "PEER_ID_INVALID", file)
+		refused(userID, "PEER_ID_INVALID", text, file)
+	}
+
+	member := newMember("+15555662017")
+	long := chatText(t, s, member.ID, other.ID, 1, strings.Repeat("x", 1001), 0)
+	refused(member.ID, "MESSAGE_TOO_LONG", long)
+	same := chatText(t, s, member.ID, other.ID, 2, "same note", 0)
+	refused(member.ID, "FLOOD_WAIT_30", same, same)
+	if err := forward(member.ID, same); err != nil {
+		t.Fatalf("first forward: %v", err)
+	}
+	refused(member.ID, "FLOOD_WAIT_30", same)
+
+	// Five a minute, counted per item.
+	limited := newMember("+15555662018")
+	notes := make([]int, 0, 6)
+	for i := range 6 {
+		notes = append(notes, chatText(t, s, limited.ID, other.ID, int64(100+i), fmt.Sprintf("note %d", i), 0))
+	}
+	if err := forward(limited.ID, notes[:5]...); err != nil {
+		t.Fatalf("five forwards: %v", err)
+	}
+	before := pts()
+	var rpc *tgerr.Error
+	if err := forward(limited.ID, notes[5]); !errors.As(err, &rpc) || rpc.Type != "FLOOD_WAIT" || pts() != before {
+		t.Fatalf("sixth forward = %v, want FLOOD_WAIT", err)
+	}
+}
+
+// A demotion or ban that commits while a text forward waits for the caller's
+// participant row refuses the forward.
+func TestForwardIntoChannelSeesRightsLostWhileItRuns(t *testing.T) {
+	t.Parallel()
+	for name, mutation := range map[string]string{
+		"demotion": `UPDATE channel_participants SET role = 0 WHERE channel_id = $1 AND user_id = $2`,
+		"ban":      `UPDATE channel_participants SET banned_until = now() + interval '1 hour' WHERE channel_id = $1 AND user_id = $2`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			ctx := context.Background()
+			dsn := pgtest.DSN(t)
+			applicationName := "forward_into_channel_" + name
+			s := openStoreWithApplicationName(t, dsn, applicationName)
+			c := newForwardCast(t, s, false)
+			other := mustUser(t, s, "+15555662019")
+			id := chatText(t, s, c.admin.ID, other.ID, 1, "text", 0)
+			req := c.request(c.admin.ID, api.InputPeerUser(c.admin.ID, other.ID), id)
+			before := c.pts(t)
+			blocker, blockerPID := beginForwardRaceTransaction(t, ctx, dsn, mutation, c.channel.ID, c.admin.ID)
+
+			done := make(chan error, 1)
+			go func() {
+				_, err := c.forward(c.admin.ID, req)
+				done <- err
+			}()
+			observer, err := pgx.Connect(ctx, dsn)
+			if err != nil {
+				t.Fatalf("connect observer: %v", err)
+			}
+			defer func() {
+				if err := observer.Close(ctx); err != nil {
+					t.Errorf("close observer: %v", err)
+				}
+			}()
+			waitForChannelLockWaiter(t, ctx, observer, applicationName, blockerPID, blockerPID)
+			if err := blocker.Commit(ctx); err != nil {
+				t.Fatalf("commit %s: %v", name, err)
+			}
+			rpcError(t, <-done, "PEER_ID_INVALID")
+			if c.pts(t) != before {
+				t.Fatalf("forward after %s stored a post", name)
+			}
+		})
+	}
+}

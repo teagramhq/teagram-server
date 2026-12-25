@@ -2101,6 +2101,8 @@ type ForwardSource struct {
 	StickerDocumentID int64
 	// GroupedID is the source's album id; 0 = not part of an album.
 	GroupedID int64
+	// SourceID is the id the caller named the source by.
+	SourceID int64
 }
 
 // ForwardedMessage is one forwarded message returned by ForwardMessages, carrying
@@ -2471,7 +2473,7 @@ func (s *Store) ForwardMessages(ctx context.Context, fromID int64, destPeerType 
 // least two items of, keyed by the source's grouped id. A lone item forwards as
 // a plain message. An item whose random_id is held, or repeats an earlier one in
 // the batch, inserts nothing and does not count.
-func forwardAlbumIDs(sources []ForwardSource, randomIDs []int64, held map[int64]db.Message) (map[int64]int64, error) {
+func forwardAlbumIDs[T any](sources []ForwardSource, randomIDs []int64, held map[int64]T) (map[int64]int64, error) {
 	items := make(map[int64]int)
 	ids := make(map[int64]int64)
 	seen := make(map[int64]bool)

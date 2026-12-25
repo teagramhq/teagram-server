@@ -200,7 +200,12 @@ SELECT
     top.reply_to_msg_id AS top_reply_to_msg_id,
     COALESCE(top.action_type, 0)::smallint AS top_action_type,
     COALESCE(top.ttl_period, 0)::integer AS top_ttl_period,
-    top.post_author AS top_post_author
+    top.post_author AS top_post_author,
+    top.fwd_from_id AS top_fwd_from_id,
+    top.fwd_date AS top_fwd_date,
+    top.fwd_channel_id AS top_fwd_channel_id,
+    top.fwd_channel_post AS top_fwd_channel_post,
+    top.fwd_post_author AS top_fwd_post_author
 FROM channels c
 JOIN channel_participants p ON p.channel_id = c.id
 JOIN users AS viewer ON viewer.id = p.user_id AND viewer.deleted_at IS NULL
@@ -224,7 +229,13 @@ CROSS JOIN LATERAL (
 LEFT JOIN LATERAL (
     SELECT cm.local_id, cm.from_id, cm.date, cm.message, cm.edit_date,
            cm.random_id, cm.grouped_id, cm.file_id, cm.sticker_document_id, cm.reply_to_msg_id, cm.action_type,
-           cm.ttl_period, cm.post_author
+           cm.ttl_period,
+           cm.post_author,
+           cm.fwd_from_id,
+           cm.fwd_date,
+           cm.fwd_channel_id,
+           cm.fwd_channel_post,
+           cm.fwd_post_author
     FROM channel_messages cm
     WHERE cm.channel_id = c.id AND cm.deleted = false
       AND cm.local_id > p.available_min_id
@@ -282,6 +293,11 @@ type PeerChannelDialogsForOwnerRow struct {
 	TopActionType                 int16
 	TopTtlPeriod                  int32
 	TopPostAuthor                 *string
+	TopFwdFromID                  *int64
+	TopFwdDate                    pgtype.Timestamptz
+	TopFwdChannelID               *int64
+	TopFwdChannelPost             *int32
+	TopFwdPostAuthor              *string
 }
 
 // PeerChannelDialogsForOwner is the channel counterpart of
@@ -338,6 +354,11 @@ func (q *Queries) PeerChannelDialogsForOwner(ctx context.Context, arg PeerChanne
 			&i.TopActionType,
 			&i.TopTtlPeriod,
 			&i.TopPostAuthor,
+			&i.TopFwdFromID,
+			&i.TopFwdDate,
+			&i.TopFwdChannelID,
+			&i.TopFwdChannelPost,
+			&i.TopFwdPostAuthor,
 		); err != nil {
 			return nil, err
 		}

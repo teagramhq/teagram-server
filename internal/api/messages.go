@@ -1551,8 +1551,9 @@ func encodeTypingAction(action tg.SendMessageActionClass) ([]byte, error) {
 }
 
 // handleForwardMessages serves messages.forwardMessages: forwards one or more
-// messages the caller owns to a 1:1 peer or a group chat. Each forwarded message
-// is a new message row with FwdFrom populated.
+// messages the caller may read to a 1:1 peer, a group chat, a supergroup or a
+// channel. Each forwarded message is a new message or post with FwdFrom
+// populated.
 func (h *handlers) handleForwardMessages(r *mtproto.Request) (bin.Encoder, error) {
 	res, _, afterReply, err := h.handleForwardMessagesAfterReplyOnConn(nil, r)
 	if err == nil && afterReply != nil {
@@ -1580,6 +1581,13 @@ func (h *handlers) handleForwardMessagesAfterReplyOnConn(c *mtproto.Conn, r *mtp
 	}
 	if len(req.ID) == 0 || len(req.RandomID) != len(req.ID) {
 		return nil, nil, nil, errPeerIDInvalid
+	}
+
+	// A channel keeps its own random_id space, so it is resolved before the
+	// lookup below: an id used in a chat must not answer for a channel.
+	if _, ok := req.ToPeer.(*tg.InputPeerChannel); ok {
+		res, ru, err := h.forwardToChannel(r, &req)
+		return res, ru, nil, err
 	}
 
 	// Check for a full retry: if every random_id is already stored, return
@@ -1652,137 +1660,15 @@ func (h *handlers) handleForwardMessagesAfterReplyOnConn(c *mtproto.Conn, r *mtp
 	if err != nil {
 		return nil, nil, nil, err
 	}
-	// Secret chats and channels are not supported destinations.
-	if destPeerType == store.PeerTypeChannel {
-		return nil, nil, nil, errPeerIDInvalid
-	}
 	if destPeerType == store.PeerTypeChat {
 		if err = h.requireMember(r.Ctx, destPeerID, r.UserID); err != nil {
 			return nil, nil, nil, err
 		}
 	}
 
-	// Resolve source peer.
-	srcPeerType, srcPeerID, err := h.inputPeer(req.FromPeer, r.UserID)
+	srcPeerType, sources, err := h.forwardSources(r, &req)
 	if err != nil {
 		return nil, nil, nil, err
-	}
-	// Secret chats are not supported sources.
-	if srcPeerType == store.PeerTypeChannel {
-		// Channel source: resolve each message from the channel.
-		if _, err = h.requireChannelMember(r.Ctx, srcPeerID, r.UserID); err != nil {
-			return nil, nil, nil, err
-		}
-		localIDs := make([]int64, len(req.ID))
-		for i, v := range req.ID {
-			localIDs[i] = int64(v)
-		}
-		chMsgs, err := h.store.ChannelMessages(r.Ctx, srcPeerID, localIDs)
-		if err != nil {
-			h.log.Error("forward channel messages", "user_id", r.UserID, "err", err)
-			return nil, nil, nil, errInternal
-		}
-		sources := make([]store.ForwardSource, 0, len(req.ID))
-		for _, id := range req.ID {
-			m, ok := chMsgs[int64(id)]
-			if !ok || m.Deleted {
-				return nil, nil, nil, errMessageIDInvalid
-			}
-			fileID := int64(0)
-			if m.FileID != nil {
-				fileID = *m.FileID
-			}
-			stickerDocumentID := int64(0)
-			if m.StickerDocumentID != nil {
-				stickerDocumentID = *m.StickerDocumentID
-			}
-			post := int32(m.LocalID) //nolint:gosec // G115: local_id fits int32
-			sources = append(sources, store.ForwardSource{
-				FromID:            m.FromID,
-				Date:              m.Date,
-				Text:              m.Message,
-				ChannelID:         m.ChannelID,
-				ChannelPost:       post,
-				PostAuthor:        m.PostAuthor,
-				FileID:            fileID,
-				StickerDocumentID: stickerDocumentID,
-			})
-		}
-		randomIDs := make([]int64, len(req.RandomID))
-		copy(randomIDs, req.RandomID)
-		perOwner, sentMsgs, err := h.store.ForwardMessages(r.Ctx, r.UserID, destPeerType, destPeerID, sources, randomIDs)
-		if errors.Is(err, store.ErrRandomIDExpired) {
-			return nil, nil, nil, errRandomIDDuplicate
-		}
-		if errors.Is(err, store.ErrMessageInvalid) || errors.Is(err, store.ErrFileMissing) {
-			return nil, nil, nil, errMessageIDInvalid
-		}
-		if errors.Is(err, store.ErrUserDeleted) || errors.Is(err, store.ErrNotMember) {
-			return nil, nil, nil, errPeerIDInvalid
-		}
-		if errors.Is(err, store.ErrChatWriteForbidden) {
-			return nil, nil, nil, errChatWriteForbidden
-		}
-		if errors.Is(err, store.ErrYouBlockedUser) {
-			return nil, nil, nil, errYouBlockedUser
-		}
-		if err != nil {
-			h.log.Error("forward messages", "user_id", r.UserID, "err", err)
-			return nil, nil, nil, errInternal
-		}
-		h.logDirectForwardOutcomes(r.UserID, destPeerType, sentMsgs)
-		return h.finishForwardReply(r, destPeerType, destPeerID, srcPeerType, perOwner, sentMsgs, randomIDs, senderRPCAttempt{})
-	}
-
-	// User or chat source: resolve each message from the messages table.
-	localIDs := make([]int64, len(req.ID))
-	for i, v := range req.ID {
-		localIDs[i] = int64(v)
-	}
-
-	// Validate ownership of each source message.
-	sources := make([]store.ForwardSource, 0, len(req.ID))
-	for _, id := range localIDs {
-		var m store.Message
-		var ok bool
-		m, ok, err = h.store.MessageByOwnerLocal(r.Ctx, r.UserID, id)
-		if err != nil {
-			h.log.Error("forward lookup source", "user_id", r.UserID, "err", err)
-			return nil, nil, nil, errInternal
-		}
-		if !ok || m.Deleted {
-			return nil, nil, nil, errPeerIDInvalid
-		}
-		// The row must belong to the dialog the caller named in FromPeer.
-		if m.PeerType != srcPeerType || m.PeerID != srcPeerID {
-			return nil, nil, nil, errPeerIDInvalid
-		}
-		isPoll, pollErr := h.store.HasPollMessageCopy(r.Ctx, r.UserID, store.PollMessageRef{
-			PeerType: m.PeerType, PeerID: m.PeerID, LocalID: m.LocalID,
-		})
-		if pollErr != nil {
-			h.log.Error("check forwarded poll source", "user_id", r.UserID, "local_id", m.LocalID, "err", pollErr)
-			return nil, nil, nil, errInternal
-		}
-		if isPoll {
-			return nil, nil, nil, errMessageIDInvalid
-		}
-		stickerDocumentID := int64(0)
-		if m.StickerDocumentID != nil {
-			stickerDocumentID = *m.StickerDocumentID
-		}
-		groupedID := int64(0)
-		if m.GroupedID != nil {
-			groupedID = *m.GroupedID
-		}
-		sources = append(sources, store.ForwardSource{
-			FromID:            m.FromID,
-			Date:              m.Date,
-			Text:              m.Text,
-			FileID:            m.FileID,
-			StickerDocumentID: stickerDocumentID,
-			GroupedID:         groupedID,
-		})
 	}
 
 	randomIDs := make([]int64, len(req.RandomID))
@@ -1843,6 +1729,109 @@ func (h *handlers) handleForwardMessagesAfterReplyOnConn(c *mtproto.Conn, r *mtp
 	}
 	h.logDirectForwardOutcomes(r.UserID, destPeerType, sentMsgs)
 	return h.finishForwardReply(r, destPeerType, destPeerID, srcPeerType, perOwner, sentMsgs, randomIDs, attempt)
+}
+
+// forwardSources resolves the messages a forward names, as far as the caller
+// may read them.
+func (h *handlers) forwardSources(r *mtproto.Request, req *tg.MessagesForwardMessagesRequest) (store.PeerType, []store.ForwardSource, error) {
+	srcPeerType, srcPeerID, err := h.inputPeer(req.FromPeer, r.UserID)
+	if err != nil {
+		return 0, nil, err
+	}
+	localIDs := make([]int64, len(req.ID))
+	for i, v := range req.ID {
+		localIDs[i] = int64(v)
+	}
+	sources := make([]store.ForwardSource, 0, len(req.ID))
+
+	// Secret chats are not supported sources.
+	if srcPeerType == store.PeerTypeChannel {
+		// Channel source: resolve each message from the channel.
+		if _, err = h.requireChannelMember(r.Ctx, srcPeerID, r.UserID); err != nil {
+			return 0, nil, err
+		}
+		chMsgs, err := h.store.ChannelMessages(r.Ctx, srcPeerID, localIDs)
+		if err != nil {
+			h.log.Error("forward channel messages", "user_id", r.UserID, "err", err)
+			return 0, nil, errInternal
+		}
+		for _, id := range localIDs {
+			m, ok := chMsgs[id]
+			if !ok || m.Deleted {
+				return 0, nil, errMessageIDInvalid
+			}
+			fileID := int64(0)
+			if m.FileID != nil {
+				fileID = *m.FileID
+			}
+			stickerDocumentID := int64(0)
+			if m.StickerDocumentID != nil {
+				stickerDocumentID = *m.StickerDocumentID
+			}
+			post := int32(m.LocalID) //nolint:gosec // G115: local_id fits int32
+			sources = append(sources, store.ForwardSource{
+				FromID:            m.FromID,
+				Date:              m.Date,
+				Text:              m.Message,
+				ChannelID:         m.ChannelID,
+				ChannelPost:       post,
+				PostAuthor:        m.PostAuthor,
+				FileID:            fileID,
+				StickerDocumentID: stickerDocumentID,
+				SourceID:          id,
+			})
+		}
+		return srcPeerType, sources, nil
+	}
+
+	// User or chat source: resolve each message from the messages table and
+	// validate ownership of each.
+	for _, id := range localIDs {
+		m, ok, err := h.store.MessageByOwnerLocal(r.Ctx, r.UserID, id)
+		if err != nil {
+			h.log.Error("forward lookup source", "user_id", r.UserID, "err", err)
+			return 0, nil, errInternal
+		}
+		if !ok || m.Deleted {
+			return 0, nil, errPeerIDInvalid
+		}
+		// The row must belong to the dialog the caller named in FromPeer.
+		if m.PeerType != srcPeerType || m.PeerID != srcPeerID {
+			return 0, nil, errPeerIDInvalid
+		}
+		// A service message has no content to carry.
+		if m.Action != store.ChatActionNone {
+			return 0, nil, errMessageIDInvalid
+		}
+		isPoll, pollErr := h.store.HasPollMessageCopy(r.Ctx, r.UserID, store.PollMessageRef{
+			PeerType: m.PeerType, PeerID: m.PeerID, LocalID: m.LocalID,
+		})
+		if pollErr != nil {
+			h.log.Error("check forwarded poll source", "user_id", r.UserID, "local_id", m.LocalID, "err", pollErr)
+			return 0, nil, errInternal
+		}
+		if isPoll {
+			return 0, nil, errMessageIDInvalid
+		}
+		stickerDocumentID := int64(0)
+		if m.StickerDocumentID != nil {
+			stickerDocumentID = *m.StickerDocumentID
+		}
+		groupedID := int64(0)
+		if m.GroupedID != nil {
+			groupedID = *m.GroupedID
+		}
+		sources = append(sources, store.ForwardSource{
+			FromID:            m.FromID,
+			Date:              m.Date,
+			Text:              m.Text,
+			FileID:            m.FileID,
+			StickerDocumentID: stickerDocumentID,
+			GroupedID:         groupedID,
+			SourceID:          id,
+		})
+	}
+	return srcPeerType, sources, nil
 }
 
 func (h *handlers) logDirectForwardOutcomes(

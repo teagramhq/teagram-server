@@ -1,0 +1,9 @@
+# source: gotd v0.162.0 layer-228 generated request type, the fields
+# ApiWrap::forwardMessages (Telegram/SourceFiles/apiwrap.cpp) sets for a plain
+# forward into a channel from a 1:1 chat.
+messages.forwardMessages#13704a7c
+  flags: 0
+  from_peer: inputPeerUser#dde8a54c(user_id: <N>, access_hash: <N>)
+  id: [<N>]
+  random_id: [<N>]
+  to_peer: inputPeerChannel#27bcbbfc(channel_id: <N>, access_hash: <N>)

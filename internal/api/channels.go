@@ -1427,7 +1427,10 @@ func (h *handlers) channelMessagesWithCountAndCaller(
 		authors[r.UserID] = true
 	}
 	tlMsgs := make([]tg.MessageClass, len(msgs))
+	fwdUsers := make(map[int64]bool)
+	channelRefs := map[int64]bool{channelID: true}
 	for i, m := range msgs {
+		addChannelForwardRefs(m, fwdUsers, channelRefs)
 		message, renderErr := h.channelMessageToTL(m, r.UserID, files, broadcast, h.dcID)
 		if renderErr != nil {
 			h.log.Error("render channel history message", "user_id", r.UserID, "channel_id", channelID, "local_id", m.LocalID, "err", renderErr)
@@ -1457,7 +1460,20 @@ func (h *handlers) channelMessagesWithCountAndCaller(
 		h.log.Error("channel messages users", "err", err)
 		return nil, errInternal
 	}
-	channels, err := h.loadChannels(r.Ctx, map[int64]bool{channelID: true}, r.UserID)
+	// A forward header can name a stranger, who is loaded as any forwarded
+	// sender is, not as an author of this channel.
+	for id := range authors {
+		delete(fwdUsers, id)
+	}
+	if len(fwdUsers) > 0 {
+		forwarded, err := h.loadUsers(r.Ctx, fwdUsers, r.UserID)
+		if err != nil {
+			h.log.Error("channel messages forward users", "err", err)
+			return nil, errInternal
+		}
+		users = append(users, forwarded...)
+	}
+	channels, err := h.loadChannels(r.Ctx, channelRefs, r.UserID)
 	if err != nil {
 		h.log.Error("channel messages channels", "err", err)
 		return nil, errInternal

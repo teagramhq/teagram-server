@@ -110,7 +110,8 @@ func (q *Queries) ChannelEventsWindow(ctx context.Context, arg ChannelEventsWind
 const channelHistoryPage = `-- name: ChannelHistoryPage :many
 SELECT channel_id, local_id, from_id, date, message, edit_date, deleted,
        random_id, grouped_id, file_id, sticker_document_id, reply_to_msg_id,
-       action_type, ttl_period, post_author, entities
+       action_type, ttl_period, post_author, entities,
+       fwd_from_id, fwd_date, fwd_channel_id, fwd_channel_post, fwd_post_author
 FROM channel_messages
 WHERE channel_id = ?1 AND deleted = false
   AND (expires_at IS NULL OR expires_at > sqlite_now_unix_micros())
@@ -150,6 +151,11 @@ type ChannelHistoryPageRow struct {
 	TtlPeriod         int32
 	PostAuthor        *string
 	Entities          []byte
+	FwdFromID         *int64
+	FwdDate           pgtype.Timestamptz
+	FwdChannelID      *int64
+	FwdChannelPost    *int32
+	FwdPostAuthor     *string
 }
 
 func (q *Queries) ChannelHistoryPage(ctx context.Context, arg ChannelHistoryPageParams) ([]ChannelHistoryPageRow, error) {
@@ -178,6 +184,11 @@ func (q *Queries) ChannelHistoryPage(ctx context.Context, arg ChannelHistoryPage
 			&i.TtlPeriod,
 			&i.PostAuthor,
 			&i.Entities,
+			&i.FwdFromID,
+			&i.FwdDate,
+			&i.FwdChannelID,
+			&i.FwdChannelPost,
+			&i.FwdPostAuthor,
 		); err != nil {
 			return nil, err
 		}
@@ -211,7 +222,8 @@ WITH page_offset AS (
     SELECT cm.channel_id, cm.local_id, cm.from_id, cm.date, cm.message, cm.edit_date, cm.deleted,
            cm.random_id, cm.grouped_id, cm.file_id, cm.sticker_document_id, cm.reply_to_msg_id,
            cm.action_type, cm.ttl_period,
-           cm.post_author, cm.entities
+           cm.post_author, cm.entities,
+       cm.fwd_from_id, cm.fwd_date, cm.fwd_channel_id, cm.fwd_channel_post, cm.fwd_post_author
     FROM channel_messages cm
     JOIN channel_participants cp
       ON cp.channel_id = cm.channel_id
@@ -232,7 +244,8 @@ WITH page_offset AS (
 )
 SELECT channel_id, local_id, from_id, date, message, edit_date, deleted,
        random_id, grouped_id, file_id, sticker_document_id, reply_to_msg_id,
-       action_type, ttl_period, post_author, entities
+       action_type, ttl_period, post_author, entities,
+       fwd_from_id, fwd_date, fwd_channel_id, fwd_channel_post, fwd_post_author
 FROM page
 WHERE (CAST(?1 AS INTEGER) <= 0 OR local_id < CAST(?1 AS INTEGER))
   AND (CAST(?2 AS INTEGER) <= 0 OR local_id > CAST(?2 AS INTEGER))
@@ -271,6 +284,11 @@ type ChannelHistoryPageAroundRow struct {
 	TtlPeriod         int32
 	PostAuthor        *string
 	Entities          []byte
+	FwdFromID         *int64
+	FwdDate           pgtype.Timestamptz
+	FwdChannelID      *int64
+	FwdChannelPost    *int32
+	FwdPostAuthor     *string
 }
 
 // ChannelHistoryPageAround computes offset_id's ordinal only for negative
@@ -309,6 +327,11 @@ func (q *Queries) ChannelHistoryPageAround(ctx context.Context, arg ChannelHisto
 			&i.TtlPeriod,
 			&i.PostAuthor,
 			&i.Entities,
+			&i.FwdFromID,
+			&i.FwdDate,
+			&i.FwdChannelID,
+			&i.FwdChannelPost,
+			&i.FwdPostAuthor,
 		); err != nil {
 			return nil, err
 		}
@@ -402,7 +425,8 @@ WITH clock AS MATERIALIZED (
 )
 SELECT cm.channel_id, cm.local_id, cm.from_id, cm.date, cm.message, cm.edit_date, cm.deleted,
        cm.random_id, cm.grouped_id, cm.file_id, cm.sticker_document_id, cm.reply_to_msg_id,
-       cm.action_type, cm.ttl_period, cm.post_author, cm.entities
+       cm.action_type, cm.ttl_period, cm.post_author, cm.entities,
+       cm.fwd_from_id, cm.fwd_date, cm.fwd_channel_id, cm.fwd_channel_post, cm.fwd_post_author
 FROM page_ids
 JOIN channel_messages cm ON cm.channel_id = ?3 AND cm.local_id = page_ids.local_id
 WHERE (?1 <= 0 OR cm.local_id < ?1)
@@ -437,6 +461,11 @@ type ChannelHistoryPageAroundUnexpiredRow struct {
 	TtlPeriod         int32
 	PostAuthor        *string
 	Entities          []byte
+	FwdFromID         *int64
+	FwdDate           pgtype.Timestamptz
+	FwdChannelID      *int64
+	FwdChannelPost    *int32
+	FwdPostAuthor     *string
 }
 
 // ChannelHistoryPageAroundUnexpired keeps the negative add_offset ordinal and
@@ -477,6 +506,11 @@ func (q *Queries) ChannelHistoryPageAroundUnexpired(ctx context.Context, arg Cha
 			&i.TtlPeriod,
 			&i.PostAuthor,
 			&i.Entities,
+			&i.FwdFromID,
+			&i.FwdDate,
+			&i.FwdChannelID,
+			&i.FwdChannelPost,
+			&i.FwdPostAuthor,
 		); err != nil {
 			return nil, err
 		}
@@ -799,7 +833,8 @@ WITH clock AS MATERIALIZED (SELECT sqlite_now_unix_micros() AS now), member AS M
 ), page AS (
     SELECT cm.channel_id, cm.local_id, cm.from_id, cm.date, cm.message, cm.edit_date, cm.deleted,
            cm.random_id, cm.grouped_id, cm.file_id, cm.sticker_document_id, cm.reply_to_msg_id,
-           cm.action_type, cm.ttl_period, cm.expires_at, cm.post_author, cm.entities
+           cm.action_type, cm.ttl_period, cm.expires_at, cm.post_author, cm.entities,
+       cm.fwd_from_id, cm.fwd_date, cm.fwd_channel_id, cm.fwd_channel_post, cm.fwd_post_author
     FROM channel_messages cm
     JOIN member ON cm.channel_id = member.channel_id AND cm.local_id > member.available_min_id
     CROSS JOIN page_start
@@ -817,7 +852,8 @@ WITH clock AS MATERIALIZED (SELECT sqlite_now_unix_micros() AS now), member AS M
 )
 SELECT channel_id, local_id, from_id, date, message, edit_date, deleted,
        random_id, grouped_id, file_id, sticker_document_id, reply_to_msg_id,
-       action_type, ttl_period, post_author, entities
+       action_type, ttl_period, post_author, entities,
+       fwd_from_id, fwd_date, fwd_channel_id, fwd_channel_post, fwd_post_author
 FROM page
 WHERE (?1 <= 0 OR local_id < ?1)
   AND (?2 <= 0 OR local_id > ?2)
@@ -851,6 +887,11 @@ type ChannelHistoryPageByDateRow struct {
 	TtlPeriod         int32
 	PostAuthor        *string
 	Entities          []byte
+	FwdFromID         *int64
+	FwdDate           pgtype.Timestamptz
+	FwdChannelID      *int64
+	FwdChannelPost    *int32
+	FwdPostAuthor     *string
 }
 
 // ChannelHistoryPageByDate resolves the date to the closest visible history
@@ -889,6 +930,11 @@ func (q *Queries) ChannelHistoryPageByDate(ctx context.Context, arg ChannelHisto
 			&i.TtlPeriod,
 			&i.PostAuthor,
 			&i.Entities,
+			&i.FwdFromID,
+			&i.FwdDate,
+			&i.FwdChannelID,
+			&i.FwdChannelPost,
+			&i.FwdPostAuthor,
 		); err != nil {
 			return nil, err
 		}
@@ -959,7 +1005,8 @@ WITH clock AS MATERIALIZED (
 )
 SELECT cm.channel_id, cm.local_id, cm.from_id, cm.date, cm.message, cm.edit_date, cm.deleted,
        cm.random_id, cm.grouped_id, cm.file_id, cm.sticker_document_id, cm.reply_to_msg_id,
-       cm.action_type, cm.ttl_period, cm.post_author, cm.entities
+       cm.action_type, cm.ttl_period, cm.post_author, cm.entities,
+       cm.fwd_from_id, cm.fwd_date, cm.fwd_channel_id, cm.fwd_channel_post, cm.fwd_post_author
 FROM page_ids
 JOIN channel_messages cm ON cm.channel_id = ?3 AND cm.local_id = page_ids.local_id
 WHERE (?1 <= 0 OR cm.local_id < ?1)
@@ -994,6 +1041,11 @@ type ChannelHistoryPageUnexpiredRow struct {
 	TtlPeriod         int32
 	PostAuthor        *string
 	Entities          []byte
+	FwdFromID         *int64
+	FwdDate           pgtype.Timestamptz
+	FwdChannelID      *int64
+	FwdChannelPost    *int32
+	FwdPostAuthor     *string
 }
 
 // ChannelHistoryPageUnexpired returns what ChannelHistoryPageWithOffset
@@ -1040,6 +1092,11 @@ func (q *Queries) ChannelHistoryPageUnexpired(ctx context.Context, arg ChannelHi
 			&i.TtlPeriod,
 			&i.PostAuthor,
 			&i.Entities,
+			&i.FwdFromID,
+			&i.FwdDate,
+			&i.FwdChannelID,
+			&i.FwdChannelPost,
+			&i.FwdPostAuthor,
 		); err != nil {
 			return nil, err
 		}
@@ -1056,7 +1113,8 @@ WITH page AS (
     SELECT cm.channel_id, cm.local_id, cm.from_id, cm.date, cm.message, cm.edit_date, cm.deleted,
            cm.random_id, cm.grouped_id, cm.file_id, cm.sticker_document_id, cm.reply_to_msg_id,
            cm.action_type, cm.ttl_period,
-           cm.post_author, cm.entities
+           cm.post_author, cm.entities,
+       cm.fwd_from_id, cm.fwd_date, cm.fwd_channel_id, cm.fwd_channel_post, cm.fwd_post_author
     FROM channel_messages cm
     JOIN channel_participants cp
       ON cp.channel_id = cm.channel_id
@@ -1077,7 +1135,8 @@ WITH page AS (
 )
 SELECT channel_id, local_id, from_id, date, message, edit_date, deleted,
        random_id, grouped_id, file_id, sticker_document_id, reply_to_msg_id,
-       action_type, ttl_period, post_author, entities
+       action_type, ttl_period, post_author, entities,
+       fwd_from_id, fwd_date, fwd_channel_id, fwd_channel_post, fwd_post_author
 FROM page
 WHERE (CAST(?1 AS INTEGER) <= 0 OR local_id < CAST(?1 AS INTEGER))
   AND (CAST(?2 AS INTEGER) <= 0 OR local_id > CAST(?2 AS INTEGER))
@@ -1122,6 +1181,11 @@ type ChannelHistoryPageWithOffsetRow struct {
 	TtlPeriod         int32
 	PostAuthor        *string
 	Entities          []byte
+	FwdFromID         *int64
+	FwdDate           pgtype.Timestamptz
+	FwdChannelID      *int64
+	FwdChannelPost    *int32
+	FwdPostAuthor     *string
 }
 
 // ChannelHistoryPageWithOffset uses a local_id seek for non-negative add_offset.
@@ -1161,6 +1225,11 @@ func (q *Queries) ChannelHistoryPageWithOffset(ctx context.Context, arg ChannelH
 			&i.TtlPeriod,
 			&i.PostAuthor,
 			&i.Entities,
+			&i.FwdFromID,
+			&i.FwdDate,
+			&i.FwdChannelID,
+			&i.FwdChannelPost,
+			&i.FwdPostAuthor,
 		); err != nil {
 			return nil, err
 		}
@@ -1175,7 +1244,8 @@ func (q *Queries) ChannelHistoryPageWithOffset(ctx context.Context, arg ChannelH
 const channelMessageByLocal = `-- name: ChannelMessageByLocal :one
 SELECT channel_id, local_id, from_id, date, message, edit_date, deleted,
        random_id, grouped_id, file_id, sticker_document_id, reply_to_msg_id,
-       action_type, ttl_period, post_author, entities
+       action_type, ttl_period, post_author, entities,
+       fwd_from_id, fwd_date, fwd_channel_id, fwd_channel_post, fwd_post_author
 FROM channel_messages WHERE channel_id = ?1 AND local_id = ?2
   AND (expires_at IS NULL OR expires_at > sqlite_now_unix_micros());
 
@@ -1205,6 +1275,11 @@ type ChannelMessageByLocalRow struct {
 	TtlPeriod         int32
 	PostAuthor        *string
 	Entities          []byte
+	FwdFromID         *int64
+	FwdDate           pgtype.Timestamptz
+	FwdChannelID      *int64
+	FwdChannelPost    *int32
+	FwdPostAuthor     *string
 }
 
 func (q *Queries) ChannelMessageByLocal(ctx context.Context, arg ChannelMessageByLocalParams) (ChannelMessageByLocalRow, error) {
@@ -1227,6 +1302,11 @@ func (q *Queries) ChannelMessageByLocal(ctx context.Context, arg ChannelMessageB
 		&i.TtlPeriod,
 		&i.PostAuthor,
 		&i.Entities,
+		&i.FwdFromID,
+		&i.FwdDate,
+		&i.FwdChannelID,
+		&i.FwdChannelPost,
+		&i.FwdPostAuthor,
 	)
 	return i, err
 }
@@ -1234,7 +1314,8 @@ func (q *Queries) ChannelMessageByLocal(ctx context.Context, arg ChannelMessageB
 const channelMessageByRandomID = `-- name: ChannelMessageByRandomID :one
 SELECT channel_id, local_id, from_id, date, message, edit_date, deleted,
        random_id, grouped_id, file_id, sticker_document_id, reply_to_msg_id,
-       action_type, ttl_period, post_author, entities
+       action_type, ttl_period, post_author, entities,
+       fwd_from_id, fwd_date, fwd_channel_id, fwd_channel_post, fwd_post_author
 FROM channel_messages
 WHERE channel_id = ?1 AND random_id = ?2 AND random_id <> 0
   AND (expires_at IS NULL OR expires_at > sqlite_now_unix_micros());
@@ -1265,6 +1346,11 @@ type ChannelMessageByRandomIDRow struct {
 	TtlPeriod         int32
 	PostAuthor        *string
 	Entities          []byte
+	FwdFromID         *int64
+	FwdDate           pgtype.Timestamptz
+	FwdChannelID      *int64
+	FwdChannelPost    *int32
+	FwdPostAuthor     *string
 }
 
 func (q *Queries) ChannelMessageByRandomID(ctx context.Context, arg ChannelMessageByRandomIDParams) (ChannelMessageByRandomIDRow, error) {
@@ -1287,6 +1373,11 @@ func (q *Queries) ChannelMessageByRandomID(ctx context.Context, arg ChannelMessa
 		&i.TtlPeriod,
 		&i.PostAuthor,
 		&i.Entities,
+		&i.FwdFromID,
+		&i.FwdDate,
+		&i.FwdChannelID,
+		&i.FwdChannelPost,
+		&i.FwdPostAuthor,
 	)
 	return i, err
 }
@@ -1417,7 +1508,8 @@ func (q *Queries) ChannelMessageTombstonesForMember(ctx context.Context, arg Cha
 const channelMessagesByLocalIDs = `-- name: ChannelMessagesByLocalIDs :many
 SELECT channel_id, local_id, from_id, date, message, edit_date, deleted,
        random_id, grouped_id, file_id, sticker_document_id, reply_to_msg_id,
-       action_type, ttl_period, post_author, entities
+       action_type, ttl_period, post_author, entities,
+       fwd_from_id, fwd_date, fwd_channel_id, fwd_channel_post, fwd_post_author
 FROM channel_messages
 WHERE channel_id = ?1 AND local_id IN (SELECT value FROM json_each(CAST(?2 AS TEXT))) AND deleted = false
   AND (expires_at IS NULL OR expires_at > sqlite_now_unix_micros())
@@ -1450,6 +1542,11 @@ type ChannelMessagesByLocalIDsRow struct {
 	TtlPeriod         int32
 	PostAuthor        *string
 	Entities          []byte
+	FwdFromID         *int64
+	FwdDate           pgtype.Timestamptz
+	FwdChannelID      *int64
+	FwdChannelPost    *int32
+	FwdPostAuthor     *string
 }
 
 func (q *Queries) ChannelMessagesByLocalIDs(ctx context.Context, arg ChannelMessagesByLocalIDsParams) ([]ChannelMessagesByLocalIDsRow, error) {
@@ -1478,6 +1575,11 @@ func (q *Queries) ChannelMessagesByLocalIDs(ctx context.Context, arg ChannelMess
 			&i.TtlPeriod,
 			&i.PostAuthor,
 			&i.Entities,
+			&i.FwdFromID,
+			&i.FwdDate,
+			&i.FwdChannelID,
+			&i.FwdChannelPost,
+			&i.FwdPostAuthor,
 		); err != nil {
 			return nil, err
 		}
@@ -1492,7 +1594,8 @@ func (q *Queries) ChannelMessagesByLocalIDs(ctx context.Context, arg ChannelMess
 const channelMessagesForDelete = `-- name: ChannelMessagesForDelete :many
 SELECT channel_id, local_id, from_id, date, message, edit_date, deleted,
        random_id, grouped_id, file_id, sticker_document_id, reply_to_msg_id,
-       action_type, ttl_period, post_author, entities
+       action_type, ttl_period, post_author, entities,
+       fwd_from_id, fwd_date, fwd_channel_id, fwd_channel_post, fwd_post_author
 FROM channel_messages
 WHERE channel_id = CAST(?1 AS INTEGER)
   AND local_id IN (SELECT value FROM json_each(CAST(?2 AS TEXT)))
@@ -1522,6 +1625,11 @@ type ChannelMessagesForDeleteRow struct {
 	TtlPeriod         int32
 	PostAuthor        *string
 	Entities          []byte
+	FwdFromID         *int64
+	FwdDate           pgtype.Timestamptz
+	FwdChannelID      *int64
+	FwdChannelPost    *int32
+	FwdPostAuthor     *string
 }
 
 // ChannelMessagesForDelete locks requested rows in local-id order. Callers
@@ -1552,6 +1660,11 @@ func (q *Queries) ChannelMessagesForDelete(ctx context.Context, arg ChannelMessa
 			&i.TtlPeriod,
 			&i.PostAuthor,
 			&i.Entities,
+			&i.FwdFromID,
+			&i.FwdDate,
+			&i.FwdChannelID,
+			&i.FwdChannelPost,
+			&i.FwdPostAuthor,
 		); err != nil {
 			return nil, err
 		}
@@ -1567,7 +1680,8 @@ const channelMessagesForForward = `-- name: ChannelMessagesForForward :many
 SELECT cm.channel_id, cm.local_id, cm.from_id, cm.date, cm.message, cm.edit_date, cm.deleted,
        cm.random_id, cm.grouped_id, cm.file_id, cm.sticker_document_id, cm.reply_to_msg_id,
        cm.action_type, cm.ttl_period,
-       cm.post_author, cm.entities
+       cm.post_author, cm.entities,
+       cm.fwd_from_id, cm.fwd_date, cm.fwd_channel_id, cm.fwd_channel_post, cm.fwd_post_author
 FROM channel_messages cm
 WHERE cm.channel_id = CAST(?1 AS INTEGER)
   AND cm.local_id IN (SELECT value FROM json_each(CAST(?2 AS TEXT)))
@@ -1612,6 +1726,11 @@ type ChannelMessagesForForwardRow struct {
 	TtlPeriod         int32
 	PostAuthor        *string
 	Entities          []byte
+	FwdFromID         *int64
+	FwdDate           pgtype.Timestamptz
+	FwdChannelID      *int64
+	FwdChannelPost    *int32
+	FwdPostAuthor     *string
 }
 
 // ChannelMessagesForForward is the authoritative source read for a channel
@@ -1644,6 +1763,11 @@ func (q *Queries) ChannelMessagesForForward(ctx context.Context, arg ChannelMess
 			&i.TtlPeriod,
 			&i.PostAuthor,
 			&i.Entities,
+			&i.FwdFromID,
+			&i.FwdDate,
+			&i.FwdChannelID,
+			&i.FwdChannelPost,
+			&i.FwdPostAuthor,
 		); err != nil {
 			return nil, err
 		}
@@ -1659,7 +1783,8 @@ const channelMessagesForMember = `-- name: ChannelMessagesForMember :many
 SELECT cm.channel_id, cm.local_id, cm.from_id, cm.date, cm.message, cm.edit_date, cm.deleted,
        cm.random_id, cm.grouped_id, cm.file_id, cm.sticker_document_id, cm.reply_to_msg_id,
        cm.action_type, cm.ttl_period,
-       cm.post_author, cm.entities
+       cm.post_author, cm.entities,
+       cm.fwd_from_id, cm.fwd_date, cm.fwd_channel_id, cm.fwd_channel_post, cm.fwd_post_author
 FROM channel_messages cm
 JOIN channel_participants cp ON cp.channel_id = cm.channel_id AND cp.user_id = CAST(?1 AS INTEGER)
 JOIN users AS viewer ON viewer.id = cp.user_id AND viewer.deleted_at IS NULL
@@ -1702,6 +1827,11 @@ type ChannelMessagesForMemberRow struct {
 	TtlPeriod         int32
 	PostAuthor        *string
 	Entities          []byte
+	FwdFromID         *int64
+	FwdDate           pgtype.Timestamptz
+	FwdChannelID      *int64
+	FwdChannelPost    *int32
+	FwdPostAuthor     *string
 }
 
 // ChannelMessagesForMember returns only live posts visible to this member. The
@@ -1733,6 +1863,11 @@ func (q *Queries) ChannelMessagesForMember(ctx context.Context, arg ChannelMessa
 			&i.TtlPeriod,
 			&i.PostAuthor,
 			&i.Entities,
+			&i.FwdFromID,
+			&i.FwdDate,
+			&i.FwdChannelID,
+			&i.FwdChannelPost,
+			&i.FwdPostAuthor,
 		); err != nil {
 			return nil, err
 		}
@@ -1857,7 +1992,7 @@ WITH access AS (
            cm.reply_to_msg_id,
            cm.action_type,
            cm.ttl_period,
-           cm.entities
+           cm.entities, cm.fwd_from_id, cm.fwd_date, cm.fwd_channel_id, cm.fwd_channel_post, cm.fwd_post_author
     FROM page_ids
     JOIN channel_messages cm
       ON cm.channel_id = CAST(?2 AS INTEGER)
@@ -1884,7 +2019,12 @@ SELECT status.channel_exists,
        selected.reply_to_msg_id,
        selected.action_type,
        selected.ttl_period,
-       selected.entities
+       selected.entities,
+       selected.fwd_from_id,
+       selected.fwd_date,
+       selected.fwd_channel_id,
+       selected.fwd_channel_post,
+       selected.fwd_post_author
 FROM status
 LEFT JOIN selected ON true
 ORDER BY selected.local_id DESC;
@@ -1927,6 +2067,11 @@ type ChannelRepliesPageRow struct {
 	ActionType        *int16
 	TtlPeriod         *int32
 	Entities          []byte
+	FwdFromID         *int64
+	FwdDate           pgtype.Timestamptz
+	FwdChannelID      *int64
+	FwdChannelPost    *int32
+	FwdPostAuthor     *string
 }
 
 // ChannelRepliesPage reads a direct-reply page and its authorization snapshot
@@ -1973,6 +2118,11 @@ func (q *Queries) ChannelRepliesPage(ctx context.Context, arg ChannelRepliesPage
 			&i.ActionType,
 			&i.TtlPeriod,
 			&i.Entities,
+			&i.FwdFromID,
+			&i.FwdDate,
+			&i.FwdChannelID,
+			&i.FwdChannelPost,
+			&i.FwdPostAuthor,
 		); err != nil {
 			return nil, err
 		}
@@ -2653,9 +2803,15 @@ func (q *Queries) InsertChannelEvent(ctx context.Context, arg InsertChannelEvent
 const insertChannelMessage = `-- name: InsertChannelMessage :exec
 INSERT INTO channel_messages (
     channel_id, local_id, from_id, message, random_id, file_id,
-    sticker_document_id, reply_to_msg_id, post_author, entities
+    sticker_document_id, reply_to_msg_id, post_author, entities,
+    fwd_from_id, fwd_date, fwd_channel_id, fwd_channel_post, fwd_post_author, grouped_id
 )
-VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, CAST(NULLIF(CAST(?10 AS TEXT), '') AS TEXT));
+VALUES (
+    ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, CAST(NULLIF(CAST(?10 AS TEXT), '') AS TEXT),
+    CAST(?11 AS INTEGER), CAST(?12 AS INTEGER), CAST(?13 AS INTEGER),
+    CAST(?14 AS INTEGER), CAST(?15 AS TEXT),
+    CAST(?16 AS INTEGER)
+);
 
 `
 
@@ -2670,6 +2826,12 @@ type InsertChannelMessageParams struct {
 	ReplyToMsgID      *int32
 	PostAuthor        *string
 	Entities          string
+	FwdFromID         *int64
+	FwdDate           pgtype.Timestamptz
+	FwdChannelID      *int64
+	FwdChannelPost    *int32
+	FwdPostAuthor     *string
+	GroupedID         *int64
 }
 
 func (q *Queries) InsertChannelMessage(ctx context.Context, arg InsertChannelMessageParams) error {
@@ -2684,6 +2846,12 @@ func (q *Queries) InsertChannelMessage(ctx context.Context, arg InsertChannelMes
 		arg.ReplyToMsgID,
 		arg.PostAuthor,
 		arg.Entities,
+		arg.FwdFromID,
+		arg.FwdDate,
+		arg.FwdChannelID,
+		arg.FwdChannelPost,
+		arg.FwdPostAuthor,
+		arg.GroupedID,
 	)
 	return err
 }
@@ -2796,7 +2964,8 @@ const searchChannelPostsPage = `-- name: SearchChannelPostsPage :many
 SELECT post.channel_id, post.local_id, post.from_id, post.date, post.message,
        post.edit_date, post.deleted, post.random_id, post.grouped_id, post.file_id,
        post.sticker_document_id, post.reply_to_msg_id, post.action_type,
-       post.ttl_period, post.post_author, post.entities
+       post.ttl_period, post.post_author, post.entities,
+       post.fwd_from_id, post.fwd_date, post.fwd_channel_id, post.fwd_channel_post, post.fwd_post_author
 FROM channel_messages post
 JOIN channel_participants cp
   ON cp.channel_id = post.channel_id
@@ -2849,6 +3018,11 @@ type SearchChannelPostsPageRow struct {
 	TtlPeriod         int32
 	PostAuthor        *string
 	Entities          []byte
+	FwdFromID         *int64
+	FwdDate           pgtype.Timestamptz
+	FwdChannelID      *int64
+	FwdChannelPost    *int32
+	FwdPostAuthor     *string
 }
 
 // SearchChannelPostsPage is ChannelHistoryPage narrowed by a full-text match.
@@ -2887,6 +3061,11 @@ func (q *Queries) SearchChannelPostsPage(ctx context.Context, arg SearchChannelP
 			&i.TtlPeriod,
 			&i.PostAuthor,
 			&i.Entities,
+			&i.FwdFromID,
+			&i.FwdDate,
+			&i.FwdChannelID,
+			&i.FwdChannelPost,
+			&i.FwdPostAuthor,
 		); err != nil {
 			return nil, err
 		}
@@ -2902,7 +3081,8 @@ const searchFilteredChannelPostsPage = `-- name: SearchFilteredChannelPostsPage 
 SELECT post.channel_id, post.local_id, post.from_id, post.date, post.message,
        post.edit_date, post.deleted, post.random_id, post.grouped_id,
        post.file_id, post.sticker_document_id, post.reply_to_msg_id,
-       post.action_type, post.ttl_period, post.post_author, post.entities
+       post.action_type, post.ttl_period, post.post_author, post.entities,
+       post.fwd_from_id, post.fwd_date, post.fwd_channel_id, post.fwd_channel_post, post.fwd_post_author
 FROM channel_messages post
 WHERE post.channel_id = ?1
   AND post.deleted = false
@@ -2984,6 +3164,11 @@ type SearchFilteredChannelPostsPageRow struct {
 	TtlPeriod         int32
 	PostAuthor        *string
 	Entities          []byte
+	FwdFromID         *int64
+	FwdDate           pgtype.Timestamptz
+	FwdChannelID      *int64
+	FwdChannelPost    *int32
+	FwdPostAuthor     *string
 }
 
 func (q *Queries) SearchFilteredChannelPostsPage(ctx context.Context, arg SearchFilteredChannelPostsPageParams) ([]SearchFilteredChannelPostsPageRow, error) {
@@ -3019,6 +3204,11 @@ func (q *Queries) SearchFilteredChannelPostsPage(ctx context.Context, arg Search
 			&i.TtlPeriod,
 			&i.PostAuthor,
 			&i.Entities,
+			&i.FwdFromID,
+			&i.FwdDate,
+			&i.FwdChannelID,
+			&i.FwdChannelPost,
+			&i.FwdPostAuthor,
 		); err != nil {
 			return nil, err
 		}
@@ -3034,7 +3224,8 @@ const searchPinnedChannelPostForMember = `-- name: SearchPinnedChannelPostForMem
 SELECT post.channel_id, post.local_id, post.from_id, post.date, post.message,
        post.edit_date, post.deleted, post.random_id, post.grouped_id,
        post.file_id, post.sticker_document_id, post.reply_to_msg_id,
-       post.action_type, post.ttl_period, post.post_author, post.entities
+       post.action_type, post.ttl_period, post.post_author, post.entities,
+       post.fwd_from_id, post.fwd_date, post.fwd_channel_id, post.fwd_channel_post, post.fwd_post_author
 FROM channels c
 JOIN channel_participants participant
   ON participant.channel_id = c.id
@@ -3088,6 +3279,11 @@ type SearchPinnedChannelPostForMemberRow struct {
 	TtlPeriod         int32
 	PostAuthor        *string
 	Entities          []byte
+	FwdFromID         *int64
+	FwdDate           pgtype.Timestamptz
+	FwdChannelID      *int64
+	FwdChannelPost    *int32
+	FwdPostAuthor     *string
 }
 
 // SearchPinnedChannelPostForMember returns the active pinned post only while
@@ -3125,6 +3321,11 @@ func (q *Queries) SearchPinnedChannelPostForMember(ctx context.Context, arg Sear
 			&i.TtlPeriod,
 			&i.PostAuthor,
 			&i.Entities,
+			&i.FwdFromID,
+			&i.FwdDate,
+			&i.FwdChannelID,
+			&i.FwdChannelPost,
+			&i.FwdPostAuthor,
 		); err != nil {
 			return nil, err
 		}

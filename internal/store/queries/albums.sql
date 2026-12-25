@@ -175,7 +175,8 @@ SELECT sqlc.arg(channel_id)::bigint,
 -- name: ChannelMessagesByRandomIDs :many
 SELECT channel_id, local_id, from_id, date, message, edit_date, deleted,
        random_id, grouped_id, file_id, sticker_document_id, reply_to_msg_id,
-       action_type, ttl_period, post_author, entities
+       action_type, ttl_period, post_author, entities,
+       fwd_from_id, fwd_date, fwd_channel_id, fwd_channel_post, fwd_post_author
 FROM channel_messages
 WHERE channel_id = sqlc.arg(channel_id)::bigint
   AND random_id = ANY(sqlc.arg(random_ids)::bigint[])

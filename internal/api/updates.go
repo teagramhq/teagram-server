@@ -122,26 +122,33 @@ func messageToTLWithStickerCatalog(m store.Message, createUsers []int64, media *
 	} else if media, ok := files[m.FileID]; ok && m.FileID != 0 {
 		msg.SetMedia(media)
 	}
-	if m.FwdFromID != 0 || !m.FwdDate.IsZero() {
-		fwd := tg.MessageFwdHeader{
-			Date: int(m.FwdDate.Unix()),
-		}
-		if m.FwdChannelID != 0 {
-			// Channel source: FromID is the channel, not a user.
-			fwd.SetFromID(&tg.PeerChannel{ChannelID: m.FwdChannelID})
-			fwd.SetChannelPost(int(m.FwdChannelPost))
-			if m.FwdPostAuthor != nil {
-				fwd.SetPostAuthor(*m.FwdPostAuthor)
-			}
-		} else if m.FwdFromID != 0 {
-			fwd.SetFromID(&tg.PeerUser{UserID: m.FwdFromID})
-		}
+	if fwd, ok := fwdHeaderToTL(m.FwdFromID, m.FwdDate, m.FwdChannelID, m.FwdChannelPost, m.FwdPostAuthor); ok {
 		msg.SetFwdFrom(fwd)
 	}
 	if len(reactions) > 0 {
 		msg.SetReactions(reactionsToTL(reactions, m.OwnerID, m.PeerType == store.PeerTypeChat))
 	}
 	return msg
+}
+
+// fwdHeaderToTL is the forward header of a stored message or channel post, and
+// false when it is not a forward.
+func fwdHeaderToTL(fromID int64, date time.Time, channelID int64, channelPost int32, postAuthor *string) (tg.MessageFwdHeader, bool) {
+	if fromID == 0 && date.IsZero() {
+		return tg.MessageFwdHeader{}, false
+	}
+	fwd := tg.MessageFwdHeader{Date: int(date.Unix())}
+	if channelID != 0 {
+		// Channel source: FromID is the channel, not a user.
+		fwd.SetFromID(&tg.PeerChannel{ChannelID: channelID})
+		fwd.SetChannelPost(int(channelPost))
+		if postAuthor != nil {
+			fwd.SetPostAuthor(*postAuthor)
+		}
+	} else if fromID != 0 {
+		fwd.SetFromID(&tg.PeerUser{UserID: fromID})
+	}
+	return fwd, true
 }
 
 func (h *handlers) messageToTL(m store.Message, createUsers []int64, media *messageMedia, replyTexts map[int32]string, reactions []store.Reaction, dcIDs ...int) tg.MessageClass {
@@ -286,6 +293,9 @@ func channelMessageToTLWithStickerCatalog(m store.ChannelMessage, viewerID int64
 	}
 	if m.GroupedID != nil {
 		msg.SetGroupedID(*m.GroupedID)
+	}
+	if fwd, ok := fwdHeaderToTL(m.FwdFromID, m.FwdDate, m.FwdChannelID, m.FwdChannelPost, m.FwdPostAuthor); ok {
+		msg.SetFwdFrom(fwd)
 	}
 	if m.ReplyToMsgID > 0 {
 		hdr := new(tg.MessageReplyHeader)
@@ -1397,6 +1407,7 @@ func (h *handlers) buildChannelUpdates(ctx context.Context, channelID, viewerID 
 	}
 
 	peers := map[int64]bool{}
+	channelRefs := map[int64]bool{channelID: true}
 	for _, ev := range visibleEvents {
 		up, refs, upErr := h.channelEventToUpdate(ctx, channelID, viewerID, ev, msgs, files, broadcast)
 		if upErr != nil {
@@ -1417,6 +1428,10 @@ func (h *handlers) buildChannelUpdates(ctx context.Context, channelID, viewerID 
 		for _, id := range refs {
 			peers[id] = true
 		}
+		switch ev.Type {
+		case store.EventNewMessage, store.EventEdit:
+			addChannelForwardRefs(msgs[ev.LocalID], peers, channelRefs)
+		}
 	}
 	// When truncated, pts advertised is the last included event's pts, not
 	// the channel's current pts — that is the whole point of the bound.
@@ -1428,7 +1443,7 @@ func (h *handlers) buildChannelUpdates(ctx context.Context, channelID, viewerID 
 	if err != nil {
 		return channelBatch{}, err
 	}
-	b.chats, err = h.loadChannels(ctx, map[int64]bool{channelID: true}, viewerID)
+	b.chats, err = h.loadChannels(ctx, channelRefs, viewerID)
 	if err != nil {
 		return channelBatch{}, err
 	}

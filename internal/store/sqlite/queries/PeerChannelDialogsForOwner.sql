@@ -193,7 +193,12 @@ SELECT c.id AS channel_id,
        top.reply_to_msg_id AS top_reply_to_msg_id,
        coalesce(top.action_type, 0) AS top_action_type,
        coalesce(top.ttl_period, 0) AS top_ttl_period,
-       top.post_author AS top_post_author
+       top.post_author AS top_post_author,
+       top.fwd_from_id AS top_fwd_from_id,
+       top.fwd_date AS top_fwd_date,
+       top.fwd_channel_id AS top_fwd_channel_id,
+       top.fwd_channel_post AS top_fwd_channel_post,
+       top.fwd_post_author AS top_fwd_post_author
 FROM members AS p
 JOIN channels AS c ON c.id = p.channel_id
 JOIN channel_state ON channel_state.channel_id = c.id

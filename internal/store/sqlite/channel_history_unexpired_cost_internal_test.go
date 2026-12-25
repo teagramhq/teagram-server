@@ -172,8 +172,8 @@ func TestChannelHistoryUnexpiredPagesSkipExpiredBacklog(t *testing.T) {
 			}
 			var got []int64
 			for resultRows.Next() {
-				cols := make([]any, 16)
-				ptrs := make([]any, 16)
+				cols := make([]any, 21)
+				ptrs := make([]any, 21)
 				for i := range cols {
 					ptrs[i] = &cols[i]
 				}
