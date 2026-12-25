@@ -2,11 +2,14 @@ package mtproto
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -16,7 +19,9 @@ import (
 	"github.com/coder/websocket"
 	"github.com/gotd/td/bin"
 	"github.com/gotd/td/exchange"
+	"github.com/gotd/td/mt"
 	"github.com/gotd/td/proto/codec"
+	"github.com/gotd/td/tg"
 )
 
 // eventConn records the writes and write deadlines a Send makes.
@@ -266,4 +271,155 @@ func TestWebSocketWriteStartHookWaitsForFrameLock(t *testing.T) {
 		}
 		httpTransport.CloseIdleConnections()
 	})
+}
+
+// chunkGateConn pauses between the first chunk of a large message and the rest.
+type chunkGateConn struct {
+	net.Conn
+
+	armed         atomic.Bool
+	held, release chan struct{}
+}
+
+func (c *chunkGateConn) Write(p []byte) (int, error) {
+	n, err := c.Conn.Write(p)
+	// The library's write buffer comes from net/http and holds 4 KiB.
+	if len(p) == 4<<10 && p[0] == webSocketBinaryFrame && c.armed.CompareAndSwap(true, false) {
+		close(c.held)
+		<-c.release
+	}
+	return n, err
+}
+
+// A client cannot have a WebSocket reply until the last chunk of its frame is
+// written. A frame received between chunks is queued behind the reply.
+func TestFrameReadBetweenWebSocketReplyChunksIsQueued(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	clientPipe, serverPipe := net.Pipe()
+	socket := &chunkGateConn{Conn: serverPipe, held: make(chan struct{}), release: make(chan struct{})}
+	accepted := &webSocketAcceptedConn{Conn: socket}
+	listener := &oneConnListener{conns: make(chan net.Conn, 1), closed: make(chan struct{})}
+	listener.conns <- accepted
+	upgraded, stop := make(chan *websocket.Conn, 1), make(chan struct{})
+	httpServer := &http.Server{ReadHeaderTimeout: time.Minute, Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ws, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			t.Errorf("accept WebSocket: %v", err)
+		}
+		upgraded <- ws
+		<-stop
+	})}
+	httpServed := make(chan error, 1)
+	go func() { httpServed <- httpServer.Serve(listener) }()
+	httpTransport := &http.Transport{DialContext: func(context.Context, string, string) (net.Conn, error) {
+		return clientPipe, nil
+	}}
+	client, response, err := websocket.Dial(ctx, "ws://server", &websocket.DialOptions{HTTPClient: &http.Client{Transport: httpTransport}})
+	if err != nil {
+		t.Fatalf("dial WebSocket: %v", err)
+	}
+	if response.Body != nil {
+		t.Cleanup(func() {
+			if err := response.Body.Close(); err != nil && !isDisconnect(err) {
+				t.Logf("close upgrade response: %v", err)
+			}
+		})
+	}
+	client.SetReadLimit(-1)
+	ws := <-upgraded
+
+	const firstID, nextID, ackID = 1 << 32, 2 << 32, 3 << 32
+	key := ackTestKey()
+	keys := &logoutReadAheadAckStore{key: key}
+	keys.user.Store(7)
+	ran := make(chan int64, 1) // the user the next frame ran as
+	server := New(exchange.PrivateKey{}, 2, keys, HandlerFunc(func(c *Conn, req *Request) error {
+		if req.MsgID == nextID {
+			ran <- req.UserID
+			return c.SendResult(req, &tg.BoolTrue{})
+		}
+		socket.armed.Store(true)
+		return c.SendResult(req, &tg.DataJSON{Data: strings.Repeat("a", 8<<10)})
+	}), nil)
+
+	headerSent := make(chan error, 1)
+	go func() { headerSent <- client.Write(ctx, websocket.MessageBinary, codec.IntermediateClientStart[:]) }()
+	conn, err := server.detectCodec(websocket.NetConn(context.Background(), ws, websocket.MessageBinary))
+	if err != nil {
+		t.Fatalf("detect codec: %v", err)
+	}
+	if err := <-headerSent; err != nil {
+		t.Fatalf("send codec header: %v", err)
+	}
+	wire := webSocketDrainConn{Conn: conn, socket: ws, shutdown: server.shutdown, writes: &accepted.writes}
+	served := make(chan error, 1)
+	go func() {
+		served <- server.serveConnModeWithDiagnostics(ctx, ctx, wire, netip.Addr{}, nil, nil, true, server.handler, nil)
+	}()
+	clientDone := make(chan struct{})
+	go func() {
+		defer close(clientDone)
+		for {
+			if _, _, err := client.Read(ctx); err != nil {
+				return
+			}
+		}
+	}()
+	send := func(msgID int64, body bin.Encoder) {
+		t.Helper()
+		frame := ackTestFrame(t, key, msgID, body)
+		message := binary.LittleEndian.AppendUint32(nil, uint32(len(frame))) //nolint:gosec // small test frame
+		if err := client.Write(ctx, websocket.MessageBinary, append(message, frame...)); err != nil {
+			t.Fatalf("send frame: %v", err)
+		}
+	}
+
+	send(firstID, &tg.HelpGetConfigRequest{})
+	select {
+	case <-socket.held:
+	case <-ctx.Done():
+		t.Fatal("the reply was not written in chunks")
+	}
+	// Another connection unbinds the key; no eviction reaches this one.
+	keys.user.Store(0)
+	send(nextID, &tg.HelpGetConfigRequest{})
+	// The reader takes this only once it has stamped the frame above.
+	send(ackID, &mt.MsgsAck{MsgIDs: []int64{1}})
+	close(socket.release)
+
+	select {
+	case user := <-ran:
+		t.Errorf("queued frame ran as user %d, want a silent close", user)
+		if err := client.CloseNow(); err != nil && !isDisconnect(err) {
+			t.Logf("close client: %v", err)
+		}
+		if err := <-served; err != nil {
+			t.Logf("serve after the client left: %v", err)
+		}
+	case err := <-served:
+		if err != nil {
+			t.Errorf("serve = %v, want a silent close", err)
+		}
+		if len(ran) != 0 {
+			t.Error("queued frame ran")
+		}
+	}
+
+	<-clientDone
+	if err := client.CloseNow(); err != nil && !isDisconnect(err) {
+		t.Logf("close client: %v", err)
+	}
+	if err := ws.CloseNow(); err != nil && !isDisconnect(err) {
+		t.Logf("close server WebSocket: %v", err)
+	}
+	close(stop)
+	if err := httpServer.Close(); err != nil {
+		t.Errorf("close HTTP server: %v", err)
+	}
+	if err := <-httpServed; !errors.Is(err, http.ErrServerClosed) {
+		t.Errorf("serve = %v, want the server closed", err)
+	}
+	httpTransport.CloseIdleConnections()
 }

@@ -2,6 +2,7 @@ package mtproto
 
 import (
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -140,8 +141,11 @@ type webSocketAcceptedConn struct {
 	connectionID   string
 	openedAt       time.Time
 	upgradeResult  chan struct{}
-	// writes watches this server's messages reaching the socket.
-	writes writeHook
+	// writes watches this server's messages reaching the socket. messageLeft is
+	// what remains to be written of the current one, and is guarded by the
+	// WebSocket library's frame lock.
+	writes      writeHook
+	messageLeft int
 	// lifecycleCloseCauseSet distinguishes an explicit nil server-close cause
 	// from a socket closed by the peer.
 	lifecycleCloseCause    error
@@ -152,13 +156,37 @@ type webSocketAcceptedConn struct {
 // only kind this server's messages are sent as.
 const webSocketBinaryFrame = 0x82
 
-// Write runs beneath the WebSocket library's locks. Its control frames and the
-// upgrade response are not messages and leave the watch alone.
+// Write runs beneath the WebSocket library's locks. A large message reaches the
+// socket in several writes, and each runs the watch, so the last one stamps it.
+// The library's control frames and the upgrade response are not messages and
+// leave the watch alone.
 func (c *webSocketAcceptedConn) Write(p []byte) (int, error) {
-	if len(p) > 0 && p[0] == webSocketBinaryFrame {
+	if c.messageLeft <= 0 {
+		c.messageLeft = binaryFrameSize(p)
+	}
+	if c.messageLeft > 0 {
 		c.writes.run()
+		c.messageLeft -= len(p)
 	}
 	return c.Conn.Write(p)
+}
+
+// binaryFrameSize is the size on the wire of the unmasked binary frame that p
+// starts, or 0 if p starts none. p must hold the whole frame header.
+func binaryFrameSize(p []byte) int {
+	if len(p) < 2 || p[0] != webSocketBinaryFrame {
+		return 0
+	}
+	switch n := int(p[1]); {
+	case n < 126:
+		return 2 + n
+	case n == 126 && len(p) >= 4:
+		return 4 + int(binary.BigEndian.Uint16(p[2:]))
+	case n == 127 && len(p) >= 10:
+		return 10 + int(binary.BigEndian.Uint64(p[2:])) //nolint:gosec // this server's own messages
+	default:
+		return 0
+	}
 }
 
 func (c *webSocketAcceptedConn) Close() error {
