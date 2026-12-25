@@ -19,6 +19,8 @@ type ChatHistorySnapshot struct {
 	Participants  []Participant
 	Users         map[int64]User
 	EntitledUsers map[int64]bool
+	// ProfilePhotoIDs holds, for each user the viewer may see a photo of, its id.
+	ProfilePhotoIDs map[int64]int64
 }
 
 // SetChatHistorySnapshotHook installs the test-only pause between membership
@@ -39,8 +41,9 @@ func (s *Store) ChatHistoryForMemberSnapshot(ctx context.Context, viewerID, chat
 	for {
 		generation := s.userStatusGeneration()
 		snapshot := ChatHistorySnapshot{
-			Users:         map[int64]User{},
-			EntitledUsers: map[int64]bool{},
+			Users:           map[int64]User{},
+			EntitledUsers:   map[int64]bool{},
+			ProfilePhotoIDs: map[int64]int64{},
 		}
 		tx, err := s.beginTx(ctx, pgx.TxOptions{
 			IsoLevel:   pgx.RepeatableRead,
@@ -108,7 +111,7 @@ func (s *Store) ChatHistoryForMemberSnapshot(ctx context.Context, viewerID, chat
 		}
 		slices.Sort(userIDs)
 
-		userRows, err := qtx.UsersByID(ctx, userIDs)
+		userRows, err := qtx.UsersByIDForViewer(ctx, db.UsersByIDForViewerParams{Ids: userIDs, ViewerID: viewerID})
 		if err != nil {
 			return ChatHistorySnapshot{}, fmt.Errorf("select chat history users: %w", err)
 		}
@@ -129,7 +132,10 @@ func (s *Store) ChatHistoryForMemberSnapshot(ctx context.Context, viewerID, chat
 			continue
 		}
 		for _, row := range userRows {
-			snapshot.Users[row.ID] = s.userFromDB(db.UserByIDRow(row), statusSnapshot)
+			snapshot.Users[row.ID] = s.userFromDB(userRowFromViewerRow(row), statusSnapshot)
+			if row.PhotoFileID != nil {
+				snapshot.ProfilePhotoIDs[row.ID] = *row.PhotoFileID
+			}
 		}
 		entitledRows, err := qtx.EntitledUserIDs(ctx, db.EntitledUserIDsParams{
 			ViewerID: viewerID,

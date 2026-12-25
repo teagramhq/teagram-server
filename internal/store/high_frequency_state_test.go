@@ -1624,6 +1624,14 @@ func (querier *flushAfterUsersByIDQuerier) UsersByID(ctx context.Context, ids []
 	return rows, err
 }
 
+func (querier *flushAfterUsersByIDQuerier) UsersByIDForViewer(ctx context.Context, arg db.UsersByIDForViewerParams) ([]db.UsersByIDForViewerRow, error) {
+	rows, err := querier.Querier.UsersByIDForViewer(ctx, arg)
+	if err == nil {
+		querier.afterRead()
+	}
+	return rows, err
+}
+
 type flushAfterContactsWithUsersQuerier struct {
 	Querier
 

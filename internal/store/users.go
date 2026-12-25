@@ -333,16 +333,21 @@ func (s *Store) UsersByIDForViewer(ctx context.Context, ids []int64, viewerID in
 	users := make(map[int64]User, len(rows))
 	photos := make(map[int64]int64, len(rows))
 	for _, r := range rows {
-		users[r.ID] = s.userFromDB(db.UserByIDRow{
-			ID: r.ID, Phone: r.Phone, FirstName: r.FirstName, LastName: r.LastName,
-			CreatedAt: r.CreatedAt, IsOnline: r.IsOnline, LastSeenAt: r.LastSeenAt, DeletedAt: r.DeletedAt,
-			Username: r.Username, Kind: r.Kind, EmojiStatusDocumentID: r.EmojiStatusDocumentID,
-		}, statusSnapshot)
+		users[r.ID] = s.userFromDB(userRowFromViewerRow(r), statusSnapshot)
 		if r.PhotoFileID != nil {
 			photos[r.ID] = *r.PhotoFileID
 		}
 	}
 	return users, photos, nil
+}
+
+// userRowFromViewerRow drops the photo from a row, leaving the user columns.
+func userRowFromViewerRow(r db.UsersByIDForViewerRow) db.UserByIDRow {
+	return db.UserByIDRow{
+		ID: r.ID, Phone: r.Phone, FirstName: r.FirstName, LastName: r.LastName,
+		CreatedAt: r.CreatedAt, IsOnline: r.IsOnline, LastSeenAt: r.LastSeenAt, DeletedAt: r.DeletedAt,
+		Username: r.Username, Kind: r.Kind, EmojiStatusDocumentID: r.EmojiStatusDocumentID,
+	}
 }
 
 // EntitledUserIDs returns the subset of ids the viewer is entitled to see
