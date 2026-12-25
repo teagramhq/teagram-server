@@ -19,6 +19,7 @@ type peerFrameResult struct {
 	frame        *bin.Buffer
 	receivedAt   time.Time
 	ackAdmission *readAheadAckAdmission
+	changes      bodyChanges
 	err          error
 }
 
@@ -108,8 +109,9 @@ func (r *peerFrameReader) run() {
 				err := r.transport.Recv(context.Background(), frame)
 				receivedAt := time.Now()
 				var ackAdmission *readAheadAckAdmission
+				var changes bodyChanges
 				if err == nil && readAhead {
-					ackAdmission = r.conn.classifyReadAheadAcks(frame.Buf, r.conn.ackBinding.Load(), handlerAllowsInvokeWithReCaptcha(r.handler))
+					ackAdmission = r.conn.classifyReadAheadAcks(frame.Buf, r.conn.ackBinding.Load(), handlerAllowsInvokeWithReCaptcha(r.handler), &changes)
 					if ackAdmission.authBinding && ackAdmission.binding != nil {
 						// Only a definite miss can reject a bind early and unblock
 						// later receipts. A hit never authorizes dispatch.
@@ -130,7 +132,7 @@ func (r *peerFrameReader) run() {
 						}
 					}
 				}
-				result <- peerFrameResult{frame: frame, receivedAt: receivedAt, ackAdmission: ackAdmission, err: err}
+				result <- peerFrameResult{frame: frame, receivedAt: receivedAt, ackAdmission: ackAdmission, changes: changes, err: err}
 			}()
 		}
 		var output chan peerFrameResult
@@ -217,7 +219,7 @@ func (r *peerFrameReader) resumeHeldAcks(queue []peerFrameResult) bool {
 				hold = true
 				break
 			}
-			a = r.conn.classifyReadAheadAcks(frame.frame.Buf, binding, handlerAllowsInvokeWithReCaptcha(r.handler))
+			a = r.conn.classifyReadAheadAcks(frame.frame.Buf, binding, handlerAllowsInvokeWithReCaptcha(r.handler), &frame.changes)
 			frame.ackAdmission = a
 		}
 		if a.authBinding {

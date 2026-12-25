@@ -433,14 +433,16 @@ func (h *frameHold) updateLapseLocked() {
 }
 
 // holdFrameAcks returns the hold of an admitted frame, nil when nothing in it
-// can change the authorization. It classifies under writeMu so that no answer
+// can change the authorization. It judges them under writeMu so that no answer
 // falls between reading the answered requests and publishing the hold.
 func (c *Conn) holdFrameAcks(req *Request, allowReCaptcha bool, oldestMsgTime func() time.Time) *frameHold {
+	// Listing inflates, so it stays outside writeMu.
+	changes := listBodyChanges(req.Buf, req.MsgID, 0, allowReCaptcha)
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
 	hold := &frameHold{session: c.sessionID, oldestMsgTime: oldestMsgTime}
-	hold.kept = walkAuthorizationChanges(req.Buf, c.AuthKeyID(), req.MsgID, 0, allowReCaptcha, c.signUpClosed,
-		req.KeyKind, oldestMsgTime(), c.rpcReplay.answeredIn(c.authKey.IntID(), c.sessionID),
+	hold.kept = changes.judge(c.AuthKeyID(), req.KeyKind, c.signUpClosed, oldestMsgTime(),
+		c.rpcReplay.answeredIn(c.authKey.IntID(), c.sessionID),
 		func(change authorizationChange) { hold.pending = append(hold.pending, change) })
 	hold.updateLapseLocked()
 	if !hold.kept && len(hold.pending) == 0 {
@@ -519,8 +521,10 @@ func (c *Conn) signalAnswer() {
 }
 
 // Only the reader can release these receipts, in socket order. Keep the
-// binding even for non-content frames: they can switch sessions too.
-func (c *Conn) classifyReadAheadAcks(frame []byte, binding *readAheadAckBinding, allowReCaptcha bool) *readAheadAckAdmission {
+// binding even for non-content frames: they can switch sessions too. changes
+// keeps what the frame's body lists, so that classifying it again does not read
+// the body again.
+func (c *Conn) classifyReadAheadAcks(frame []byte, binding *readAheadAckBinding, allowReCaptcha bool, changes *bodyChanges) *readAheadAckAdmission {
 	if binding == nil {
 		return &readAheadAckAdmission{authBinding: true}
 	}
@@ -538,8 +542,11 @@ func (c *Conn) classifyReadAheadAcks(frame []byte, binding *readAheadAckBinding,
 	if err != nil {
 		return admission
 	}
-	if binds, newest := newestAuthorizationChange(body, binding.authorizationID, msg.MessageID, 0, allowReCaptcha,
-		c.signUpClosed, binding.keyKind, binding.oldestMsgTime(), binding.answered); binds {
+	if !changes.listed {
+		*changes = listBodyChanges(body, msg.MessageID, 0, allowReCaptcha)
+	}
+	if binds, newest := changes.newest(binding.authorizationID, binding.keyKind, c.signUpClosed,
+		binding.oldestMsgTime(), binding.answered); binds {
 		admission.authBinding, admission.lapses = true, newest
 		return admission
 	}

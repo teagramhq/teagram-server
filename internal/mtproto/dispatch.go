@@ -397,7 +397,22 @@ func declaredLayerFromBody(body *bin.Buffer) (int, bool) {
 	}
 }
 
-func bodyHasDeclaredLayer(body *bin.Buffer, depth int) bool {
+// inspectGZIPBudget is how much one look at a body ahead of dispatch may inflate
+// before it stops and keeps the safe answer. A gzip begun within it can still
+// run to the decoder's own 10 MiB limit.
+const inspectGZIPBudget = 10 << 20
+
+// inspectGZIP inflates the gzip that b holds and charges budget for it, whether
+// or not it decodes.
+func inspectGZIP(b *bin.Buffer, budget *int) (*bin.Buffer, error) {
+	var packed proto.GZIP
+	err := packed.Decode(b)
+	*budget -= len(packed.Data)
+	return &bin.Buffer{Buf: packed.Data}, err
+}
+
+// Like dispatch, this opens containers but nothing inside a gzip.
+func bodyHasDeclaredLayer(body *bin.Buffer, depth int, budget *int) bool {
 	if body == nil {
 		return false
 	}
@@ -413,18 +428,22 @@ func bodyHasDeclaredLayer(body *bin.Buffer, depth int) bool {
 	}
 	switch id {
 	case proto.GZIPTypeID:
-		var packed proto.GZIP
-		if err := packed.Decode(b); err != nil {
+		if *budget <= 0 {
+			return true
+		}
+		inflated, err := inspectGZIP(b, budget)
+		if err != nil {
 			return false
 		}
-		return bodyHasDeclaredLayer(&bin.Buffer{Buf: packed.Data}, depth+1)
+		_, hasLayer := declaredLayerFromBody(inflated)
+		return hasLayer
 	case proto.MessageContainerTypeID:
 		var container proto.MessageContainer
 		if err := container.Decode(b); err != nil {
 			return false
 		}
 		for _, message := range container.Messages {
-			if bodyHasDeclaredLayer(&bin.Buffer{Buf: message.Body}, depth+1) {
+			if bodyHasDeclaredLayer(&bin.Buffer{Buf: message.Body}, depth+1, budget) {
 				return true
 			}
 		}
@@ -449,8 +468,10 @@ func requestBodyHasDeclaredLayer(req *Request) bool {
 		return false
 	}
 	if id != proto.GZIPTypeID {
-		return bodyHasDeclaredLayer(body, 0)
+		budget := inspectGZIPBudget
+		return bodyHasDeclaredLayer(body, 0, &budget)
 	}
+	// Dispatch reuses what is inflated here, so it is not charged to a budget.
 	if req.gzipBody == nil {
 		var packed proto.GZIP
 		if err := packed.Decode(b); err != nil {
@@ -458,7 +479,8 @@ func requestBodyHasDeclaredLayer(req *Request) bool {
 		}
 		req.gzipBody = &bin.Buffer{Buf: packed.Data}
 	}
-	return bodyHasDeclaredLayer(req.gzipBody, 1)
+	_, hasLayer := declaredLayerFromBody(req.gzipBody)
+	return hasLayer
 }
 
 func requestBindsAuthorization(body *bin.Buffer, authorizationID int64, depth int) bool {
@@ -469,26 +491,11 @@ func requestBindsAuthorizationWithPolicy(body *bin.Buffer, authorizationID int64
 	return requestBindsAuthorizationAtMessage(body, authorizationID, 0, depth, allowReCaptcha, false, AuthKeyUnknown, time.Time{}, nil)
 }
 
-// keyKind is the kind of the key the frame was encrypted with; AuthKeyUnknown
-// counts every change. A msg_id older than oldest is refused unexecuted, so it
-// changes nothing; oldest is zero when msg_id time is not checked. So does one
-// in answered, or one waiting on a request that failed. With
-// signUpClosed the listener refuses every auth.signUp.
+// The arguments after allowReCaptcha are those of bodyChanges.judge.
 func requestBindsAuthorizationAtMessage(body *bin.Buffer, authorizationID, messageID int64, depth int, allowReCaptcha, signUpClosed bool, keyKind AuthKeyKind, oldest time.Time, answered *answeredRequests) bool {
-	binds, _ := newestAuthorizationChange(body, authorizationID, messageID, depth, allowReCaptcha, signUpClosed, keyKind, oldest, answered)
+	changes := listBodyChanges(body, messageID, depth, allowReCaptcha)
+	binds, _ := changes.newest(authorizationID, keyKind, signUpClosed, oldest, answered)
 	return binds
-}
-
-// newestAuthorizationChange also reports the newest msg_id among the changes,
-// 0 when there is none or body cannot be listed.
-func newestAuthorizationChange(body *bin.Buffer, authorizationID, messageID int64, depth int, allowReCaptcha, signUpClosed bool, keyKind AuthKeyKind, oldest time.Time, answered *answeredRequests) (bool, int64) {
-	found, newest := false, int64(0)
-	unlisted := walkAuthorizationChanges(body, authorizationID, messageID, depth, allowReCaptcha, signUpClosed, keyKind, oldest, answered,
-		func(change authorizationChange) { found, newest = true, max(newest, change.msgID) })
-	if unlisted {
-		return true, 0
-	}
-	return found, newest
 }
 
 // authorizationChange is one request that can change the authorization.
@@ -498,69 +505,142 @@ type authorizationChange struct {
 	running bool  // taken up by dispatch, so no longer bound by the msg_id window
 }
 
-// walkAuthorizationChanges visits every request in body that can change the
-// authorization. It reports whether it cannot list them all, because body nests
-// too deeply or does not decode.
-func walkAuthorizationChanges(body *bin.Buffer, authorizationID, messageID int64, depth int, allowReCaptcha, signUpClosed bool, keyKind AuthKeyKind, oldest time.Time, answered *answeredRequests, visit func(authorizationChange)) bool {
+// bodyChanges lists what in a body could change an authorization, whatever key
+// it is judged under and whenever. Listing inflates, judging does not, so a body
+// is listed once and judged as often as the answer can differ.
+type bodyChanges struct {
+	listed bool
+	// unlisted reports that not all could be listed: the body nests too deeply,
+	// does not decode as a container or inflates past the budget.
+	unlisted bool
+	requests []listedRequest
+}
+
+type listedRequest struct {
+	msgID     int64
+	after     int64  // the invokeAfterMsg dependency, 0 when there is none
+	method    uint32 // 0 when the request does not decode
+	resetHash *int64 // account.resetAuthorization's target, nil when unreadable
+}
+
+func listBodyChanges(body *bin.Buffer, messageID int64, depth int, allowReCaptcha bool) bodyChanges {
+	changes := bodyChanges{listed: true}
+	budget := inspectGZIPBudget
+	changes.add(body, messageID, depth, allowReCaptcha, &budget)
+	return changes
+}
+
+// add lists body, sent as message messageID. Like dispatch, it opens containers
+// but nothing inside a gzip.
+func (c *bodyChanges) add(body *bin.Buffer, messageID int64, depth int, allowReCaptcha bool, budget *int) {
 	if body == nil {
-		return false
+		return
 	}
 	b := &bin.Buffer{Buf: body.Buf}
 	id, err := b.PeekID()
 	if err != nil {
-		return false
+		return
 	}
 	if depth >= 4 && (id == proto.GZIPTypeID || id == proto.MessageContainerTypeID) {
 		// Dispatch still unwraps containers at this depth. Hold later ACKs
 		// because a deeper request may revoke or replace this authorization.
-		return true
+		c.unlisted = true
+		return
 	}
-	// Dispatch refuses such a message, whatever it holds, without running it.
-	refused := (!oldest.IsZero() && msgIDTime(messageID).Before(oldest)) || answered.contains(messageID)
 	switch id {
-	case proto.GZIPTypeID:
-		var packed proto.GZIP
-		if err := packed.Decode(b); err != nil {
-			return !refused
-		}
-		return walkAuthorizationChanges(&bin.Buffer{Buf: packed.Data}, authorizationID, messageID, depth+1, allowReCaptcha, signUpClosed, keyKind, oldest, answered, visit)
 	case proto.MessageContainerTypeID:
 		var container proto.MessageContainer
 		if err := container.Decode(b); err != nil {
 			// A container's own msg_id is not checked before it is decoded.
-			return true
+			c.unlisted = true
+			return
 		}
-		unlisted := false
 		for _, message := range container.Messages {
-			if walkAuthorizationChanges(&bin.Buffer{Buf: message.Body}, authorizationID, message.ID, depth+1, allowReCaptcha, signUpClosed, keyKind, oldest, answered, visit) {
-				unlisted = true
-			}
+			c.add(&bin.Buffer{Buf: message.Body}, message.ID, depth+1, allowReCaptcha, budget)
 		}
-		return unlisted
-	default:
-		var alwaysRefused bool
-		var after int64
-		id, after, alwaysRefused, err = enclosedInvokeMethodID(b, id, allowReCaptcha, messageID, answered)
-		if alwaysRefused || refused {
-			return false
+		return
+	case proto.GZIPTypeID:
+		if *budget <= 0 {
+			c.unlisted = true
+			return
 		}
-		if err != nil {
-			return true
+		if b, err = inspectGZIP(b, budget); err != nil {
+			c.requests = append(c.requests, listedRequest{msgID: messageID})
+			return
 		}
-		if methodChangesAuthorization(id, b, authorizationID, keyKind, signUpClosed) {
-			visit(authorizationChange{msgID: messageID, after: after})
+		if id, err = b.PeekID(); err != nil {
+			return
 		}
-		return false
 	}
+	id, after, alwaysRefused, err := enclosedInvokeMethodID(b, id, allowReCaptcha, messageID, nil)
+	if alwaysRefused {
+		return
+	}
+	request := listedRequest{msgID: messageID, after: after, method: id}
+	switch {
+	case err != nil:
+		request.method = 0
+	case id == tg.AccountResetAuthorizationRequestTypeID:
+		var reset tg.AccountResetAuthorizationRequest
+		if reset.Decode(b) == nil {
+			request.resetHash = &reset.Hash
+		}
+	case id == tg.AuthBindTempAuthKeyRequestTypeID,
+		id == tg.AuthCheckPasswordRequestTypeID,
+		id == tg.AuthLogOutRequestTypeID,
+		id == tg.AuthSignInRequestTypeID,
+		id == tg.AuthSignUpRequestTypeID:
+	default:
+		return
+	}
+	c.requests = append(c.requests, request)
 }
 
-func methodChangesAuthorization(id uint32, body *bin.Buffer, authorizationID int64, keyKind AuthKeyKind, signUpClosed bool) bool {
+// judge visits every listed request that can change the authorization, and
+// reports whether there may be more than it can visit. keyKind is the kind of
+// the key the frame was encrypted with; AuthKeyUnknown counts every change. A
+// msg_id older than oldest is refused unexecuted, so it changes nothing; oldest
+// is zero when msg_id time is not checked. So does one in answered, or one
+// waiting on a request that failed. With signUpClosed the listener refuses every
+// auth.signUp.
+func (c *bodyChanges) judge(authorizationID int64, keyKind AuthKeyKind, signUpClosed bool, oldest time.Time, answered *answeredRequests, visit func(authorizationChange)) bool {
+	unlisted := c.unlisted
+	for _, request := range c.requests {
+		// Dispatch refuses such a message, whatever it holds, without running it.
+		if (!oldest.IsZero() && msgIDTime(request.msgID).Before(oldest)) ||
+			answered.contains(request.msgID) || answered.failed(request.after) {
+			continue
+		}
+		switch {
+		case request.method == 0:
+			unlisted = true
+		case request.changesAuthorization(authorizationID, keyKind, signUpClosed):
+			visit(authorizationChange{msgID: request.msgID, after: request.after})
+		}
+	}
+	return unlisted
+}
+
+// newest reports whether anything listed can still change the authorization,
+// and the newest msg_id among those changes: 0 when there is none or they cannot
+// all be listed.
+func (c *bodyChanges) newest(authorizationID int64, keyKind AuthKeyKind, signUpClosed bool, oldest time.Time, answered *answeredRequests) (bool, int64) {
+	found, newest := false, int64(0)
+	unlisted := c.judge(authorizationID, keyKind, signUpClosed, oldest, answered,
+		func(change authorizationChange) { found, newest = true, max(newest, change.msgID) })
+	if unlisted {
+		return true, 0
+	}
+	return found, newest
+}
+
+func (r listedRequest) changesAuthorization(authorizationID int64, keyKind AuthKeyKind, signUpClosed bool) bool {
 	// An unbound temporary key can bind and nothing else here. Every other
 	// kind of key is refused a bind.
 	if keyKind == AuthKeyTemporaryUnbound {
-		return id == tg.AuthBindTempAuthKeyRequestTypeID
+		return r.method == tg.AuthBindTempAuthKeyRequestTypeID
 	}
-	switch id {
+	switch r.method {
 	case tg.AuthBindTempAuthKeyRequestTypeID:
 		return keyKind == AuthKeyUnknown
 	case tg.AuthCheckPasswordRequestTypeID,
@@ -570,11 +650,7 @@ func methodChangesAuthorization(id uint32, body *bin.Buffer, authorizationID int
 	case tg.AuthSignUpRequestTypeID:
 		return !signUpClosed
 	case tg.AccountResetAuthorizationRequestTypeID:
-		var reset tg.AccountResetAuthorizationRequest
-		if err := reset.Decode(body); err != nil {
-			return true
-		}
-		return reset.Hash == authorizationID
+		return r.resetHash == nil || *r.resetHash == authorizationID
 	default:
 		return false
 	}
