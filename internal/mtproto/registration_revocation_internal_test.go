@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gotd/td/bin"
 	"github.com/gotd/td/crypto"
 	"github.com/gotd/td/exchange"
 	"github.com/gotd/td/mt"
@@ -37,49 +38,51 @@ func (s *revokedAfterFirstLookupKeyStore) Touch(context.Context, [8]byte) error 
 
 func TestSocketRevokedBeforeRegistrationIsNotRegistered(t *testing.T) {
 	t.Parallel()
+	onBothDispatchPaths(t, func(t *testing.T, request bin.Encoder, wrap func(Handler) Handler) {
+		t.Helper()
+		key := authorizationRebindTestKey()
+		store := &revokedAfterFirstLookupKeyStore{key: key}
+		var handled atomic.Int32
+		handler := wrap(UnpackInvoke(HandlerFunc(func(c *Conn, req *Request) error {
+			handled.Add(1)
+			return c.SendResult(req, &tg.BoolTrue{})
+		})))
+		server := New(exchange.PrivateKey{}, 2, store, handler, nil)
+		server.clock = &advancingAuthorizationClock{nanos: atomic.Int64{}}
+		recorder := &statusRecorder{}
+		server.OnStatusChange(recorder.record)
 
-	key := authorizationRebindTestKey()
-	store := &revokedAfterFirstLookupKeyStore{key: key}
-	var handled atomic.Int32
-	handler := UnpackInvoke(HandlerFunc(func(c *Conn, req *Request) error {
-		handled.Add(1)
-		return c.SendResult(req, &tg.BoolTrue{})
-	}))
-	server := New(exchange.PrivateKey{}, 2, store, handler, nil)
-	server.clock = &advancingAuthorizationClock{nanos: atomic.Int64{}}
-	recorder := &statusRecorder{}
-	server.OnStatusChange(recorder.record)
-
-	frames := [][]byte{
-		authorizationFrame(t, key, 42, 1<<32, &tg.HelpGetConfigRequest{}),
-		authorizationFrame(t, key, 42, 2<<32, &mt.PingRequest{PingID: 2}),
-	}
-	conn := newRegistrationTestFrameConn(frames...)
-	err := server.serveConn(context.Background(), conn, netip.MustParseAddr("203.0.113.7"), nil)
-	if err != nil {
-		t.Fatalf("serveConn error = %v, want clean refusal", err)
-	}
-	if conn.i != 1 {
-		t.Errorf("socket read %d frames, want only the refused first frame", conn.i)
-	}
-	if got := handled.Load(); got != 0 {
-		t.Errorf("handler calls = %d, want none for a key revoked before registration", got)
-	}
-	if got := conn.sentCount(); got != 0 {
-		t.Errorf("writes for refused frame = %d, want none", got)
-	}
-	if !conn.closed.Load() {
-		t.Error("socket stayed open after registration refusal")
-	}
-	if got := len(server.Registry().Conns(7)); got != 0 {
-		t.Errorf("registered sockets after refusal = %d, want none", got)
-	}
-	if got := registrationWatchCount(server); got != 0 {
-		t.Errorf("registration watches after refusal = %d, want none", got)
-	}
-	if got := recorder.snapshot(); len(got) != 0 {
-		t.Errorf("presence changes after refusal = %v, want none", got)
-	}
+		frames := [][]byte{
+			authorizationFrame(t, key, 42, 1<<32, request),
+			authorizationFrame(t, key, 42, 2<<32, &mt.PingRequest{PingID: 2}),
+		}
+		conn := newRegistrationTestFrameConn(frames...)
+		err := server.serveConn(context.Background(), conn, netip.MustParseAddr("203.0.113.7"), nil)
+		if err != nil {
+			t.Fatalf("serveConn error = %v, want clean refusal", err)
+		}
+		if conn.i != 1 {
+			t.Errorf("socket read %d frames, want only the refused first frame", conn.i)
+		}
+		if got := handled.Load(); got != 0 {
+			t.Errorf("handler calls = %d, want none for a key revoked before registration", got)
+		}
+		if got := conn.sentCount(); got != 0 {
+			t.Errorf("writes for refused frame = %d, want none", got)
+		}
+		if !conn.closed.Load() {
+			t.Error("socket stayed open after registration refusal")
+		}
+		if got := len(server.Registry().Conns(7)); got != 0 {
+			t.Errorf("registered sockets after refusal = %d, want none", got)
+		}
+		if got := registrationWatchCount(server); got != 0 {
+			t.Errorf("registration watches after refusal = %d, want none", got)
+		}
+		if got := recorder.snapshot(); len(got) != 0 {
+			t.Errorf("presence changes after refusal = %v, want none", got)
+		}
+	})
 }
 
 // evictedDuringReadKeyStore reads its key as still bound, and the eviction for
@@ -106,50 +109,52 @@ func (s *evictedDuringReadKeyStore) Touch(context.Context, [8]byte) error { retu
 
 func TestSocketEvictedBeforeRegistrationIsNotRegistered(t *testing.T) {
 	t.Parallel()
+	onBothDispatchPaths(t, func(t *testing.T, request bin.Encoder, wrap func(Handler) Handler) {
+		t.Helper()
+		key := authorizationRebindTestKey()
+		store := &evictedDuringReadKeyStore{key: key, evictedKeyID: key.IntID()}
+		var handled atomic.Int32
+		handler := wrap(UnpackInvoke(HandlerFunc(func(c *Conn, req *Request) error {
+			handled.Add(1)
+			return c.SendResult(req, &tg.BoolTrue{})
+		})))
+		server := New(exchange.PrivateKey{}, 2, store, handler, nil)
+		store.server = server
+		server.clock = &advancingAuthorizationClock{nanos: atomic.Int64{}}
 
-	key := authorizationRebindTestKey()
-	store := &evictedDuringReadKeyStore{key: key, evictedKeyID: key.IntID()}
-	var handled atomic.Int32
-	handler := UnpackInvoke(HandlerFunc(func(c *Conn, req *Request) error {
-		handled.Add(1)
-		return c.SendResult(req, &tg.BoolTrue{})
-	}))
-	server := New(exchange.PrivateKey{}, 2, store, handler, nil)
-	store.server = server
-	server.clock = &advancingAuthorizationClock{nanos: atomic.Int64{}}
-
-	frames := [][]byte{
-		authorizationFrame(t, key, 42, 1<<32, &tg.HelpGetConfigRequest{}),
-		authorizationFrame(t, key, 42, 2<<32, &mt.PingRequest{PingID: 2}),
-	}
-	conn := newRegistrationTestFrameConn(frames...)
-	recorder := &statusRecorder{}
-	server.OnStatusChange(recorder.record)
-	err := server.serveConn(context.Background(), conn, netip.MustParseAddr("203.0.113.7"), nil)
-	if err != nil {
-		t.Fatalf("serveConn error = %v, want nil: the refused socket closes after its first frame", err)
-	}
-	if conn.i != 1 {
-		t.Fatalf("socket read %d frames, want 1: it was registered although its key was evicted before registration", conn.i)
-	}
-	if got := handled.Load(); got != 0 {
-		t.Errorf("handler calls = %d, want none for an evicted key", got)
-	}
-	if got := conn.sentCount(); got != 0 {
-		t.Errorf("writes for refused frame = %d, want none", got)
-	}
-	if !conn.closed.Load() {
-		t.Error("socket stayed open after registration refusal")
-	}
-	if got := len(server.Registry().Conns(7)); got != 0 {
-		t.Errorf("registered sockets after refusal = %d, want none", got)
-	}
-	if got := registrationWatchCount(server); got != 0 {
-		t.Errorf("registration watches after refusal = %d, want none", got)
-	}
-	if got := recorder.snapshot(); len(got) != 0 {
-		t.Errorf("presence changes after refusal = %v, want none", got)
-	}
+		frames := [][]byte{
+			authorizationFrame(t, key, 42, 1<<32, request),
+			authorizationFrame(t, key, 42, 2<<32, &mt.PingRequest{PingID: 2}),
+		}
+		conn := newRegistrationTestFrameConn(frames...)
+		recorder := &statusRecorder{}
+		server.OnStatusChange(recorder.record)
+		err := server.serveConn(context.Background(), conn, netip.MustParseAddr("203.0.113.7"), nil)
+		if err != nil {
+			t.Fatalf("serveConn error = %v, want nil: the refused socket closes after its first frame", err)
+		}
+		if conn.i != 1 {
+			t.Fatalf("socket read %d frames, want 1: it was registered although its key was evicted before registration", conn.i)
+		}
+		if got := handled.Load(); got != 0 {
+			t.Errorf("handler calls = %d, want none for an evicted key", got)
+		}
+		if got := conn.sentCount(); got != 0 {
+			t.Errorf("writes for refused frame = %d, want none", got)
+		}
+		if !conn.closed.Load() {
+			t.Error("socket stayed open after registration refusal")
+		}
+		if got := len(server.Registry().Conns(7)); got != 0 {
+			t.Errorf("registered sockets after refusal = %d, want none", got)
+		}
+		if got := registrationWatchCount(server); got != 0 {
+			t.Errorf("registration watches after refusal = %d, want none", got)
+		}
+		if got := recorder.snapshot(); len(got) != 0 {
+			t.Errorf("presence changes after refusal = %v, want none", got)
+		}
+	})
 }
 
 // TestSocketEvictedForAnotherKeyIsRegistered covers a logout of a different

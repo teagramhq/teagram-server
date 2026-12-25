@@ -525,6 +525,47 @@ func checkReceiptLookupLog(t *testing.T, sink *serverErrorLogSink, want bool) {
 	}
 }
 
+// lateReceiptStore answers only once the lookup's deadline has passed, and
+// reports no error.
+type lateReceiptStore struct {
+	*logoutReadAheadAckStore
+}
+
+func (s lateReceiptStore) Resolve(ctx context.Context, _ [8]byte, _ time.Duration) (AuthKeyResolution, bool, error) {
+	<-ctx.Done()
+	return NewPermanentAuthKeyResolution(s.key, 0, false, PendingLogin{}), true, nil
+}
+
+func TestLateReceiptLookupWarns(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		key := ackTestKey()
+		wire := newRegistrationTestFrameConn()
+		store := lateReceiptStore{&logoutReadAheadAckStore{key: key}}
+		sink := &serverErrorLogSink{}
+		server := New(exchange.PrivateKey{}, 2, store, nil, slog.New(sink))
+		c := NewTestConn(wire, key)
+		c.SetLog(server.log)
+		c.setSession(42)
+		c.admitAckBinding(server)
+		const queuedID = 1 << 32
+		reader := peerFrameReader{conn: c}
+		reader.resumeHeldAcks([]peerFrameResult{readAheadTestFrame(c, ackTestFrame(t, key, queuedID, &tg.HelpGetConfigRequest{}))})
+		time.Sleep(ackDelay + c.writeTimeout)
+		synctest.Wait()
+		if hasAckMessageID(t, wire, key, queuedID) {
+			t.Error("acknowledged a frame after a late lookup")
+		}
+		var warned bool
+		for _, record := range sink.snapshot() {
+			warned = warned || record.level == slog.LevelWarn && strings.Contains(record.message, "auth key lookup failed")
+		}
+		if !warned {
+			t.Errorf("no warning for a lookup past its deadline: %v", sink.snapshot())
+		}
+	})
+}
+
 func TestOrdinaryAckDoesNotWaitForReceiptLookup(t *testing.T) {
 	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {

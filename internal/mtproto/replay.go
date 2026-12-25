@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"slices"
 	"sync/atomic"
 	"time"
@@ -39,10 +40,11 @@ const (
 	rpcReplayMaxSources = 32
 )
 
-// The two lines for a content request dropped over who it first ran for.
+// The lines for a content request dropped over who it first ran for.
 const (
 	otherAuthorizationMessage = "skipped request that already ran under another authorization"
 	otherUserResultMessage    = "skipped resend of a result produced for another user"
+	forgottenRequestMessage   = "skipped request too old to tell whether it ran under another authorization"
 )
 
 // badMsgIDTooLow is the bad_msg_notification code for an old msg_id or an
@@ -476,9 +478,9 @@ func droppedRequestLogAttrs(req *Request) []any {
 
 // logDroppedRequest says why req gets no rpc_result. A client repeats a msg_id
 // at will, so the line is sampled.
-func (c *Conn) logDroppedRequest(sampler *logSampler, message string, req *Request) {
+func (c *Conn) logDroppedRequest(sampler *logSampler, level slog.Level, message string, req *Request) {
 	if suppressed, ok := sampler.allow(c.clock.Now(), preAuthLogInterval); ok {
-		c.log.Info(message, append(droppedRequestLogAttrs(req), "suppressed", suppressed)...)
+		c.log.Log(req.Ctx, level, message, append(droppedRequestLogAttrs(req), "suppressed", suppressed)...)
 	}
 }
 
@@ -490,6 +492,9 @@ func (c *Conn) flushDroppedRequestLogs() {
 	}
 	if suppressed, ok := c.otherUserResultLog.flush(now); ok {
 		c.log.Info(otherUserResultMessage, "suppressed", suppressed)
+	}
+	if suppressed, ok := c.forgottenRequestLog.flush(now); ok {
+		c.log.Warn(forgottenRequestMessage, "suppressed", suppressed)
 	}
 }
 
@@ -512,15 +517,20 @@ func (c *Conn) admitContentRPC(req *Request) (bool, error) {
 	layer, known := c.DeclaredLayer()
 	legacyLayer := layercompat.NeedsLegacyConstructors(layer, known)
 	verdict, result := c.rpcReplay.begin(requestCipherKeyID(req), req.SessionID, req.MsgID, legacyLayer)
-	sameOwner := c.rpcOwners.claim(
-		rpcMessage{scope: rpcScope{authKey: requestCipherKeyID(req), session: req.SessionID}, msgID: req.MsgID},
-		rpcOwner{userID: req.UserID, authKeyID: requestAuthKeyID(req)},
-	)
+	message := rpcMessage{scope: rpcScope{authKey: requestCipherKeyID(req), session: req.SessionID}, msgID: req.MsgID}
+	_, taken := c.rpcOwners.owners[message]
+	sameOwner := c.rpcOwners.claim(message, rpcOwner{userID: req.UserID, authKeyID: requestAuthKeyID(req)})
 	switch verdict {
 	case rpcReplayExecute:
 		c.writeMu.Unlock()
-		if !sameOwner {
-			c.logDroppedRequest(&c.otherAuthorizationLog, otherAuthorizationMessage, req)
+		switch {
+		case sameOwner:
+		case taken:
+			c.logDroppedRequest(&c.otherAuthorizationLog, slog.LevelInfo, otherAuthorizationMessage, req)
+		default:
+			// Refused by what the ledger forgot, so it may never have run and
+			// its client gets no answer.
+			c.logDroppedRequest(&c.forgottenRequestLog, slog.LevelWarn, forgottenRequestMessage, req)
 		}
 		return sameOwner, nil
 	case rpcReplayDrop:
@@ -529,7 +539,7 @@ func (c *Conn) admitContentRPC(req *Request) (bool, error) {
 	case rpcReplayAnswer:
 		if !result.answers(req.UserID) {
 			c.writeMu.Unlock()
-			c.logDroppedRequest(&c.otherUserResultLog, otherUserResultMessage, req)
+			c.logDroppedRequest(&c.otherUserResultLog, slog.LevelInfo, otherUserResultMessage, req)
 			return false, nil
 		}
 		c.answeredLocked(req.MsgID)

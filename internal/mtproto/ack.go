@@ -272,9 +272,11 @@ func (c *Conn) flushAcks() {
 	// claim any of them or replace the binding while the store is reading.
 	checkCtx, stop := context.WithTimeout(ctx, c.writeTimeout)
 	current, found, err := resolveAuthKey(checkCtx, binding.keys, binding.key.ID, binding.pendingLifetime)
+	// A store can come back past the deadline and report no error.
+	lookupErr := cmp.Or(err, checkCtx.Err())
 	var failed string
 	switch {
-	case err != nil || checkCtx.Err() != nil:
+	case lookupErr != nil:
 		failed = "auth key lookup failed"
 	case !found:
 		failed = "auth key missing"
@@ -282,8 +284,8 @@ func (c *Conn) flushAcks() {
 		failed = "auth key changed"
 	}
 	stop()
-	if err != nil && ctx.Err() == nil {
-		c.log.Warn("read-ahead ACK auth key lookup failed", "error", safeRPCErrorName(err))
+	if lookupErr != nil && ctx.Err() == nil {
+		c.log.Warn("read-ahead ACK auth key lookup failed", "error", safeRPCErrorName(lookupErr))
 	}
 	suppressed := func(reason string) {
 		c.log.Debug("suppressed read-ahead ACK", "reason", reason,

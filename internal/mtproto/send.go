@@ -293,9 +293,10 @@ type Conn struct {
 	// rpcOwners is guarded by writeMu and never reset.
 	rpcOwners rpcOwnerLedger
 	// Each replay rejection line has its own sampler, so a flood of one cannot
-	// hide the other.
+	// hide another.
 	otherAuthorizationLog logSampler
 	otherUserResultLog    logSampler
+	forgottenRequestLog   logSampler
 }
 
 func (c *Conn) setDeclaredLayer(layer int) {

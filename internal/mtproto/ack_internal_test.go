@@ -955,6 +955,7 @@ func TestQueuedFrameReceiptAndDispatch(t *testing.T) {
 		revoke
 		logout
 		rebind
+		unbind
 	)
 	for _, tt := range []struct {
 		name        string
@@ -967,6 +968,8 @@ func TestQueuedFrameReceiptAndDispatch(t *testing.T) {
 		{name: "logged out before flush", user: 7, change: logout, beforeFlush: true},
 		{name: "logged out after receipt", user: 7, change: logout},
 		{name: "reassigned after receipt", user: 7, change: rebind},
+		{name: "unbound before flush", user: 7, change: unbind, beforeFlush: true},
+		{name: "unbound after receipt", user: 7, change: unbind},
 		{name: "signed in", user: 7},
 		{name: "unbound"},
 	} {
@@ -1019,6 +1022,11 @@ func TestQueuedFrameReceiptAndDispatch(t *testing.T) {
 					t.Errorf("before flush: read %d frames, handled %v, registered %d", frames.i, handled, server.Registry().TotalConns())
 				}
 				change := func() {
+					// An unbind with no logOut, as a staged password login does.
+					if tt.change == unbind {
+						store.user.Store(0)
+						return
+					}
 					other := newRegistrationTestFrameConn(authorizationFrame(t, key, 43, revokeID, &tg.AuthLogOutRequest{}))
 					if err := server.serveConn(ctx, other, netip.Addr{}, nil); !errors.Is(err, io.EOF) {
 						t.Errorf("second connection: %v", err)

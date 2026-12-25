@@ -1064,55 +1064,73 @@ func TestSessionCreatedWriteFailureRemovesAdmittedSocket(t *testing.T) {
 	}
 }
 
+// onBothDispatchPaths runs a refusal case with the refused request answered on
+// the serve loop and, marked concurrent, off it.
+func onBothDispatchPaths(t *testing.T, run func(t *testing.T, request bin.Encoder, wrap func(Handler) Handler)) {
+	t.Helper()
+	t.Run("serve loop", func(t *testing.T) {
+		t.Parallel()
+		run(t, &tg.HelpGetConfigRequest{}, func(h Handler) Handler { return h })
+	})
+	t.Run("concurrent", func(t *testing.T) {
+		t.Parallel()
+		run(t, &tg.MessagesGetSearchCountersRequest{Peer: &tg.InputPeerEmpty{}}, func(h Handler) Handler {
+			return ConcurrentRPCs(h, tg.MessagesGetSearchCountersRequestTypeID)
+		})
+	})
+}
+
 func TestSocketAtUserCapIsRefusedBeforeRequestDispatch(t *testing.T) {
 	t.Parallel()
+	onBothDispatchPaths(t, func(t *testing.T, request bin.Encoder, wrap func(Handler) Handler) {
+		t.Helper()
+		key := authorizationRebindTestKey()
+		store := &delayedRegistrationKeyStore{
+			key: key, registrationRead: make(chan struct{}), releaseRead: make(chan struct{}),
+		}
+		close(store.releaseRead)
+		var handled atomic.Int32
+		server := New(exchange.PrivateKey{}, 2, store, wrap(UnpackInvoke(HandlerFunc(func(c *Conn, req *Request) error {
+			handled.Add(1)
+			return c.SendResult(req, &tg.BoolTrue{})
+		}))), nil)
+		if err := server.Registry().setMaxUserConns(1); err != nil {
+			t.Fatalf("set user connection cap: %v", err)
+		}
+		existing := NewTestConn(&keyBindingTestTransport{}, switchTestKey(0x40))
+		if !server.Registry().Add(7, existing) {
+			t.Fatal("could not occupy user's only socket slot")
+		}
+		defer server.Registry().Remove(7, existing)
+		recorder := &statusRecorder{}
+		server.OnStatusChange(recorder.record)
+		conn := newRegistrationTestFrameConn(authorizationFrame(t, key, 42, 1<<32, request))
 
-	key := authorizationRebindTestKey()
-	store := &delayedRegistrationKeyStore{
-		key: key, registrationRead: make(chan struct{}), releaseRead: make(chan struct{}),
-	}
-	close(store.releaseRead)
-	var handled atomic.Int32
-	server := New(exchange.PrivateKey{}, 2, store, UnpackInvoke(HandlerFunc(func(c *Conn, req *Request) error {
-		handled.Add(1)
-		return c.SendResult(req, &tg.BoolTrue{})
-	})), nil)
-	if err := server.Registry().setMaxUserConns(1); err != nil {
-		t.Fatalf("set user connection cap: %v", err)
-	}
-	existing := NewTestConn(&keyBindingTestTransport{}, switchTestKey(0x40))
-	if !server.Registry().Add(7, existing) {
-		t.Fatal("could not occupy user's only socket slot")
-	}
-	defer server.Registry().Remove(7, existing)
-	recorder := &statusRecorder{}
-	server.OnStatusChange(recorder.record)
-	conn := newRegistrationTestFrameConn(authorizationFrame(t, key, 42, 1<<32, &tg.HelpGetConfigRequest{}))
-
-	if err := server.serveConn(context.Background(), conn, netip.MustParseAddr("203.0.113.7"), nil); err != nil {
-		t.Fatalf("serveConn = %v, want clean refusal", err)
-	}
-	if conn.i != 1 {
-		t.Errorf("socket read %d frames, want only the refused frame", conn.i)
-	}
-	if got := handled.Load(); got != 0 {
-		t.Errorf("handler calls = %d, want none at the user cap", got)
-	}
-	if got := conn.sentCount(); got != 0 {
-		t.Errorf("writes for refused frame = %d, want none", got)
-	}
-	if !conn.closed.Load() {
-		t.Error("socket stayed open after user-cap refusal")
-	}
-	if got := server.Registry().Conns(7); len(got) != 1 || got[0] != existing {
-		t.Errorf("user's sockets after refusal = %v, want only the existing socket", got)
-	}
-	if got := registrationWatchCount(server); got != 0 {
-		t.Errorf("registration watches after refusal = %d, want none", got)
-	}
-	if got := recorder.snapshot(); len(got) != 0 {
-		t.Errorf("presence changes after refusal = %v, want none", got)
-	}
+		if err := server.serveConn(context.Background(), conn, netip.MustParseAddr("203.0.113.7"), nil); err != nil {
+			t.Fatalf("serveConn = %v, want clean refusal", err)
+		}
+		if conn.i != 1 {
+			t.Errorf("socket read %d frames, want only the refused frame", conn.i)
+		}
+		if got := handled.Load(); got != 0 {
+			t.Errorf("handler calls = %d, want none at the user cap", got)
+		}
+		if got := conn.sentCount(); got != 0 {
+			t.Errorf("writes for refused frame = %d, want none", got)
+		}
+		if !conn.closed.Load() {
+			t.Error("socket stayed open after user-cap refusal")
+		}
+		if got := server.Registry().Conns(7); len(got) != 1 || got[0] != existing {
+			t.Errorf("user's sockets after refusal = %v, want only the existing socket", got)
+		}
+		if got := registrationWatchCount(server); got != 0 {
+			t.Errorf("registration watches after refusal = %d, want none", got)
+		}
+		if got := recorder.snapshot(); len(got) != 0 {
+			t.Errorf("presence changes after refusal = %v, want none", got)
+		}
+	})
 }
 
 func TestPushFromSameUserSnapshotReturnsWhenKeyRevalidationIsRefused(t *testing.T) {

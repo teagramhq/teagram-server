@@ -621,6 +621,7 @@ const droppedMsgID, droppedSession, droppedFirstUser, droppedSecondUser = int64(
 var droppedRequestCases = map[string]struct {
 	earlier func(t *testing.T, c *Conn, req Request)
 	again   func(c *Conn)
+	level   slog.Level
 }{
 	"already ran under another authorization": {
 		earlier: func(_ *testing.T, c *Conn, req Request) {
@@ -632,6 +633,21 @@ var droppedRequestCases = map[string]struct {
 		// The replay cache drops later copies without a line until a session
 		// switch clears it.
 		again: func(c *Conn) { c.rpcReplay.reset(0, 0) },
+		level: slog.LevelInfo,
+	},
+	"too old to tell whether it ran": {
+		// One more request than the ledger remembers, all newer than req, so
+		// req never ran and is at or below what was forgotten.
+		earlier: func(_ *testing.T, c *Conn, req Request) {
+			for i := range int64(rpcReplayMaxEntries + 1) {
+				c.rpcOwners.claim(
+					rpcMessage{scope: rpcScope{authKey: requestCipherKeyID(&req), session: droppedSession}, msgID: droppedMsgID + 4*(i+1)},
+					rpcOwner{userID: droppedFirstUser, authKeyID: requestAuthKeyID(&req)},
+				)
+			}
+		},
+		again: func(c *Conn) { c.rpcReplay.reset(0, 0) },
+		level: slog.LevelWarn,
 	},
 	"resend of a result produced for another user": {
 		earlier: func(t *testing.T, c *Conn, req Request) {
@@ -643,6 +659,7 @@ var droppedRequestCases = map[string]struct {
 			c.rpcReplay.record(requestCipherKeyID(&req), droppedSession, droppedMsgID, rpcReplayResult{userID: droppedFirstUser, wire: []byte{1}})
 		},
 		again: func(*Conn) {},
+		level: slog.LevelInfo,
 	},
 }
 
@@ -691,6 +708,11 @@ func TestDroppedRequestLogNamesRequest(t *testing.T) {
 			requireLogAttrs(t, sink, reason, map[string]any{
 				"msg_id": droppedMsgID, "user_id": droppedSecondUser, "auth_key_id": ackTestKey().IntID(),
 			})
+			for _, record := range sink.snapshot() {
+				if record.level != tt.level {
+					t.Errorf("%q logged at %s, want %s", record.message, record.level, tt.level)
+				}
+			}
 		})
 	}
 }
