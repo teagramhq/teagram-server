@@ -1730,6 +1730,27 @@ func (q *Queries) IsChannelMember(ctx context.Context, arg IsChannelMemberParams
 	return exists, err
 }
 
+const isPublicChannelReader = `-- name: IsPublicChannelReader :one
+SELECT EXISTS (
+    SELECT 1 FROM channel_public_readers
+    WHERE channel_id = $1::bigint AND user_id = $2::bigint
+)::boolean AS may_read
+`
+
+type IsPublicChannelReaderParams struct {
+	ChannelID int64
+	UserID    int64
+}
+
+// IsPublicChannelReader reports whether this account may read the channel
+// without having joined it.
+func (q *Queries) IsPublicChannelReader(ctx context.Context, arg IsPublicChannelReaderParams) (bool, error) {
+	row := q.db.QueryRow(ctx, isPublicChannelReader, arg.ChannelID, arg.UserID)
+	var may_read bool
+	err := row.Scan(&may_read)
+	return may_read, err
+}
+
 const lockChannel = `-- name: LockChannel :one
 SELECT id, title, about, creator_id, megagroup, version, date, pinned_message_id, username, title_tsv, publicly_discoverable, default_banned_rights, slowmode_seconds, pre_history_hidden, deleted_at, signatures, ttl_period, current_photo_file_id, current_photo_uploader_id FROM channels WHERE id = $1 FOR NO KEY UPDATE
 `
@@ -1831,6 +1852,33 @@ func (q *Queries) NextChannelDeletionJob(ctx context.Context) (NextChannelDeleti
 	row := q.db.QueryRow(ctx, nextChannelDeletionJob)
 	var i NextChannelDeletionJobRow
 	err := row.Scan(&i.ChannelID, &i.PostCursor)
+	return i, err
+}
+
+const publicChannelForReader = `-- name: PublicChannelForReader :one
+SELECT state.pts, counts.participant_count
+FROM channel_public_readers reader
+JOIN channel_state state ON state.channel_id = reader.channel_id
+JOIN channel_participant_counts counts ON counts.channel_id = reader.channel_id
+WHERE reader.channel_id = $1::bigint AND reader.user_id = $2::bigint
+`
+
+type PublicChannelForReaderParams struct {
+	ChannelID int64
+	UserID    int64
+}
+
+type PublicChannelForReaderRow struct {
+	Pts              int64
+	ParticipantCount int64
+}
+
+// PublicChannelForReader opens a non-member read: no row means the account may
+// not read the channel. The pts and participant count come with that decision.
+func (q *Queries) PublicChannelForReader(ctx context.Context, arg PublicChannelForReaderParams) (PublicChannelForReaderRow, error) {
+	row := q.db.QueryRow(ctx, publicChannelForReader, arg.ChannelID, arg.UserID)
+	var i PublicChannelForReaderRow
+	err := row.Scan(&i.Pts, &i.ParticipantCount)
 	return i, err
 }
 

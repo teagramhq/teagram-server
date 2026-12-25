@@ -207,16 +207,16 @@ WITH page_offset AS (
         CAST(0 AS INTEGER)
     ) AS skip
     FROM channel_messages cm
-    JOIN channel_participants cp
-      ON cp.channel_id = cm.channel_id
-     AND cp.user_id = CAST(?5 AS INTEGER)
-    WHERE cm.channel_id = CAST(?6 AS INTEGER) AND cm.deleted = false
+    JOIN channel_readers cp
+      ON cp.channel_id = CAST(?5 AS INTEGER)
+     AND cp.user_id = CAST(?6 AS INTEGER)
+    WHERE cm.channel_id = CAST(?5 AS INTEGER) AND cm.deleted = false
       AND (cm.expires_at IS NULL OR cm.expires_at > sqlite_now_unix_micros())
       AND cm.local_id > cp.available_min_id
       AND (cp.banned_until IS NULL OR cp.banned_until <= sqlite_now_unix_micros())
       AND EXISTS (
           SELECT 1 FROM channels c
-          WHERE c.id = CAST(?6 AS INTEGER) AND c.deleted_at IS NULL
+          WHERE c.id = CAST(?5 AS INTEGER) AND c.deleted_at IS NULL
       )
 ), page AS (
     SELECT cm.channel_id, cm.local_id, cm.from_id, cm.date, cm.message, cm.edit_date, cm.deleted,
@@ -225,17 +225,17 @@ WITH page_offset AS (
            cm.post_author, cm.entities,
        cm.fwd_from_id, cm.fwd_date, cm.fwd_channel_id, cm.fwd_channel_post, cm.fwd_post_author
     FROM channel_messages cm
-    JOIN channel_participants cp
-      ON cp.channel_id = cm.channel_id
-     AND cp.user_id = CAST(?5 AS INTEGER)
-    WHERE cm.channel_id = CAST(?6 AS INTEGER)
+    JOIN channel_readers cp
+      ON cp.channel_id = CAST(?5 AS INTEGER)
+     AND cp.user_id = CAST(?6 AS INTEGER)
+    WHERE cm.channel_id = CAST(?5 AS INTEGER)
       AND cm.deleted = false
       AND (cm.expires_at IS NULL OR cm.expires_at > sqlite_now_unix_micros())
       AND cm.local_id > cp.available_min_id
       AND (cp.banned_until IS NULL OR cp.banned_until <= sqlite_now_unix_micros())
       AND EXISTS (
           SELECT 1 FROM channels c
-          WHERE c.id = CAST(?6 AS INTEGER) AND c.deleted_at IS NULL
+          WHERE c.id = CAST(?5 AS INTEGER) AND c.deleted_at IS NULL
       )
       AND CAST(?3 AS INTEGER) >= 0
     ORDER BY cm.local_id DESC
@@ -262,8 +262,8 @@ type ChannelHistoryPageAroundParams struct {
 	MinID     int64
 	OffsetID  int64
 	AddOffset int64
-	OwnerID   int64
 	ChannelID int64
+	OwnerID   int64
 	Lim       int32
 }
 
@@ -299,8 +299,8 @@ func (q *Queries) ChannelHistoryPageAround(ctx context.Context, arg ChannelHisto
 		arg.MinID,
 		arg.OffsetID,
 		arg.AddOffset,
-		arg.OwnerID,
 		arg.ChannelID,
+		arg.OwnerID,
 		arg.Lim,
 	)
 	if err != nil {
@@ -346,9 +346,9 @@ func (q *Queries) ChannelHistoryPageAround(ctx context.Context, arg ChannelHisto
 const channelHistoryPageAroundUnexpired = `-- name: ChannelHistoryPageAroundUnexpired :many
 WITH clock AS MATERIALIZED (
     SELECT sqlite_now_unix_micros() AS now
-), member AS (
+), member AS MATERIALIZED (
     SELECT participant.available_min_id
-    FROM channel_participants participant
+    FROM channel_readers participant
     JOIN channels channel
       ON channel.id = participant.channel_id AND channel.deleted_at IS NULL
     WHERE participant.channel_id = ?3
@@ -525,7 +525,7 @@ func (q *Queries) ChannelHistoryPageAroundUnexpired(ctx context.Context, arg Cha
 const channelHistoryPageByDate = `-- name: ChannelHistoryPageByDate :many
 WITH clock AS MATERIALIZED (SELECT sqlite_now_unix_micros() AS now), member AS MATERIALIZED (
     SELECT participant.channel_id, participant.available_min_id
-    FROM channel_participants participant
+    FROM channel_readers participant
     JOIN channels channel
       ON channel.id = participant.channel_id AND channel.deleted_at IS NULL
     WHERE participant.channel_id = ?3
@@ -949,9 +949,9 @@ func (q *Queries) ChannelHistoryPageByDate(ctx context.Context, arg ChannelHisto
 const channelHistoryPageUnexpired = `-- name: ChannelHistoryPageUnexpired :many
 WITH clock AS MATERIALIZED (
     SELECT sqlite_now_unix_micros() AS now
-), member AS (
+), member AS MATERIALIZED (
     SELECT participant.available_min_id
-    FROM channel_participants participant
+    FROM channel_readers participant
     JOIN channels channel
       ON channel.id = participant.channel_id AND channel.deleted_at IS NULL
     WHERE participant.channel_id = ?3
@@ -1116,17 +1116,17 @@ WITH page AS (
            cm.post_author, cm.entities,
        cm.fwd_from_id, cm.fwd_date, cm.fwd_channel_id, cm.fwd_channel_post, cm.fwd_post_author
     FROM channel_messages cm
-    JOIN channel_participants cp
-      ON cp.channel_id = cm.channel_id
-     AND cp.user_id = CAST(?3 AS INTEGER)
-    WHERE cm.channel_id = CAST(?4 AS INTEGER)
+    JOIN channel_readers cp
+      ON cp.channel_id = CAST(?3 AS INTEGER)
+     AND cp.user_id = CAST(?4 AS INTEGER)
+    WHERE cm.channel_id = CAST(?3 AS INTEGER)
       AND cm.deleted = false
       AND (cm.expires_at IS NULL OR cm.expires_at > sqlite_now_unix_micros())
       AND cm.local_id > cp.available_min_id
       AND (cp.banned_until IS NULL OR cp.banned_until <= sqlite_now_unix_micros())
       AND EXISTS (
           SELECT 1 FROM channels c
-          WHERE c.id = CAST(?4 AS INTEGER) AND c.deleted_at IS NULL
+          WHERE c.id = CAST(?3 AS INTEGER) AND c.deleted_at IS NULL
       )
       AND (CAST(?5 AS INTEGER) = 0 OR cm.local_id < CAST(?5 AS INTEGER))
     ORDER BY cm.local_id DESC
@@ -1157,8 +1157,8 @@ ORDER BY local_id DESC;
 type ChannelHistoryPageWithOffsetParams struct {
 	MaxID     int64
 	MinID     int64
-	OwnerID   int64
 	ChannelID int64
+	OwnerID   int64
 	OffsetID  int64
 	AddOffset int64
 	Lim       int32
@@ -1195,8 +1195,8 @@ func (q *Queries) ChannelHistoryPageWithOffset(ctx context.Context, arg ChannelH
 	rows, err := q.db.QueryContext(ctx, channelHistoryPageWithOffset,
 		arg.MaxID,
 		arg.MinID,
-		arg.OwnerID,
 		arg.ChannelID,
+		arg.OwnerID,
 		arg.OffsetID,
 		arg.AddOffset,
 		arg.Lim,
@@ -2316,9 +2316,9 @@ WITH RECURSIVE
 clock AS (
     SELECT sqlite_now_unix_micros() AS now
 ),
-member AS (
-    SELECT participant.available_min_id
-    FROM channel_participants AS participant
+member AS MATERIALIZED (
+    SELECT participant.available_min_id, participant.public_reader
+    FROM channel_readers AS participant
     JOIN channels AS channel
       ON channel.id = participant.channel_id AND channel.deleted_at IS NULL
     JOIN users AS viewer
@@ -2511,7 +2511,8 @@ SELECT summary.entitled AS entitled,
             WHEN plan.scan_unexpired THEN expiring.expiring_live - unexpired_scan.count
             ELSE 0 END AS expired_post_count,
        (expiring.expiring_ready AND expiring.corrupt) AS expiring_corrupt,
-       plan.scan_unexpired AS expired_backlog_larger
+       plan.scan_unexpired AS expired_backlog_larger,
+       coalesce((SELECT member.public_reader FROM member), 0) AS public_reader
 FROM summary
 CROSS JOIN service_count
 CROSS JOIN expiring_totals AS expiring
@@ -2536,6 +2537,7 @@ type CountChannelHistoryRow struct {
 	ExpiredPostCount     int64
 	ExpiringCorrupt      bool
 	ExpiredBacklogLarger bool
+	PublicReader         bool
 }
 
 // Count content posts from the exact member-floor summary. Expired content
@@ -2562,6 +2564,7 @@ func (q *Queries) CountChannelHistory(ctx context.Context, arg CountChannelHisto
 		&i.ExpiredPostCount,
 		&i.ExpiringCorrupt,
 		&i.ExpiredBacklogLarger,
+		&i.PublicReader,
 	)
 	return i, err
 }

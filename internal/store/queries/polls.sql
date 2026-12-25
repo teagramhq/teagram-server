@@ -76,6 +76,23 @@ WHERE o.poll_id = sqlc.arg(poll_id)
 GROUP BY o.poll_id, o.option, o.text, o.media_url, o.correct, o.position
 ORDER BY o.position;
 
+-- PollOptionResultsByPolls is PollOptionResults for several polls at once.
+-- name: PollOptionResultsByPolls :many
+SELECT o.poll_id, o.option, o.text, o.media_url, o.correct, o.position,
+       count(v.voter_id)::bigint AS voter_count,
+       EXISTS (
+           SELECT 1 FROM poll_vote_options selected
+           WHERE selected.poll_id = o.poll_id
+             AND selected.option = o.option
+             AND selected.voter_id = sqlc.arg(viewer_id)::bigint
+       ) AS chosen
+FROM poll_options o
+LEFT JOIN poll_vote_options v
+  ON v.poll_id = o.poll_id AND v.option = o.option
+WHERE o.poll_id = ANY(sqlc.arg(poll_ids)::bigint[])
+GROUP BY o.poll_id, o.option, o.text, o.media_url, o.correct, o.position
+ORDER BY o.poll_id, o.position;
+
 -- name: PollVoterCount :one
 SELECT count(*)::bigint FROM poll_votes WHERE poll_id = $1;
 

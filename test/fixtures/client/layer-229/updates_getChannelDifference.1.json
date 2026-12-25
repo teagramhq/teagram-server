@@ -1,0 +1,25 @@
+{
+  "layer": 229,
+  "client": "Teagram Web 1c6fcb83",
+  "source": "source-derived/updates_getChannelDifference.1.txt",
+  "method": "updates.getChannelDifference",
+  "request": {
+    "type": "updates.getChannelDifference",
+    "flags": 0,
+    "fields": {
+      "channel": {
+        "type": "inputChannel",
+        "fields": {
+          "channel_id": "<N>",
+          "access_hash": "<N>"
+        }
+      },
+      "filter": {
+        "type": "channelMessagesFilterEmpty",
+        "fields": {}
+      },
+      "pts": "<N>",
+      "limit": 1000
+    }
+  }
+}

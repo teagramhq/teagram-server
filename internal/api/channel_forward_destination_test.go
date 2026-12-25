@@ -722,6 +722,107 @@ func TestForwardIntoSignedChannelAndPrivateSource(t *testing.T) {
 	}
 }
 
+// Somebody reading a public channel without joining gets the forward header and
+// what it names, as a stranger to them, and may not forward into the channel.
+func TestForwardedPostsReachPublicReaderAsStrangers(t *testing.T) {
+	t.Parallel()
+	for _, megagroup := range []bool{false, true} {
+		t.Run(fmt.Sprintf("megagroup=%v", megagroup), func(t *testing.T) {
+			t.Parallel()
+			ctx := context.Background()
+			s := openStore(t)
+			c := newForwardCast(t, s, megagroup)
+			other := mustUser(t, s, "+15555662020")
+			if _, err := api.UpdateProfileForTest(s, other.ID, &tg.AccountUpdateProfileRequest{FirstName: "Unmet Sender"}); err != nil {
+				t.Fatalf("name sender: %v", err)
+			}
+			if err := s.EditChannelUsername(ctx, c.channel.ID, c.owner.ID, fmt.Sprintf("forwardpublic5662%v", megagroup)); err != nil {
+				t.Fatalf("set username: %v", err)
+			}
+			source, err := s.CreateChannel(ctx, other.ID, "unlisted origin", "", false)
+			if err != nil {
+				t.Fatalf("create source: %v", err)
+			}
+			joinByInvite(t, s, source, c.admin.ID)
+			post, _, _, err := s.PostChannelMessage(ctx, source.ID, other.ID, "from the source", 1, nil, 0)
+			if err != nil {
+				t.Fatalf("post: %v", err)
+			}
+			text := chatText(t, s, c.admin.ID, other.ID, 2, "from the sender", 0)
+			before := c.pts(t)
+			var ids []int
+			for _, req := range []*tg.MessagesForwardMessagesRequest{
+				c.request(c.admin.ID, api.InputPeerUser(c.admin.ID, other.ID), text),
+				c.request(c.admin.ID, api.InputPeerChannel(c.admin.ID, source.ID), int(post.LocalID)),
+			} {
+				at := c.pts(t)
+				updates, err := c.forward(c.admin.ID, req)
+				if err != nil {
+					t.Fatalf("forward: %v", err)
+				}
+				ids = append(ids, posted(t, updates, at)...)
+			}
+
+			reader := c.outsider
+			assertRefs := func(read string, messages []tg.MessageClass, users []tg.UserClass, chats []tg.ChatClass) {
+				t.Helper()
+				forwards := 0
+				for _, m := range plainMessages(messages) {
+					if _, ok := m.GetFwdFrom(); ok {
+						forwards++
+					}
+				}
+				if forwards != 2 {
+					t.Fatalf("%s forwards = %d, want 2", read, forwards)
+				}
+				if !slices.Contains(refUserIDs(users), other.ID) || !slices.Contains(chatIDsOf(chats), source.ID) {
+					t.Fatalf("%s refs: users %v chats %v", read, refUserIDs(users), chatIDsOf(chats))
+				}
+				var buf bin.Buffer
+				for _, user := range users {
+					if err := user.Encode(&buf); err != nil {
+						t.Fatalf("encode user: %v", err)
+					}
+				}
+				for _, chat := range chats {
+					if err := chat.Encode(&buf); err != nil {
+						t.Fatalf("encode chat: %v", err)
+					}
+				}
+				for _, hidden := range []string{"Unmet Sender", "unlisted origin"} {
+					if strings.Contains(string(buf.Buf), hidden) {
+						t.Fatalf("%s shows %q to a stranger: %#v %#v", read, hidden, users, chats)
+					}
+				}
+			}
+			peer := api.InputPeerChannel(reader.ID, c.channel.ID)
+			requested := make([]tg.InputMessageClass, len(ids))
+			for i, id := range ids {
+				requested[i] = &tg.InputMessageID{ID: id}
+			}
+			for name, req := range map[string]bin.Encoder{
+				"history": &tg.MessagesGetHistoryRequest{Peer: peer, Limit: 10},
+				"by id":   &tg.ChannelsGetMessagesRequest{Channel: api.InputChannel(reader.ID, c.channel.ID), ID: requested},
+			} {
+				enc, err := api.PublicChannelReadForTest(s, reader.ID, req, nil)
+				if err != nil {
+					t.Fatalf("%s: %v", name, err)
+				}
+				res, ok := enc.(*tg.MessagesChannelMessages)
+				if !ok {
+					t.Fatalf("%s = %T", name, enc)
+				}
+				assertRefs(name, res.Messages, res.Users, res.Chats)
+			}
+			difference := channelDifference(t, s, reader.ID, c.channel.ID, before)
+			assertRefs("difference", difference.NewMessages, difference.Users, difference.Chats)
+
+			id := chatText(t, s, reader.ID, other.ID, 3, "uninvited", 0)
+			c.assertRefused(t, reader.ID, c.request(reader.ID, api.InputPeerUser(reader.ID, other.ID), id), "PEER_ID_INVALID")
+		})
+	}
+}
+
 func TestForwardServiceMessageIsRefusedEverywhere(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()

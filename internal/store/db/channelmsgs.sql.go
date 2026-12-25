@@ -192,16 +192,16 @@ WITH page_offset AS (
         0::bigint
     ) AS skip
     FROM channel_messages cm
-    JOIN channel_participants cp
-      ON cp.channel_id = cm.channel_id
-     AND cp.user_id = $5::bigint
-    WHERE cm.channel_id = $6::bigint AND cm.deleted = false
+    JOIN channel_readers cp
+      ON cp.channel_id = $5::bigint
+     AND cp.user_id = $6::bigint
+    WHERE cm.channel_id = $5::bigint AND cm.deleted = false
       AND (cm.expires_at IS NULL OR cm.expires_at > statement_timestamp())
       AND cm.local_id > cp.available_min_id
       AND (cp.banned_until IS NULL OR cp.banned_until <= now())
       AND EXISTS (
           SELECT 1 FROM channels c
-          WHERE c.id = $6::bigint AND c.deleted_at IS NULL
+          WHERE c.id = $5::bigint AND c.deleted_at IS NULL
       )
 ), page AS (
     SELECT cm.channel_id, cm.local_id, cm.from_id, cm.date, cm.message, cm.edit_date, cm.deleted,
@@ -210,17 +210,17 @@ WITH page_offset AS (
            cm.post_author, cm.entities,
        cm.fwd_from_id, cm.fwd_date, cm.fwd_channel_id, cm.fwd_channel_post, cm.fwd_post_author
     FROM channel_messages cm
-    JOIN channel_participants cp
-      ON cp.channel_id = cm.channel_id
-     AND cp.user_id = $5::bigint
-    WHERE cm.channel_id = $6::bigint
+    JOIN channel_readers cp
+      ON cp.channel_id = $5::bigint
+     AND cp.user_id = $6::bigint
+    WHERE cm.channel_id = $5::bigint
       AND cm.deleted = false
       AND (cm.expires_at IS NULL OR cm.expires_at > statement_timestamp())
       AND cm.local_id > cp.available_min_id
       AND (cp.banned_until IS NULL OR cp.banned_until <= now())
       AND EXISTS (
           SELECT 1 FROM channels c
-          WHERE c.id = $6::bigint AND c.deleted_at IS NULL
+          WHERE c.id = $5::bigint AND c.deleted_at IS NULL
       )
       AND $3::bigint >= 0
     ORDER BY cm.local_id DESC
@@ -242,8 +242,8 @@ type ChannelHistoryPageAroundParams struct {
 	MinID     int64
 	OffsetID  int64
 	AddOffset int64
-	OwnerID   int64
 	ChannelID int64
+	OwnerID   int64
 	Lim       int32
 }
 
@@ -279,8 +279,8 @@ func (q *Queries) ChannelHistoryPageAround(ctx context.Context, arg ChannelHisto
 		arg.MinID,
 		arg.OffsetID,
 		arg.AddOffset,
-		arg.OwnerID,
 		arg.ChannelID,
+		arg.OwnerID,
 		arg.Lim,
 	)
 	if err != nil {
@@ -326,7 +326,7 @@ func (q *Queries) ChannelHistoryPageAround(ctx context.Context, arg ChannelHisto
 const channelHistoryPageAroundUnexpired = `-- name: ChannelHistoryPageAroundUnexpired :many
 WITH member AS MATERIALIZED (
     SELECT cp.available_min_id
-    FROM channel_participants cp
+    FROM channel_readers cp
     JOIN channels c
       ON c.id = cp.channel_id
      AND c.deleted_at IS NULL
@@ -556,7 +556,7 @@ func (q *Queries) ChannelHistoryPageAroundUnexpired(ctx context.Context, arg Cha
 const channelHistoryPageByDate = `-- name: ChannelHistoryPageByDate :many
 WITH member AS MATERIALIZED (
     SELECT cp.channel_id, cp.available_min_id
-    FROM channel_participants cp
+    FROM channel_readers cp
     WHERE cp.channel_id = $3::bigint
       AND cp.user_id = $4::bigint
       AND (cp.banned_until IS NULL OR cp.banned_until <= now())
@@ -1158,8 +1158,8 @@ WITH member AS MATERIALIZED (
            cm.action_type, cm.ttl_period, cm.post_author, cm.entities,
        cm.fwd_from_id, cm.fwd_date, cm.fwd_channel_id, cm.fwd_channel_post, cm.fwd_post_author
     FROM channel_messages cm
-    JOIN channel_participants cp
-      ON cp.channel_id = cm.channel_id
+    JOIN channel_readers cp
+      ON cp.channel_id = $3::bigint
      AND cp.user_id = $4::bigint
     CROSS JOIN page_start
     WHERE cm.channel_id = $3::bigint
@@ -1274,7 +1274,7 @@ func (q *Queries) ChannelHistoryPageByDate(ctx context.Context, arg ChannelHisto
 const channelHistoryPageUnexpired = `-- name: ChannelHistoryPageUnexpired :many
 WITH member AS MATERIALIZED (
     SELECT cp.available_min_id
-    FROM channel_participants cp
+    FROM channel_readers cp
     JOIN channels c
       ON c.id = cp.channel_id
      AND c.deleted_at IS NULL
@@ -1495,17 +1495,17 @@ WITH page AS (
            cm.post_author, cm.entities,
        cm.fwd_from_id, cm.fwd_date, cm.fwd_channel_id, cm.fwd_channel_post, cm.fwd_post_author
     FROM channel_messages cm
-    JOIN channel_participants cp
-      ON cp.channel_id = cm.channel_id
-     AND cp.user_id = $3::bigint
-    WHERE cm.channel_id = $4::bigint
+    JOIN channel_readers cp
+      ON cp.channel_id = $3::bigint
+     AND cp.user_id = $4::bigint
+    WHERE cm.channel_id = $3::bigint
       AND cm.deleted = false
       AND (cm.expires_at IS NULL OR cm.expires_at > statement_timestamp())
       AND cm.local_id > cp.available_min_id
       AND (cp.banned_until IS NULL OR cp.banned_until <= now())
       AND EXISTS (
           SELECT 1 FROM channels c
-          WHERE c.id = $4::bigint AND c.deleted_at IS NULL
+          WHERE c.id = $3::bigint AND c.deleted_at IS NULL
       )
       AND ($5::bigint = 0 OR cm.local_id < $5::bigint)
     ORDER BY cm.local_id DESC
@@ -1525,8 +1525,8 @@ ORDER BY local_id DESC
 type ChannelHistoryPageWithOffsetParams struct {
 	MaxID     int64
 	MinID     int64
-	OwnerID   int64
 	ChannelID int64
+	OwnerID   int64
 	OffsetID  int64
 	AddOffset int64
 	Lim       int32
@@ -1563,8 +1563,8 @@ func (q *Queries) ChannelHistoryPageWithOffset(ctx context.Context, arg ChannelH
 	rows, err := q.db.Query(ctx, channelHistoryPageWithOffset,
 		arg.MaxID,
 		arg.MinID,
-		arg.OwnerID,
 		arg.ChannelID,
+		arg.OwnerID,
 		arg.OffsetID,
 		arg.AddOffset,
 		arg.Lim,
@@ -2653,8 +2653,8 @@ func (q *Queries) CountAllFilteredChannelPosts(ctx context.Context, arg CountAll
 
 const countChannelHistory = `-- name: CountChannelHistory :one
 WITH member AS MATERIALIZED (
-    SELECT participant.available_min_id
-    FROM channel_participants AS participant
+    SELECT participant.available_min_id, participant.public_reader
+    FROM channel_readers AS participant
     JOIN channels AS channel
       ON channel.id = participant.channel_id
      AND channel.deleted_at IS NULL
@@ -2676,6 +2676,27 @@ WITH member AS MATERIALIZED (
         $2::bigint,
         member.available_min_id
     ) AS result(entitled, status_exists, summary_version, summary_ready, total_live, author_live)
+    WHERE NOT member.public_reader
+    UNION ALL
+    -- The function answers for participant rows only. A public reader has no
+    -- floor, so its count is the channel's root node.
+    SELECT true,
+           state.channel_id IS NOT NULL,
+           COALESCE(state.version, 0)::smallint,
+           COALESCE(state.ready, false),
+           COALESCE((
+               SELECT node.live_count
+               FROM channel_post_summaries AS node
+               WHERE node.channel_id = $1::bigint
+                 AND node.scope_kind = 0
+                 AND node.author_id = 0
+                 AND node.depth = 0
+                 AND node.prefix = 0
+           ), 0)::bigint
+    FROM member
+    LEFT JOIN channel_post_summary_state AS state
+      ON state.channel_id = $1::bigint
+    WHERE member.public_reader
 ), service_count AS (
     SELECT count(*)::bigint AS count
     FROM member
@@ -2764,8 +2785,10 @@ SELECT summary.entitled::boolean AS entitled,
             ELSE 0
        END::bigint AS expired_post_count,
        (expiring.expiring_ready AND expiring.corrupt)::boolean AS expiring_corrupt,
-       plan.scan_unexpired::boolean AS expired_backlog_larger
+       plan.scan_unexpired::boolean AS expired_backlog_larger,
+       member.public_reader::boolean AS public_reader
 FROM summary
+CROSS JOIN member
 CROSS JOIN service_count
 CROSS JOIN expiring
 CROSS JOIN plan
@@ -2789,6 +2812,7 @@ type CountChannelHistoryRow struct {
 	ExpiredPostCount     int64
 	ExpiringCorrupt      bool
 	ExpiredBacklogLarger bool
+	PublicReader         bool
 }
 
 // Count content posts from the exact member-floor summary. Expired content
@@ -2815,6 +2839,7 @@ func (q *Queries) CountChannelHistory(ctx context.Context, arg CountChannelHisto
 		&i.ExpiredPostCount,
 		&i.ExpiringCorrupt,
 		&i.ExpiredBacklogLarger,
+		&i.PublicReader,
 	)
 	return i, err
 }

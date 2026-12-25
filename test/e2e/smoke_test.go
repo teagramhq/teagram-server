@@ -276,6 +276,10 @@ func TestSmoke(t *testing.T) {
 		t.Parallel()
 		testSmokeChannelDelete(t)
 	})
+	t.Run("public-channel-read", func(t *testing.T) {
+		t.Parallel()
+		testSmokePublicChannelRead(t)
+	})
 	t.Run("channel-membership-revocation", func(t *testing.T) {
 		t.Parallel()
 		testSmokeChannelMembershipRevocation(t)

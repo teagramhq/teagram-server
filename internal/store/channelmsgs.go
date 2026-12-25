@@ -129,6 +129,9 @@ type ChannelMessage struct {
 	FwdChannelID   int64
 	FwdChannelPost int32
 	FwdPostAuthor  *string
+	// PictureWithheld marks a photo service message whose reader may not have
+	// the channel's picture; FileID is then nil.
+	PictureWithheld bool
 }
 
 // ChannelRepliesSnapshot carries the authorization and page result from one
@@ -222,6 +225,7 @@ func channelMessageFromFields(r channelMsgFields) ChannelMessage {
 		0,
 		0,
 		r.FwdPostAuthor,
+		false,
 	}
 	if r.FwdFromID != nil {
 		message.FwdFromID = *r.FwdFromID
@@ -1373,7 +1377,11 @@ func checkPostRights(ctx context.Context, qtx Querier, channelID, fromID int64) 
 // pts) keeps the difference from advertising a pts past an event it did not
 // return.
 func (s *Store) ChannelEventsWindow(ctx context.Context, channelID int64, fromPts, toPts, limit int) ([]ChannelEvent, error) {
-	rows, err := s.q.ChannelEventsWindow(ctx, db.ChannelEventsWindowParams{
+	return channelEventsWindow(ctx, s.q, channelID, fromPts, toPts, limit)
+}
+
+func channelEventsWindow(ctx context.Context, q Querier, channelID int64, fromPts, toPts, limit int) ([]ChannelEvent, error) {
+	rows, err := q.ChannelEventsWindow(ctx, db.ChannelEventsWindowParams{
 		ChannelID: channelID,
 		FromPts:   int64(fromPts),
 		ToPts:     int64(toPts),
@@ -1394,16 +1402,20 @@ func (s *Store) ChannelEventsWindow(ctx context.Context, channelID int64, fromPt
 // it removed. Unlike ChannelHistory, it includes those tombstone markers. Ids
 // with no row are simply absent from the map.
 func (s *Store) ChannelMessages(ctx context.Context, channelID int64, localIDs []int64) (map[int64]ChannelMessage, error) {
+	return channelMessagesByLocalIDs(ctx, s.q, channelID, localIDs)
+}
+
+func channelMessagesByLocalIDs(ctx context.Context, q Querier, channelID int64, localIDs []int64) (map[int64]ChannelMessage, error) {
 	if len(localIDs) == 0 {
 		return map[int64]ChannelMessage{}, nil
 	}
-	rows, err := s.q.ChannelMessagesByLocalIDs(ctx, db.ChannelMessagesByLocalIDsParams{
+	rows, err := q.ChannelMessagesByLocalIDs(ctx, db.ChannelMessagesByLocalIDsParams{
 		ChannelID: channelID, LocalIds: localIDs,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("channel messages: %w", err)
 	}
-	tombstones, err := s.q.ChannelMessageTombstonesByLocalIDs(ctx, db.ChannelMessageTombstonesByLocalIDsParams{
+	tombstones, err := q.ChannelMessageTombstonesByLocalIDs(ctx, db.ChannelMessageTombstonesByLocalIDsParams{
 		ChannelID: channelID, LocalIds: localIDs,
 	})
 	if err != nil {
@@ -1509,8 +1521,29 @@ func (s *Store) ChannelHistoryWithOffset(
 		return nil, 0, fmt.Errorf("begin channel history snapshot: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }() //nolint:errcheck // no-op after commit
-	qtx := s.queriesForTx(tx)
 
+	msgs, count, err := channelHistoryPage(ctx, s.queriesForTx(tx), false, channelID, ownerID, offsetID, offsetDate, addOffset, maxID, minID, limit)
+	if err != nil {
+		return nil, 0, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return nil, 0, fmt.Errorf("commit channel history snapshot: %w", err)
+	}
+	return msgs, count, nil
+}
+
+// channelHistoryPage reads one page and the history count through qtx, which
+// must be one snapshot. The queries read for ownerID as channel_readers has it,
+// a participant row or a public reader, so the caller says which it serves and
+// gets ErrNotMember when the snapshot has the other: a public reader's page
+// must not be rendered as a member's.
+func channelHistoryPage(
+	ctx context.Context,
+	qtx Querier,
+	publicReader bool,
+	channelID, ownerID, offsetID, offsetDate, addOffset, maxID, minID int64,
+	limit int,
+) ([]ChannelMessage, int, error) {
 	countRow, err := qtx.CountChannelHistory(ctx, db.CountChannelHistoryParams{
 		ChannelID: channelID,
 		OwnerID:   ownerID,
@@ -1520,6 +1553,9 @@ func (s *Store) ChannelHistoryWithOffset(
 	}
 	if err != nil {
 		return nil, 0, fmt.Errorf("count channel history: %w", err)
+	}
+	if countRow.PublicReader != publicReader {
+		return nil, 0, ErrNotMember
 	}
 	postCount, err := channelPostUnreadSummaryCount(
 		countRow.Entitled,
@@ -1630,9 +1666,6 @@ func (s *Store) ChannelHistoryWithOffset(
 		for i, row := range rows {
 			msgs[i] = channelMessageFromFields(channelMsgFields(row))
 		}
-	}
-	if err := tx.Commit(ctx); err != nil {
-		return nil, 0, fmt.Errorf("commit channel history snapshot: %w", err)
 	}
 	return msgs, int(count), nil
 }

@@ -210,6 +210,37 @@ func (h *handlers) appendForwardChannels(
 	return append(chats, loaded...), nil
 }
 
+// appendForwardUsers adds to users those in refs that it does not hold yet,
+// rendered for viewerID.
+func (h *handlers) appendForwardUsers(
+	ctx context.Context, users []tg.UserClass, refs map[int64]bool, viewerID int64,
+) ([]tg.UserClass, error) {
+	missing := maps.Clone(refs)
+	for _, user := range users {
+		delete(missing, user.GetID())
+	}
+	if len(missing) == 0 {
+		return users, nil
+	}
+	loaded, err := h.loadUsers(ctx, missing, viewerID)
+	if err != nil {
+		return nil, err
+	}
+	return append(users, loaded...), nil
+}
+
+// addChannelEventForwardRefs collects what the forward headers of the posts
+// these events carry name.
+func addChannelEventForwardRefs(
+	events []store.ChannelEvent, msgs map[int64]store.ChannelMessage, users, channels map[int64]bool,
+) {
+	for _, ev := range events {
+		if ev.Type == store.EventNewMessage || ev.Type == store.EventEdit {
+			addChannelForwardRefs(msgs[ev.LocalID], users, channels)
+		}
+	}
+}
+
 // addChannelForwardRefs collects the user and channel a post's forward header
 // names, so the reply that carries the post carries them too.
 func addChannelForwardRefs(m store.ChannelMessage, users, channels map[int64]bool) {

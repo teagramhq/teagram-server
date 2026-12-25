@@ -7,6 +7,8 @@ package dbsqlite
 
 import (
 	"context"
+
+	"github.com/jackc/pgx/v5/pgtype"
 )
 
 const channelPollMessageLocalIDs = `-- name: ChannelPollMessageLocalIDs :many
@@ -75,6 +77,8 @@ WHERE cpm.channel_id = ?1
   AND cm.deleted = false
   AND (cm.expires_at IS NULL OR cm.expires_at > sqlite_now_unix_micros());
 
+
+
 `
 
 type PollByChannelMessageParams struct {
@@ -133,4 +137,90 @@ func (q *Queries) PollChannelMessageForViewer(ctx context.Context, arg PollChann
 	var i PollChannelMessageForViewerRow
 	err := row.Scan(&i.ChannelID, &i.LocalID)
 	return i, err
+}
+
+const pollsByChannelMessages = `-- name: PollsByChannelMessages :many
+SELECT cpm.local_id,
+       p.id, p.creator_id, p.question, p.description_entities, p.public_voters,
+       p.multiple_choice, p.quiz, p.shuffle_answers, p.revoting_disabled,
+       p.close_date, p.solution,
+       CAST(COALESCE(
+           p.closed OR (p.close_date IS NOT NULL AND p.close_date <= sqlite_now_unix_micros()), false
+       ) AS INTEGER) AS is_closed,
+       CAST((SELECT count(*) FROM poll_votes v WHERE v.poll_id = p.id) AS INTEGER) AS voter_count,
+       EXISTS (
+           SELECT 1 FROM poll_votes mine
+           WHERE mine.poll_id = p.id AND mine.voter_id = CAST(?1 AS INTEGER)
+       ) AS has_voted
+FROM polls p
+JOIN channel_poll_messages cpm ON cpm.poll_id = p.id
+JOIN channel_messages cm ON cm.channel_id = cpm.channel_id AND cm.local_id = cpm.local_id
+JOIN channels c ON c.id = cpm.channel_id AND c.deleted_at IS NULL
+WHERE cpm.channel_id = CAST(?2 AS INTEGER)
+  AND cpm.local_id IN (SELECT value FROM json_each(CAST(?3 AS TEXT)))
+  AND cm.deleted = false
+  AND (cm.expires_at IS NULL OR cm.expires_at > sqlite_now_unix_micros());
+
+`
+
+type PollsByChannelMessagesParams struct {
+	ViewerID  int64
+	ChannelID int64
+	LocalIds  []int64
+}
+
+type PollsByChannelMessagesRow struct {
+	LocalID             int64
+	ID                  int64
+	CreatorID           int64
+	Question            []byte
+	DescriptionEntities []byte
+	PublicVoters        bool
+	MultipleChoice      bool
+	Quiz                bool
+	ShuffleAnswers      bool
+	RevotingDisabled    bool
+	CloseDate           pgtype.Timestamptz
+	Solution            []byte
+	IsClosed            bool
+	VoterCount          int64
+	HasVoted            bool
+}
+
+// PollsByChannelMessages is PollByChannelMessage for a whole page of posts,
+// with each poll's closed state and voter count and whether this viewer voted.
+func (q *Queries) PollsByChannelMessages(ctx context.Context, arg PollsByChannelMessagesParams) ([]PollsByChannelMessagesRow, error) {
+	rows, err := q.db.QueryContext(ctx, pollsByChannelMessages, arg.ViewerID, arg.ChannelID, arg.LocalIds)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []PollsByChannelMessagesRow
+	for rows.Next() {
+		var i PollsByChannelMessagesRow
+		if err := rows.Scan(
+			&i.LocalID,
+			&i.ID,
+			&i.CreatorID,
+			&i.Question,
+			&i.DescriptionEntities,
+			&i.PublicVoters,
+			&i.MultipleChoice,
+			&i.Quiz,
+			&i.ShuffleAnswers,
+			&i.RevotingDisabled,
+			&i.CloseDate,
+			&i.Solution,
+			&i.IsClosed,
+			&i.VoterCount,
+			&i.HasVoted,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
 }

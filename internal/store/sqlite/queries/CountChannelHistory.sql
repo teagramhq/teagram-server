@@ -3,9 +3,9 @@ WITH RECURSIVE
 clock AS (
     SELECT sqlite_now_unix_micros() AS now
 ),
-member AS (
-    SELECT participant.available_min_id
-    FROM channel_participants AS participant
+member AS MATERIALIZED (
+    SELECT participant.available_min_id, participant.public_reader
+    FROM channel_readers AS participant
     JOIN channels AS channel
       ON channel.id = participant.channel_id AND channel.deleted_at IS NULL
     JOIN users AS viewer
@@ -198,7 +198,8 @@ SELECT summary.entitled AS entitled,
             WHEN plan.scan_unexpired THEN expiring.expiring_live - unexpired_scan.count
             ELSE 0 END AS expired_post_count,
        (expiring.expiring_ready AND expiring.corrupt) AS expiring_corrupt,
-       plan.scan_unexpired AS expired_backlog_larger
+       plan.scan_unexpired AS expired_backlog_larger,
+       coalesce((SELECT member.public_reader FROM member), 0) AS public_reader
 FROM summary
 CROSS JOIN service_count
 CROSS JOIN expiring_totals AS expiring

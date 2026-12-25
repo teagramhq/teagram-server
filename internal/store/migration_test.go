@@ -218,7 +218,8 @@ func TestOpenRequiresUserDeletedAt(t *testing.T) {
 			t.Error(err)
 		}
 	}()
-	if _, err := conn.Exec(ctx, "ALTER TABLE users DROP COLUMN deleted_at"); err != nil {
+	// CASCADE takes the views that read the column with it.
+	if _, err := conn.Exec(ctx, "ALTER TABLE users DROP COLUMN deleted_at CASCADE"); err != nil {
 		t.Fatal(err)
 	}
 	requireOpenMigrationError(t, ctx, dsn)

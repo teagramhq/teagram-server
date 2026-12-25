@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/binary"
 	"fmt"
+	"maps"
 	"slices"
 	"sort"
 	"time"
@@ -237,6 +238,10 @@ func channelMessageToTLWithStickerCatalog(m store.ChannelMessage, viewerID int64
 	case store.ChannelMessageActionSetMessagesTTL:
 		action = &tg.MessageActionSetMessagesTTL{Period: m.TTLPeriod}
 	case store.ChannelMessageActionEditPhoto:
+		if m.PictureWithheld {
+			action = &tg.MessageActionChatEditPhoto{Photo: &tg.PhotoEmpty{}}
+			break
+		}
 		if m.FileID == nil {
 			return nil, fmt.Errorf("channel photo service message %d has no file", m.LocalID)
 		}
@@ -1390,7 +1395,6 @@ func (h *handlers) buildChannelUpdates(ctx context.Context, channelID, viewerID 
 		return channelBatch{}, err
 	}
 
-	// Load files only for live messages; tombstones carry identity only.
 	chMsgs := make([]store.ChannelMessage, 0, len(msgs))
 	for _, m := range msgs {
 		chMsgs = append(chMsgs, m)
@@ -1401,17 +1405,48 @@ func (h *handlers) buildChannelUpdates(ctx context.Context, channelID, viewerID 
 	for _, message := range chMsgs {
 		msgs[message.LocalID] = message
 	}
-	files, err := h.loadChannelFiles(ctx, chMsgs)
+
+	peers, err := h.addChannelEvents(ctx, &b, channelID, viewerID, events, visibleEvents, msgs, broadcast)
 	if err != nil {
 		return channelBatch{}, err
 	}
+	channelRefs := map[int64]bool{channelID: true}
+	addChannelEventForwardRefs(visibleEvents, msgs, peers, channelRefs)
+	b.users, err = h.loadUsers(ctx, peers, viewerID)
+	if err != nil {
+		return channelBatch{}, err
+	}
+	b.chats, err = h.loadChannels(ctx, channelRefs, viewerID)
+	if err != nil {
+		return channelBatch{}, err
+	}
+	return b, nil
+}
+
+// addChannelEvents renders the visible events of one window into b, the single
+// serialisation of channel events for members and non-members alike. events is
+// the whole window read, msgs the posts it names with their polls attached. It
+// returns the user ids the updates reference.
+func (h *handlers) addChannelEvents(
+	ctx context.Context,
+	b *channelBatch,
+	channelID, viewerID int64,
+	events, visibleEvents []store.ChannelEvent,
+	msgs map[int64]store.ChannelMessage,
+	broadcast bool,
+) (map[int64]bool, error) {
+	// Load files only for live messages; tombstones carry identity only.
+	chMsgs := slices.Collect(maps.Values(msgs))
+	files, err := h.loadChannelFiles(ctx, chMsgs)
+	if err != nil {
+		return nil, err
+	}
 
 	peers := map[int64]bool{}
-	channelRefs := map[int64]bool{channelID: true}
 	for _, ev := range visibleEvents {
 		up, refs, upErr := h.channelEventToUpdate(ctx, channelID, viewerID, ev, msgs, files, broadcast)
 		if upErr != nil {
-			return channelBatch{}, upErr
+			return nil, upErr
 		}
 		if up == nil {
 			continue
@@ -1428,26 +1463,13 @@ func (h *handlers) buildChannelUpdates(ctx context.Context, channelID, viewerID 
 		for _, id := range refs {
 			peers[id] = true
 		}
-		switch ev.Type {
-		case store.EventNewMessage, store.EventEdit:
-			addChannelForwardRefs(msgs[ev.LocalID], peers, channelRefs)
-		}
 	}
 	// When truncated, pts advertised is the last included event's pts, not
 	// the channel's current pts — that is the whole point of the bound.
 	if b.more && len(events) > 0 {
 		b.currentPts = events[len(events)-1].Pts
 	}
-
-	b.users, err = h.loadUsers(ctx, peers, viewerID)
-	if err != nil {
-		return channelBatch{}, err
-	}
-	b.chats, err = h.loadChannels(ctx, channelRefs, viewerID)
-	if err != nil {
-		return channelBatch{}, err
-	}
-	return b, nil
+	return peers, nil
 }
 
 // channelEventToUpdate builds the wire update for one channel event, returning
