@@ -11,7 +11,8 @@ import (
 	"github.com/teagramhq/teagram-server/internal/pgtest"
 )
 
-// Every read of a profile photo stops at a deleted account, and the photo that
+// Every read of a profile photo stops at a deleted account or a file that is not
+// a photo, and the photo that
 // comes with UsersByIDForViewer is the one CurrentProfilePhotoIDsForViewer
 // gives. Runs on both dialects.
 func TestProfilePhotoReadsFollowViewerAndDeletion(t *testing.T) {
@@ -71,9 +72,15 @@ func TestProfilePhotoReadsFollowViewerAndDeletion(t *testing.T) {
 		if !maps.Equal(current, want) {
 			t.Errorf("%s: current photo ids = %v, want %v", state, current, want)
 		}
-		users, withUsers, err := s.UsersByIDForViewer(ctx, []int64{owner.ID, viewer.ID}, viewer.ID)
+		users, err := s.UsersByIDForViewer(ctx, []int64{owner.ID, viewer.ID}, viewer.ID)
 		if err != nil {
 			t.Fatalf("%s: users with photos: %v", state, err)
+		}
+		withUsers := map[int64]int64{}
+		for id, user := range users {
+			if user.ProfilePhotoID != 0 {
+				withUsers[id] = user.ProfilePhotoID
+			}
 		}
 		if len(users) != 2 || !maps.Equal(withUsers, want) {
 			t.Errorf("%s: users = %d with photos %v, want 2 with %v", state, len(users), withUsers, want)
@@ -114,4 +121,16 @@ func TestProfilePhotoReadsFollowViewerAndDeletion(t *testing.T) {
 		t.Fatalf("mark owner deleted: %v", err)
 	}
 	check("deleted", false)
+	if _, err := s.pool.Exec(ctx, `UPDATE users SET deleted_at = NULL WHERE id = $1`, owner.ID); err != nil {
+		t.Fatalf("restore owner: %v", err)
+	}
+	check("restored", true)
+	// The schema admits no unstored photo, so the media kind is what a current
+	// file can fail on.
+	if _, err := s.pool.Exec(ctx,
+		`UPDATE files SET media_kind = 'document', width = NULL, height = NULL, subtype_rights = NULL WHERE id = $1`,
+		file.ID); err != nil {
+		t.Fatalf("turn the file into a document: %v", err)
+	}
+	check("not a photo", false)
 }

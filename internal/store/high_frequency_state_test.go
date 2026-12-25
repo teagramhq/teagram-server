@@ -1334,7 +1334,7 @@ func TestHighFrequencyStatusOverlayCoversUserHydrationPaths(t *testing.T) {
 			return user, nil
 		}},
 		{name: "UsersByIDForViewer", sqliteSupported: true, read: func() (User, error) {
-			users, _, err := s.UsersByIDForViewer(ctx, []int64{target.ID}, owner.ID)
+			users, err := s.UsersByIDForViewer(ctx, []int64{target.ID}, owner.ID)
 			if err != nil {
 				return User{}, err
 			}
@@ -1342,7 +1342,7 @@ func TestHighFrequencyStatusOverlayCoversUserHydrationPaths(t *testing.T) {
 			if !ok {
 				return User{}, fmt.Errorf("user %d was not found", target.ID)
 			}
-			return user, nil
+			return user.User, nil
 		}},
 		{name: "UserByPhone", sqliteSupported: true, read: func() (User, error) {
 			user, ok, err := s.UserByPhone(ctx, target.Phone)
@@ -1434,7 +1434,7 @@ func TestHighFrequencyStatusOverlayCoversUserHydrationPaths(t *testing.T) {
 			if !ok {
 				return User{}, fmt.Errorf("user %d was not hydrated", target.ID)
 			}
-			return user, nil
+			return user.User, nil
 		}},
 		{name: "ChatInfoForMemberSnapshot", read: func() (User, error) {
 			snapshot, err := s.ChatInfoForMemberSnapshot(ctx, owner.ID, []int64{chat.ID})
@@ -1546,7 +1546,7 @@ func TestHighFrequencyHydrationReadsRetryOverlappingFlushes(t *testing.T) {
 		}},
 		{name: "chat history", read: func() (User, error) {
 			snapshot, err := s.ChatHistoryForMemberSnapshot(ctx, owner.ID, chat.ID, 0, 0, 0, 20)
-			return snapshot.Users[target.ID], err
+			return snapshot.Users[target.ID].User, err
 		}},
 		{name: "chat info", read: func() (User, error) {
 			snapshot, err := s.ChatInfoForMemberSnapshot(ctx, owner.ID, []int64{chat.ID})

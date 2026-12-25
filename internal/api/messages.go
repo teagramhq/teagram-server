@@ -1149,7 +1149,7 @@ func (h *handlers) chatHistory(r *mtproto.Request, snapshot store.ChatHistorySna
 			tlMsgs[i] = h.messageToTL(m, createUsers, files, nil, reactionsByMsg[m.LocalID], h.dcID)
 		}
 	}
-	users, err := h.renderUsers(r.Ctx, snapshot.Users, r.UserID, snapshot.EntitledUsers, nil, snapshot.ProfilePhotoIDs)
+	users, err := h.renderUsers(r.Ctx, snapshot.Users, r.UserID, snapshot.EntitledUsers, nil)
 	if err != nil {
 		h.log.Error("get history users", "err", err)
 		return nil, errInternal

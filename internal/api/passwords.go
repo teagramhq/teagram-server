@@ -272,7 +272,7 @@ func (h *handlers) handleCheckPasswordWithConn(c *mtproto.Conn, r *mtproto.Reque
 		return nil, errInternal
 	}
 	self := h.userTL(user)
-	if err := h.attachCurrentProfilePhotos(r.Ctx, userID, []store.User{user}, []*tg.User{self}); err != nil {
+	if err := h.attachCurrentProfilePhotos(r.Ctx, userID, []*tg.User{self}); err != nil {
 		h.log.Error("check password: load profile photo", "user_id", userID, "err", err)
 		return nil, errInternal
 	}
