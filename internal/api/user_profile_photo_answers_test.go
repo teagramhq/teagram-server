@@ -522,24 +522,40 @@ func TestSignInAnswerCarriesTheCurrentPhoto(t *testing.T) {
 	}
 
 	handlers := api.SharedHandlersForTest(f.s)
+	// userID is the account the server resolves for the key: none while the
+	// login is pending, the owner once an attempt has promoted it.
+	var userID int64
 	request := func(body bin.Encoder) *mtproto.Request {
 		t.Helper()
 		var buf bin.Buffer
 		if err := body.Encode(&buf); err != nil {
 			t.Fatalf("encode request: %v", err)
 		}
-		return &mtproto.Request{Ctx: ctx, AuthKeyID: authKeyID, Buf: &buf}
+		return &mtproto.Request{Ctx: ctx, UserID: userID, AuthKeyID: authKeyID, Buf: &buf}
 	}
-	result, err := api.HandleGetPassword(handlers, request(&tg.AccountGetPasswordRequest{}))
-	if err != nil {
-		t.Fatalf("account.getPassword: %v", err)
+	checkPassword := func() (bin.Encoder, error) {
+		t.Helper()
+		result, err := api.HandleGetPassword(handlers, request(&tg.AccountGetPasswordRequest{}))
+		if err != nil {
+			t.Fatalf("account.getPassword: %v", err)
+		}
+		state := resultAs[*tg.AccountPassword](t, result)
+		proof, err := auth.PasswordHash([]byte(password), state.SRPID, state.SRPB, state.SecureRandom, state.CurrentAlgo)
+		if err != nil {
+			t.Fatalf("make SRP proof: %v", err)
+		}
+		return api.HandleCheckPassword(handlers, request(&tg.AuthCheckPasswordRequest{Password: proof}))
 	}
-	state := resultAs[*tg.AccountPassword](t, result)
-	proof, err := auth.PasswordHash([]byte(password), state.SRPID, state.SRPB, state.SecureRandom, state.CurrentAlgo)
-	if err != nil {
-		t.Fatalf("make SRP proof: %v", err)
+
+	channelExec(t, ctx, f.dsn, "ALTER TABLE profile_photo_state RENAME TO profile_photo_state_gone")
+	_, err = checkPassword()
+	if got := rpcMessage(t, err); got != "INTERNAL" {
+		t.Fatalf("auth.checkPassword without the photo lookup = %s, want INTERNAL", got)
 	}
-	result, err = api.HandleCheckPassword(handlers, request(&tg.AuthCheckPasswordRequest{Password: proof}))
+	channelExec(t, ctx, f.dsn, "ALTER TABLE profile_photo_state_gone RENAME TO profile_photo_state")
+
+	userID = f.owner
+	result, err := checkPassword()
 	if err != nil {
 		t.Fatalf("auth.checkPassword: %v", err)
 	}
