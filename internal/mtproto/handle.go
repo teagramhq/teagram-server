@@ -585,8 +585,10 @@ func (s *Server) handleWithHandler(c *Conn, req *Request, handler Handler) (err 
 			}
 			defer admission.finish()
 		}
+		upfront := len(container.Messages)
 		if c != nil {
-			c.queueAckRecords(req.ackAdmission, containerAcks(&container)...)
+			upfront = c.upfrontAckEntries(container.Messages)
+			c.queueAckRecords(req.ackAdmission, containerAcks(container.Messages[:upfront])...)
 		}
 		for i := range container.Messages {
 			// An earlier entry may have committed a temporary key's bind. Later
@@ -616,7 +618,7 @@ func (s *Server) handleWithHandler(c *Conn, req *Request, handler Handler) (err 
 				frame:                 req.inspection(),
 				Ctx:                   req.Ctx,
 				admission:             admission,
-				ackQueued:             true,
+				ackQueued:             i < upfront,
 			}
 			if barrier := req.sessionCreatedBarrier; barrier != nil {
 				if requestBodyHasDeclaredLayer(child) {

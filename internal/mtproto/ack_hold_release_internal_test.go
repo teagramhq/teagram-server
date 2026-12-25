@@ -925,6 +925,126 @@ func concurrentCounters(handle func(*Conn, *Request) error) Handler {
 	return ConcurrentRPCs(UnpackInvokeWithAfterMsg(HandlerFunc(handle), nil), tg.MessagesGetSearchCountersRequestTypeID)
 }
 
+// Within a container, an entry that can change the authorization is not
+// acknowledged before its turn, and neither is anything behind it.
+func TestContainerEntriesBehindAChangeAreNotAcknowledgedUpfront(t *testing.T) {
+	t.Parallel()
+	const aheadID, changeID, behindID, containerID, nestedID = 1 << 32, 2 << 32, 3 << 32, 4 << 32, 5 << 32
+	for _, test := range []struct {
+		name   string
+		change bin.Encoder
+		nested bool
+	}{
+		{name: "sign in", change: &tg.AuthSignInRequest{}},
+		{name: "log out", change: &tg.AuthLogOutRequest{}},
+		{name: "nested container", change: &tg.AuthLogOutRequest{}, nested: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				ahead, change := make(chan struct{}), make(chan struct{})
+				store := &logoutReadAheadAckStore{key: ackTestKey()}
+				store.user.Store(7)
+				s := serveHoldRelease(t, store, HandlerFunc(func(c *Conn, req *Request) error {
+					switch req.MsgID {
+					case aheadID:
+						<-ahead
+					case changeID:
+						<-change
+					}
+					return c.SendResult(req, &tg.BoolTrue{})
+				}))
+
+				entry := containerMessage(t, changeID, test.change)
+				if test.nested {
+					entry = containerMessage(t, nestedID, &proto.MessageContainer{Messages: []proto.Message{entry}})
+				}
+				s.send(containerID, &proto.MessageContainer{Messages: []proto.Message{
+					containerMessage(t, aheadID, &tg.HelpGetConfigRequest{}),
+					entry,
+					containerMessage(t, behindID, &tg.HelpGetConfigRequest{}),
+				}})
+
+				if !s.ackedAtDeadline(aheadID) {
+					t.Error("the entry ahead of the change missed its ACK deadline")
+				}
+				for _, id := range []int64{changeID, behindID} {
+					if hasAckMessageID(t, s.wire.registrationTestFrameConn, s.key, id) {
+						t.Errorf("entry %d was acknowledged before the change's turn", id>>32)
+					}
+				}
+				close(ahead)
+				if !s.ackedAtDeadline(changeID) {
+					t.Error("the running change missed its ACK deadline")
+				}
+				if hasAckMessageID(t, s.wire.registrationTestFrameConn, s.key, behindID) {
+					t.Error("the entry behind the running change was acknowledged")
+				}
+				close(change)
+				s.close()
+			})
+		})
+	}
+}
+
+// A change waiting for concurrent requests is acknowledged only once that wait
+// ends and dispatch takes it up.
+func TestChangeWaitingForConcurrentRPCIsNotAcknowledged(t *testing.T) {
+	t.Parallel()
+	const countersID, changeID, containerID = 1 << 32, 2 << 32, 3 << 32
+	key := ackTestKey()
+	for _, test := range []struct {
+		name      string
+		change    bin.Encoder
+		container bool
+	}{
+		{name: "log out", change: &tg.AuthLogOutRequest{}},
+		{name: "log out in a container", change: &tg.AuthLogOutRequest{}, container: true},
+		{name: "reset own authorization", change: &tg.AccountResetAuthorizationRequest{Hash: key.IntID()}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				counters, change := make(chan struct{}), make(chan struct{})
+				store := &logoutReadAheadAckStore{key: key}
+				store.user.Store(7)
+				handler := ConcurrentRPCBarriers(ConcurrentRPCs(HandlerFunc(func(c *Conn, req *Request) error {
+					switch req.MsgID {
+					case countersID:
+						<-counters
+					case changeID:
+						<-change
+					}
+					return c.SendResult(req, &tg.BoolTrue{})
+				}), tg.MessagesGetSearchCountersRequestTypeID),
+					tg.AuthLogOutRequestTypeID, tg.AccountResetAuthorizationRequestTypeID)
+				s := serveHoldRelease(t, store, handler)
+
+				search := &tg.MessagesGetSearchCountersRequest{Peer: &tg.InputPeerEmpty{}}
+				if test.container {
+					s.send(containerID, &proto.MessageContainer{Messages: []proto.Message{
+						containerMessage(t, countersID, search),
+						containerMessage(t, changeID, test.change),
+					}})
+				} else {
+					s.send(countersID, search)
+					s.send(changeID, test.change)
+				}
+
+				if s.ackedAtDeadline(changeID) {
+					t.Error("acknowledged while waiting for the concurrent request")
+				}
+				close(counters)
+				if !s.ackedAtDeadline(changeID) {
+					t.Error("the running change missed its ACK deadline")
+				}
+				close(change)
+				s.close()
+			})
+		})
+	}
+}
+
 func containerMessage(t *testing.T, msgID int64, body bin.Encoder) proto.Message {
 	t.Helper()
 	var b bin.Buffer

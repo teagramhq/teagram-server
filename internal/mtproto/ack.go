@@ -80,13 +80,13 @@ func (a *readAheadAckAdmission) acknowledged() bool {
 	})
 }
 
-// containerAcks returns the ids of the content messages in container, so a
-// whole container is owed acknowledgement before its first entry runs. An
+// containerAcks returns the ids of the content messages among a container's
+// entries, so they are owed acknowledgement before the first one runs. An
 // entry queued behind a slow one would otherwise go unacknowledged until its
 // own turn.
-func containerAcks(container *proto.MessageContainer) []queuedAck {
+func containerAcks(messages []proto.Message) []queuedAck {
 	var acks []queuedAck
-	for _, m := range container.Messages {
+	for _, m := range messages {
 		typeID, err := (&bin.Buffer{Buf: m.Body}).PeekID()
 		if err != nil {
 			continue
@@ -422,7 +422,10 @@ type frameHold struct {
 	pending []authorizationChange // guarded by writeMu
 	// kept is set once a change may have taken effect, or when the frame's
 	// changes cannot be listed. Guarded by writeMu.
-	kept     bool
+	kept bool
+	// unlisted is set when the frame's changes cannot all be listed, so any of
+	// its requests may be one.
+	unlisted bool
 	released atomic.Bool // read by the peer reader, which must not take writeMu
 	// lapses is the newest pending msg_id while no pending change runs, else 0.
 	// Once it is too old to execute, so are the others. Read by the peer reader.
@@ -465,15 +468,52 @@ func (c *Conn) holdFrameAcks(req *Request, allowReCaptcha bool, oldestMsgTime fu
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
 	hold := &frameHold{session: c.sessionID, oldestMsgTime: oldestMsgTime}
-	hold.kept = changes.judge(c.AuthKeyID(), req.KeyKind, c.signUpClosed, oldestMsgTime(),
+	hold.unlisted = changes.judge(c.AuthKeyID(), req.KeyKind, c.signUpClosed, oldestMsgTime(),
 		c.rpcReplay.answeredIn(c.authKey.IntID(), c.sessionID),
 		func(change authorizationChange) { hold.pending = append(hold.pending, change) })
+	hold.kept = hold.unlisted
 	hold.updateLapseLocked()
 	if !hold.kept && len(hold.pending) == 0 {
 		hold = nil
 	}
 	c.frameHold = hold
 	return hold
+}
+
+// mayChangeLocked reports whether request msgID can still change the
+// authorization. writeMu must be held.
+func (h *frameHold) mayChangeLocked(msgID int64) bool {
+	return h.unlisted || slices.ContainsFunc(h.pending, func(change authorizationChange) bool {
+		return change.msgID == msgID
+	})
+}
+
+// ackWaitsForTurn reports whether request msgID of the admitted frame is left
+// unacknowledged until dispatch takes it up, because it can change the
+// authorization.
+func (c *Conn) ackWaitsForTurn(msgID int64) bool {
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+	return c.frameHold != nil && c.frameHold.mayChangeLocked(msgID)
+}
+
+// upfrontAckEntries returns how many leading entries of a container may be
+// acknowledged before the first one runs: those ahead of any request that can
+// still change the authorization, which a nested container may carry.
+func (c *Conn) upfrontAckEntries(messages []proto.Message) int {
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+	hold := c.frameHold
+	if hold == nil || hold.released.Load() {
+		return len(messages)
+	}
+	for i, m := range messages {
+		typeID, err := (&bin.Buffer{Buf: m.Body}).PeekID()
+		if hold.mayChangeLocked(m.ID) || (err == nil && typeID == proto.MessageContainerTypeID) {
+			return i
+		}
+	}
+	return len(messages)
 }
 
 // startHeldChange keeps the hold past the msg_id window once dispatch takes up
@@ -581,7 +621,7 @@ func (c *Conn) classifyReadAheadAcks(frame []byte, binding *readAheadAckBinding,
 		if err := container.Decode(body); err != nil {
 			return admission
 		}
-		admission.held = containerAcks(&container)
+		admission.held = containerAcks(container.Messages)
 	} else if needsAck(int(msg.SeqNo), typeID) {
 		admission.held = []queuedAck{{
 			messageID: msg.MessageID, rpcTypeID: typeID, typeIDKnown: true,
