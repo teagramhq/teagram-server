@@ -5,8 +5,10 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gotd/td/tg"
+	"github.com/jackc/pgx/v5"
 
 	"github.com/teagramhq/teagram-server/internal/api"
 	"github.com/teagramhq/teagram-server/internal/store"
@@ -31,7 +33,7 @@ func chatCopiesSnapshot(t *testing.T, s *store.Store, chatID int64, users ...sto
 }
 
 type editableChatMessages struct {
-	text, photo, document, sticker int
+	text, photo, document, sticker, gif, video int
 }
 
 func sendEditableChatMessages(t *testing.T, s *store.Store, author store.User, chatID, firstID int64) editableChatMessages {
@@ -81,7 +83,23 @@ func sendEditableChatMessages(t *testing.T, s *store.Store, author store.User, c
 	if err != nil {
 		t.Fatalf("send sticker: %v", err)
 	}
+	// The stored subtype, not the name or type, decides which right a caption needs.
+	sendDocument := func(id int64, attribute tg.DocumentAttributeClass) int {
+		t.Helper()
+		saveParts(t, s, author.ID, id, []byte("file"))
+		media := uploadedDocument(id, 1, "source.bin", "application/octet-stream")
+		media.Attributes = []tg.DocumentAttributeClass{attribute}
+		sent, err := api.SendMediaForTest(s, author.ID, blobs, api.TestMaxUserStorageBytes, &tg.MessagesSendMediaRequest{
+			Peer: peer, Media: media, Message: "original media caption", RandomID: id,
+		})
+		if err != nil {
+			t.Fatalf("send %T: %v", attribute, err)
+		}
+		return messageOf(t, sent).ID
+	}
 	return editableChatMessages{
+		gif:      sendDocument(firstID+4, &tg.DocumentAttributeAnimated{}),
+		video:    sendDocument(firstID+5, &tg.DocumentAttributeVideo{}),
 		text:     messageOf(t, text).ID,
 		photo:    messageOf(t, photo).ID,
 		document: messageOf(t, document).ID,
@@ -102,15 +120,16 @@ func TestBasicChatEditFollowsDefaultRestrictions(t *testing.T) {
 		name   string
 		rights tg.ChatBannedRights
 		// whether the member's edit is refused
-		text, photo, document, sticker bool
+		text, photo, document, sticker, gif, video bool
 	}{
-		{name: "send messages", rights: tg.ChatBannedRights{SendMessages: true}, text: true, photo: true, document: true, sticker: true},
+		{name: "send messages", rights: tg.ChatBannedRights{SendMessages: true}, text: true, photo: true, document: true, sticker: true, gif: true, video: true},
 		{name: "send plain", rights: tg.ChatBannedRights{SendPlain: true}, text: true},
-		{name: "send media", rights: tg.ChatBannedRights{SendMedia: true}, photo: true, document: true, sticker: true},
+		{name: "send media", rights: tg.ChatBannedRights{SendMedia: true}, photo: true, document: true, sticker: true, gif: true, video: true},
 		{name: "send photos", rights: tg.ChatBannedRights{SendPhotos: true}, photo: true},
-		{name: "send docs", rights: tg.ChatBannedRights{SendDocs: true}, document: true, sticker: true},
+		{name: "send docs", rights: tg.ChatBannedRights{SendDocs: true}, document: true, sticker: true, gif: true, video: true},
 		{name: "send stickers", rights: tg.ChatBannedRights{SendStickers: true}, sticker: true},
-		{name: "send gifs", rights: tg.ChatBannedRights{SendGifs: true}},
+		{name: "send gifs", rights: tg.ChatBannedRights{SendGifs: true}, gif: true},
+		{name: "send videos", rights: tg.ChatBannedRights{SendVideos: true}, video: true},
 		{name: "change info", rights: tg.ChatBannedRights{ChangeInfo: true}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -137,6 +156,8 @@ func TestBasicChatEditFollowsDefaultRestrictions(t *testing.T) {
 				{kind: "photo caption", localID: memberOwn.photo, refused: tc.photo},
 				{kind: "document caption", localID: memberOwn.document, refused: tc.document},
 				{kind: "sticker caption", localID: memberOwn.sticker, refused: tc.sticker},
+				{kind: "gif caption", localID: memberOwn.gif, refused: tc.gif},
+				{kind: "video caption", localID: memberOwn.video, refused: tc.video},
 			} {
 				before := chatCopiesSnapshot(t, s, chatID, g.creator, member, other)
 				err := editChatMessageText(s, member, chatID, edit.localID, "edited "+edit.kind)
@@ -154,7 +175,10 @@ func TestBasicChatEditFollowsDefaultRestrictions(t *testing.T) {
 				}
 			}
 
-			for _, localID := range []int{creatorOwn.text, creatorOwn.photo, creatorOwn.document, creatorOwn.sticker} {
+			for _, localID := range []int{
+				creatorOwn.text, creatorOwn.photo, creatorOwn.document,
+				creatorOwn.sticker, creatorOwn.gif, creatorOwn.video,
+			} {
 				if err := editChatMessageText(s, g.creator, chatID, localID, "creator edit"); err != nil {
 					t.Errorf("creator edit of %d: %v", localID, err)
 				}
@@ -199,5 +223,82 @@ func TestBasicChatRestrictionDoesNotStopClosingAPoll(t *testing.T) {
 	}
 	if !stored.Closed {
 		t.Fatal("poll is still open after the close was accepted")
+	}
+}
+
+// An edit that waits for any of its locks must follow a save answered while it
+// waited, so the restrictions are read only after the last of them.
+func TestBasicChatEditReadsRestrictionsAfterItsLocks(t *testing.T) {
+	t.Parallel()
+	for i, tc := range []struct {
+		name string
+		hold string // takes, for the member, a lock the edit needs
+	}{
+		{name: "owner lock", hold: `SELECT pg_advisory_xact_lock($1)`},
+		{name: "message copy lock", hold: `SELECT local_id FROM messages WHERE owner_id = $1 FOR UPDATE`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ctx := context.Background()
+			s, dsn := openStoreDSN(t)
+			member := chatUser(t, s, 9702)
+			g := newDefaultRightsGroup(t, s, false, 9701, member)
+			own := sendEditableChatMessages(t, s, member, g.chat.ID, int64(97000+i*100))
+			before := chatCopiesSnapshot(t, s, g.chat.ID, g.creator, member)
+
+			connect := func() *pgx.Conn {
+				conn, err := pgx.Connect(ctx, dsn)
+				if err != nil {
+					t.Fatalf("connect: %v", err)
+				}
+				t.Cleanup(func() { _ = conn.Close(context.Background()) }) //nolint:errcheck // best-effort close
+				return conn
+			}
+			observer := connect()
+			holder, err := connect().Begin(ctx)
+			if err != nil {
+				t.Fatalf("begin holder: %v", err)
+			}
+			defer func() { _ = holder.Rollback(context.Background()) }() //nolint:errcheck // no-op after release
+			if _, err = holder.Exec(ctx, tc.hold, member.ID); err != nil {
+				t.Fatalf("hold %s: %v", tc.name, err)
+			}
+
+			done := make(chan error, 1)
+			go func() { done <- editChatMessageText(s, member, g.chat.ID, own.photo, "edited") }()
+			deadline := time.Now().Add(time.Minute)
+			for blocked := false; !blocked; time.Sleep(10 * time.Millisecond) {
+				select {
+				case err = <-done:
+					t.Fatalf("edit finished without waiting for the %s: %v", tc.name, err)
+				default:
+				}
+				if time.Now().After(deadline) {
+					t.Fatalf("edit never waited for the %s", tc.name)
+				}
+				if err = observer.QueryRow(ctx, `
+					SELECT EXISTS (
+						SELECT 1 FROM pg_stat_activity
+						WHERE datname = current_database() AND wait_event_type = 'Lock'
+					)`).Scan(&blocked); err != nil {
+					t.Fatalf("inspect blocked edit: %v", err)
+				}
+			}
+
+			if _, rpc := g.save(t, g.creator.ID, tg.ChatBannedRights{SendPhotos: true}); rpc != "" {
+				t.Fatalf("save while the edit waits: %s", rpc)
+			}
+			if err = holder.Rollback(ctx); err != nil {
+				t.Fatalf("release %s: %v", tc.name, err)
+			}
+
+			err = <-done
+			if err == nil || rpcMessage(t, err) != "CHAT_WRITE_FORBIDDEN" {
+				t.Fatalf("edit released after the save = %v, want CHAT_WRITE_FORBIDDEN", err)
+			}
+			if after := chatCopiesSnapshot(t, s, g.chat.ID, g.creator, member); after != before {
+				t.Fatalf("refused edit changed the chat:\nbefore\n%s\nafter\n%s", before, after)
+			}
+		})
 	}
 }

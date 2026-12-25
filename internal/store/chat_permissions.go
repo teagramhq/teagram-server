@@ -76,7 +76,7 @@ func checkMessageRestriction(rights []string, exempt, media bool, mediaRights []
 func checkChatEditRestriction(ctx context.Context, qtx Querier, msg db.Message) error {
 	chat, err := qtx.ChatByID(ctx, msg.PeerID)
 	if err != nil {
-		return fmt.Errorf("load chat restrictions: %w", err)
+		return fmt.Errorf("load chat %d restrictions: %w", msg.PeerID, err)
 	}
 	if msg.OwnerID == chat.CreatorID || len(chat.DefaultBannedRights) == 0 {
 		return nil
@@ -88,7 +88,7 @@ func checkChatEditRestriction(ctx context.Context, qtx Querier, msg db.Message) 
 	case msg.FileID != 0:
 		media, err := qtx.FileMediaRightsForPost(ctx, msg.FileID)
 		if err != nil {
-			return fmt.Errorf("load edited file media rights: %w", err)
+			return fmt.Errorf("load file %d media rights: %w", msg.FileID, err)
 		}
 		mediaRights = media.SubtypeRights
 	}
