@@ -126,6 +126,10 @@ func (c *Conn) queueInitialRPCAck(req *Request, rpcTypeID uint32) {
 func (c *Conn) queueAckRecords(admission *readAheadAckAdmission, acks ...queuedAck) {
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
+	c.queueAckRecordsLocked(admission, acks...)
+}
+
+func (c *Conn) queueAckRecordsLocked(admission *readAheadAckAdmission, acks ...queuedAck) {
 	// The ordinary ACK of a prefetched request binds its queued copies too.
 	if admission != nil {
 		for i := range acks {
@@ -431,6 +435,11 @@ type frameHold struct {
 	// Once it is too old to execute, so are the others. Read by the peer reader.
 	lapses        atomic.Int64
 	oldestMsgTime func() time.Time
+	// behind is a container's entries from the first one left unacknowledged, in
+	// socket order, and admission is what they are acknowledged under. SeqNo is
+	// cleared once dispatch takes an entry up. Guarded by writeMu.
+	behind    []proto.Message
+	admission *readAheadAckAdmission
 }
 
 // active returns h while it still holds acknowledgements, else nil.
@@ -497,23 +506,76 @@ func (c *Conn) ackWaitsForTurn(msgID int64) bool {
 	return c.frameHold != nil && c.frameHold.mayChangeLocked(msgID)
 }
 
-// upfrontAckEntries returns how many leading entries of a container may be
-// acknowledged before the first one runs: those ahead of any request that can
-// still change the authorization, which a nested container may carry.
-func (c *Conn) upfrontAckEntries(messages []proto.Message) int {
-	c.writeMu.Lock()
-	defer c.writeMu.Unlock()
-	hold := c.frameHold
-	if hold == nil || hold.released.Load() {
+// eligibleLocked returns how many leading entries of a container are ahead of
+// any request that can still change the authorization, which a nested container
+// may carry. writeMu must be held.
+func (h *frameHold) eligibleLocked(messages []proto.Message) int {
+	if h.released.Load() {
 		return len(messages)
 	}
 	for i, m := range messages {
 		typeID, err := (&bin.Buffer{Buf: m.Body}).PeekID()
-		if hold.mayChangeLocked(m.ID) || (err == nil && typeID == proto.MessageContainerTypeID) {
+		if h.mayChangeLocked(m.ID) || (err == nil && typeID == proto.MessageContainerTypeID) {
 			return i
 		}
 	}
 	return len(messages)
+}
+
+// queueContainerAcks acknowledges ahead of their turn the entries of a container
+// that no change holds back. It returns how many those are, and whether the hold
+// keeps the rest, to acknowledge them once the changes ahead are refused.
+func (c *Conn) queueContainerAcks(admission *readAheadAckAdmission, messages []proto.Message) (int, bool) {
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+	hold, n := c.frameHold, len(messages)
+	if hold != nil {
+		n = hold.eligibleLocked(messages)
+	}
+	c.queueAckRecordsLocked(admission, containerAcks(messages[:n])...)
+	// A nested container leaves the outer one's entries in place.
+	if n == len(messages) || hold.behind != nil {
+		return n, false
+	}
+	hold.behind, hold.admission = slices.Clone(messages[n:]), admission
+	return n, true
+}
+
+// takeContainerEntry reports whether the entry dispatch is taking up has been
+// acknowledged. One that has not is left for dispatch to acknowledge.
+func (c *Conn) takeContainerEntry(msgID int64) bool {
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+	behind := c.frameHold.behind
+	for i := range behind {
+		if behind[i].ID == msgID {
+			behind[i].SeqNo = 0
+			return false
+		}
+	}
+	return true
+}
+
+// holdAdoptedChanges judges the frame again under the identity a bind of its own
+// gave the connection: an unbound temporary key can only bind, while the key it
+// adopted can also sign in, sign out and reset.
+func (c *Conn) holdAdoptedChanges(req *Request, oldestMsgTime func() time.Time) {
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+	hold := c.frameHold
+	if hold == nil || hold.session != req.SessionID {
+		return
+	}
+	// The frame was listed on admission, and whether it could be listed in full
+	// does not depend on the key.
+	req.inspection().changes.judge(c.AuthKeyID(), c.keyKind(), c.signUpClosed, oldestMsgTime(),
+		c.rpcReplay.answeredIn(c.authKey.IntID(), c.sessionID),
+		func(change authorizationChange) {
+			if !hold.mayChangeLocked(change.msgID) {
+				hold.pending = append(hold.pending, change)
+			}
+		})
+	hold.updateLapseLocked()
 }
 
 // startHeldChange keeps the hold past the msg_id window once dispatch takes up
@@ -565,6 +627,10 @@ func (c *Conn) settleHeldLocked(session, msgID int64, result RPCResultClass) {
 	if !hold.kept && len(hold.pending) == 0 {
 		hold.released.Store(true)
 	}
+	// A change that may have taken effect stays pending, so nothing passes it.
+	n := hold.eligibleLocked(hold.behind)
+	c.queueAckRecordsLocked(hold.admission, containerAcks(hold.behind[:n])...)
+	hold.behind = hold.behind[n:]
 	// Even a hold that stays may now lapse by age, which the reader schedules.
 	c.signalAnswer()
 }

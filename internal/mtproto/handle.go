@@ -585,10 +585,9 @@ func (s *Server) handleWithHandler(c *Conn, req *Request, handler Handler) (err 
 			}
 			defer admission.finish()
 		}
-		upfront := len(container.Messages)
+		upfront, held := len(container.Messages), false
 		if c != nil {
-			upfront = c.upfrontAckEntries(container.Messages)
-			c.queueAckRecords(req.ackAdmission, containerAcks(container.Messages[:upfront])...)
+			upfront, held = c.queueContainerAcks(req.ackAdmission, container.Messages)
 		}
 		for i := range container.Messages {
 			// An earlier entry may have committed a temporary key's bind. Later
@@ -598,6 +597,10 @@ func (s *Server) handleWithHandler(c *Conn, req *Request, handler Handler) (err 
 				return err
 			}
 			m := container.Messages[i]
+			ackQueued := i < upfront
+			if !ackQueued && held {
+				ackQueued = c.takeContainerEntry(m.ID)
+			}
 			child := &Request{
 				AuthKeyID:             req.AuthKeyID,
 				UserID:                req.UserID,
@@ -618,7 +621,7 @@ func (s *Server) handleWithHandler(c *Conn, req *Request, handler Handler) (err 
 				frame:                 req.inspection(),
 				Ctx:                   req.Ctx,
 				admission:             admission,
-				ackQueued:             i < upfront,
+				ackQueued:             ackQueued,
 			}
 			if barrier := req.sessionCreatedBarrier; barrier != nil {
 				if requestBodyHasDeclaredLayer(child) {
@@ -768,5 +771,6 @@ func (s *Server) adoptCommittedBinding(c *Conn, admission *rpcAdmission, req *Re
 	req.Provisional = resolved.provisional
 	req.AuthKeyID = resolved.AuthorizationKeyID()
 	req.KeyKind = AuthKeyTemporaryBound
+	c.holdAdoptedChanges(req, s.oldestExecutableMsgTime)
 	return nil
 }

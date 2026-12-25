@@ -925,6 +925,140 @@ func concurrentCounters(handle func(*Conn, *Request) error) Handler {
 	return ConcurrentRPCs(UnpackInvokeWithAfterMsg(HandlerFunc(handle), nil), tg.MessagesGetSearchCountersRequestTypeID)
 }
 
+// A refused change stops holding the entries behind it at once, even while the
+// next entry runs. Those behind a change that is still unresolved, or that may
+// have taken effect, keep waiting.
+func TestContainerEntriesAreAcknowledgedOnceAChangeAheadIsRefused(t *testing.T) {
+	t.Parallel()
+	for _, test := range []struct {
+		name    string
+		answer  *tgerr.Error // nil answers the sign-in with a result
+		wantAck bool
+	}{
+		{name: "refused", answer: tgerr.New(400, "PHONE_CODE_INVALID"), wantAck: true},
+		{name: "succeeded"},
+		{name: "password required", answer: tgerr.New(401, "SESSION_PASSWORD_NEEDED")},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				const signInID, slowID, thirdID, logOutID, lastID, containerID = 1 << 32, 2 << 32, 3 << 32, 4 << 32, 5 << 32, 6 << 32
+				slow := make(chan struct{})
+				s := serveHoldRelease(t, &logoutReadAheadAckStore{key: ackTestKey()}, HandlerFunc(func(c *Conn, req *Request) error {
+					switch req.MsgID {
+					case signInID:
+						if test.answer != nil {
+							return c.SendErr(req, test.answer)
+						}
+					case slowID:
+						<-slow
+					}
+					return c.SendResult(req, &tg.BoolTrue{})
+				}))
+
+				config := &tg.HelpGetConfigRequest{}
+				s.send(containerID, &proto.MessageContainer{Messages: []proto.Message{
+					containerMessage(t, signInID, &tg.AuthSignInRequest{}),
+					containerMessage(t, slowID, config),
+					containerMessage(t, thirdID, config),
+					containerMessage(t, logOutID, &tg.AuthLogOutRequest{}),
+					containerMessage(t, lastID, config),
+				}})
+				if got := s.ackedAtDeadline(thirdID); got != test.wantAck {
+					t.Errorf("third entry acknowledged = %t, want %t", got, test.wantAck)
+				}
+				for _, id := range []int64{logOutID, lastID} {
+					if hasAckMessageID(t, s.wire.registrationTestFrameConn, s.key, id) {
+						t.Errorf("entry %d at or behind the unresolved logOut was acknowledged", id>>32)
+					}
+				}
+
+				close(slow)
+				s.close()
+			})
+		})
+	}
+}
+
+// The refusal can come from off the serve loop, while the loop waits at a
+// barrier for another concurrent request.
+func TestContainerEntriesAreAcknowledgedOnceADependencyFails(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		const countersID, otherID, logOutID, lastID, containerID = 1 << 32, 2 << 32, 3 << 32, 4 << 32, 5 << 32
+		counters, other := make(chan struct{}), make(chan struct{})
+		s := serveHoldRelease(t, &logoutReadAheadAckStore{key: ackTestKey()}, concurrentCounters(func(c *Conn, req *Request) error {
+			switch req.MsgID {
+			case countersID:
+				<-counters
+				return c.SendErr(req, tgerr.New(400, "PEER_ID_INVALID"))
+			case otherID:
+				<-other
+			}
+			return c.SendResult(req, &tg.BoolTrue{})
+		}))
+
+		search := &tg.MessagesGetSearchCountersRequest{Peer: &tg.InputPeerEmpty{}}
+		s.send(containerID, &proto.MessageContainer{Messages: []proto.Message{
+			containerMessage(t, countersID, search),
+			containerMessage(t, otherID, search),
+			containerMessage(t, logOutID, &tg.InvokeAfterMsgRequest{MsgID: countersID, Query: &tg.AuthLogOutRequest{}}),
+			containerMessage(t, lastID, &tg.HelpGetConfigRequest{}),
+		}})
+		close(counters)
+		synctest.Wait()
+		if !s.ackedAtDeadline(lastID) {
+			t.Error("entry behind the refused logOut was not acknowledged while the loop waited")
+		}
+
+		close(other)
+		s.close()
+	})
+}
+
+// An unbound key can only bind, so its frame holds for the bind alone. Once the
+// connection has adopted the bound identity, the entries left are judged again.
+func TestContainerChangeAfterAdoptedBindIsNotAcknowledgedBeforeItsTurn(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		const bindID, countersID, logOutID, containerID = 1 << 32, 2 << 32, 3 << 32, 4 << 32
+		perm, temp := tempBindTestKeys()
+		store := &tempBindStore{perm: perm, temp: temp, boundUser: 9}
+		counters := make(chan struct{})
+		var logOuts atomic.Int32
+		handler := ConcurrentRPCBarriers(concurrentCounters(func(c *Conn, req *Request) error {
+			switch req.MsgID {
+			case bindID:
+				store.commitBindOn(c)
+			case countersID:
+				<-counters
+			case logOutID:
+				logOuts.Add(1)
+			}
+			return c.SendResult(req, &tg.BoolTrue{})
+		}), tg.AuthLogOutRequestTypeID)
+		s := serveStoreHoldRelease(t, temp, store, handler)
+
+		s.send(containerID, &proto.MessageContainer{Messages: []proto.Message{
+			containerMessage(t, bindID, &tg.AuthBindTempAuthKeyRequest{}),
+			containerMessage(t, countersID, &tg.MessagesGetSearchCountersRequest{Peer: &tg.InputPeerEmpty{}}),
+			containerMessage(t, logOutID, &tg.AuthLogOutRequest{}),
+		}})
+		if s.ackedAtDeadline(logOutID) {
+			t.Error("logOut was acknowledged while it waited for the search")
+		}
+		if got := logOuts.Load(); got != 0 {
+			t.Errorf("logOut ran %d times before the search finished", got)
+		}
+
+		close(counters)
+		s.close()
+		if got := logOuts.Load(); got != 1 {
+			t.Errorf("logOut ran %d times, want 1", got)
+		}
+	})
+}
+
 // Within a container, an entry that can change the authorization is not
 // acknowledged before its turn, and neither is anything behind it.
 func TestContainerEntriesBehindAChangeAreNotAcknowledgedUpfront(t *testing.T) {
