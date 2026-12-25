@@ -1712,6 +1712,11 @@ func (s *Server) serveConnModeWithDiagnostics(readCtx, requestCtx context.Contex
 	}
 	readFrame := func(readDeadline time.Time, idleDeadline bool) error {
 		releaseFrameAuthBinding()
+		// The reader keeps the admission for its receipts. It must not keep what
+		// was read out of the frame while the socket waits for the next one.
+		if frameAckAdmission != nil {
+			frameAckAdmission.inspection = nil
+		}
 		frameAckAdmission = nil
 		if peerReader == nil {
 			if err := s.readOrDrainWithTimeout(readCtx, tconn, b, readDeadline, s.readTimeout, idleDeadline); err != nil {

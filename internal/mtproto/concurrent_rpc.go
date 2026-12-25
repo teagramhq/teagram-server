@@ -170,12 +170,11 @@ func concurrentRPCRequestView(req *Request) (*Request, bool) {
 		return req, true
 	}
 	if req.gzipBody == nil {
-		var content proto.GZIP
-		compressed := &bin.Buffer{Buf: body.Buf}
-		if err := content.Decode(compressed); err != nil {
+		inflated, err := req.inspection().inflate(body)
+		if err != nil {
 			return nil, false
 		}
-		req.gzipBody = &bin.Buffer{Buf: content.Data}
+		req.gzipBody = inflated
 	}
 	view := *req
 	view.Body = req.gzipBody
@@ -307,6 +306,8 @@ func (s *Server) dispatchConcurrentRPC(c *Conn, req *Request, handler Handler) (
 		c.queueRPCAck(req, typeID)
 		req.ackQueued = true
 	}
+	// The worker has its body already; the frame stays with the serve loop.
+	req.frame = nil
 	packed := req.Buf
 	req.Buf = &bin.Buffer{Buf: slices.Clone(packed.Buf)}
 	if req.Body == packed {

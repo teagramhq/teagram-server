@@ -375,6 +375,9 @@ func (s *Server) rpcHandle(ctx context.Context, c *Conn, b *bin.Buffer, userID i
 		Buf:                   b,
 		Ctx:                   ctx,
 	}
+	if ackAdmission != nil {
+		req.frame = ackAdmission.inspection
+	}
 	if requestBodyHasDeclaredLayer(req) {
 		req.sessionCreatedBarrier = sessionCreatedBarrier
 	} else if completeErr := c.completeSessionCreated(sessionCreatedBarrier, nil); completeErr != nil {
@@ -561,11 +564,11 @@ func (s *Server) handleWithHandler(c *Conn, req *Request, handler Handler) (err 
 		if req.gzipBody != nil {
 			req.Body = req.gzipBody
 		} else {
-			var content proto.GZIP
-			if err := content.Decode(in); err != nil {
+			content, err := req.inspection().inflate(in)
+			if err != nil {
 				return markRequestFailureCause(requestFailureDecode, fmt.Errorf("gzip: %w", err))
 			}
-			req.Body = &bin.Buffer{Buf: content.Data}
+			req.Body = content
 		}
 
 	case proto.MessageContainerTypeID:
@@ -610,6 +613,7 @@ func (s *Server) handleWithHandler(c *Conn, req *Request, handler Handler) (err 
 				ReceivedAt:            req.ReceivedAt,
 				seqNo:                 m.SeqNo,
 				Buf:                   &bin.Buffer{Buf: m.Body},
+				frame:                 req.inspection(),
 				Ctx:                   req.Ctx,
 				admission:             admission,
 				ackQueued:             true,

@@ -1,6 +1,8 @@
 package mtproto
 
 import (
+	"context"
+	"net/netip"
 	"testing"
 	"time"
 
@@ -8,6 +10,7 @@ import (
 	"github.com/gotd/td/exchange"
 	"github.com/gotd/td/proto"
 	"github.com/gotd/td/tg"
+	"github.com/gotd/td/transport"
 )
 
 func encodeDispatchTestBody(t *testing.T, message bin.Encoder) []byte {
@@ -328,37 +331,147 @@ func TestBodyInspectionDoesNotInflateGZIPInsideGZIP(t *testing.T) {
 	}
 }
 
-// Past its budget a look at a body stops inflating and keeps the safe answer.
+// The checks of one frame draw on one budget. Past it they inflate nothing more
+// and keep the safe answer.
 func TestBodyInspectionStopsInflatingAtItsBudget(t *testing.T) {
 	t.Parallel()
 
-	packed := encodeDispatchTestBody(t, &proto.GZIP{Data: encodeDispatchTestBody(t, &tg.HelpGetConfigRequest{})})
-	body := encodeDispatchTestBody(t, &proto.MessageContainer{Messages: []proto.Message{
-		{ID: 1 << 32, SeqNo: 1, Bytes: len(packed), Body: packed},
-		{ID: 2 << 32, SeqNo: 1, Bytes: len(packed), Body: packed},
-	}})
+	messages := make([]proto.Message, 0, 2)
+	for i, method := range []bin.Encoder{&tg.HelpGetConfigRequest{}, &tg.HelpGetNearestDCRequest{}} {
+		packed := encodeDispatchTestBody(t, &proto.GZIP{Data: encodeDispatchTestBody(t, method)})
+		messages = append(messages, proto.Message{ID: int64(i+1) << 32, SeqNo: 1, Bytes: len(packed), Body: packed})
+	}
+	body := encodeDispatchTestBody(t, &proto.MessageContainer{Messages: messages})
 
 	for _, test := range []struct {
-		name   string
-		budget int
-		want   bool
+		name     string
+		limit    int
+		want     bool
+		inflated int
 	}{
-		{name: "within", budget: 1 << 10},
-		{name: "past", budget: 1, want: true},
+		{name: "within", limit: 1 << 10, inflated: 2},
+		{name: "past", limit: 1, want: true, inflated: 1},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
-			var changes bodyChanges
-			budget := test.budget
-			changes.add(&bin.Buffer{Buf: body}, 3<<32, 0, true, &budget)
-			if changes.unlisted != test.want {
-				t.Errorf("authorization changes unlisted = %t, want %t", changes.unlisted, test.want)
+			inspection := newFrameInspection()
+			inspection.limit = test.limit
+			if got := inspection.list(&bin.Buffer{Buf: body}, 3<<32, 0, true).unlisted; got != test.want {
+				t.Errorf("authorization changes unlisted = %t, want %t", got, test.want)
 			}
-			budget = test.budget
-			if got := bodyHasDeclaredLayer(&bin.Buffer{Buf: body}, 0, &budget); got != test.want {
+			if got := bodyHasDeclaredLayer(&bin.Buffer{Buf: body}, 0, inspection); got != test.want {
 				t.Errorf("declared layer assumed = %t, want %t", got, test.want)
 			}
+			if got := len(inspection.gzips); got != test.inflated {
+				t.Errorf("inflated %d gzips, want %d", got, test.inflated)
+			}
 		})
+	}
+}
+
+// Whichever of the reader, the checks ahead of dispatch and dispatch reads a
+// gzip entry first inflates it, and the others use what it got.
+func TestContainerGZIPEntriesAreInflatedOnce(t *testing.T) {
+	t.Parallel()
+
+	const containerID = 4 << 32
+	key := ackTestKey()
+	c := NewTestConn(newRegistrationTestFrameConn(), key)
+	c.setSession(42)
+	c.onFrameAdmitted = func(*frameHold) {}
+	server := New(exchange.PrivateKey{}, 2, &logoutReadAheadAckStore{key: key}, nil, nil)
+	c.admitAckBinding(server)
+
+	// The logOut holds the frame, so that every recheck classifies it again.
+	methods := []bin.Encoder{&tg.HelpGetConfigRequest{}, &tg.HelpGetNearestDCRequest{}, &tg.AuthLogOutRequest{}}
+	messages := make([]proto.Message, 0, len(methods))
+	for i, method := range methods {
+		packed := encodeDispatchTestBody(t, &proto.GZIP{Data: encodeDispatchTestBody(t, method)})
+		messages = append(messages, proto.Message{ID: int64(i+1) << 32, SeqNo: 1, Bytes: len(packed), Body: packed})
+	}
+	frame := ackTestFrame(t, key, containerID, &proto.MessageContainer{Messages: messages})
+
+	queue := []peerFrameResult{readAheadTestFrame(c, frame)}
+	read := make(map[*byte]bool)
+	for _, gzip := range queue[0].ackAdmission.inspection.gzips {
+		read[&gzip.data[0]] = true
+	}
+	if len(read) != len(methods) {
+		t.Fatalf("reader inflated %d entries, want %d", len(read), len(methods))
+	}
+	reader := peerFrameReader{conn: c}
+	for range 3 {
+		if !reader.resumeHeldAcks(queue) {
+			t.Fatal("queued logOut did not hold")
+		}
+	}
+
+	dispatched := 0
+	handler := HandlerFunc(func(c *Conn, req *Request) error {
+		dispatched++
+		if !read[&req.BodyBuffer().Buf[0]] {
+			t.Errorf("entry %d was inflated again", req.MsgID>>32)
+		}
+		return c.SendResult(req, &tg.BoolTrue{})
+	})
+	if err := server.rpcHandle(t.Context(), c, &bin.Buffer{Buf: frame}, 0, false, netip.Addr{}, nil,
+		queue[0].ackAdmission, handler, nil); err != nil {
+		t.Fatalf("handle container: %v", err)
+	}
+	if dispatched != len(methods) {
+		t.Errorf("dispatched %d entries, want %d", dispatched, len(methods))
+	}
+}
+
+// What inflating a queued frame holds counts against the reader's queue bound.
+func TestPeerFrameReaderCountsInflatedBytes(t *testing.T) {
+	t.Parallel()
+
+	key := ackTestKey()
+	srv := New(exchange.PrivateKey{}, 2, &logoutReadAheadAckStore{key: key}, nil, nil)
+	client, server := transport.Intermediate.Pipe()
+	conn := newConn(server, srv.cipher, srv.msgID, srv.clock, srv.writeTimeout, srv.log)
+	conn.setKey(key)
+	conn.setSession(42)
+	conn.admitAckBinding(srv)
+	reader := &peerFrameReader{server: srv, transport: server, conn: conn}
+
+	// A few KiB on the wire, past the bound once inflated.
+	logOut := append(encodeDispatchTestBody(t, &tg.AuthLogOutRequest{}), make([]byte, peerQueueBytes)...)
+	first := ackTestFrame(t, key, 1<<32, &proto.GZIP{Data: logOut})
+	second := ackTestFrame(t, key, 2<<32, &proto.GZIP{Data: logOut})
+	sent := make(chan struct{}, 2)
+	senderDone := make(chan struct{})
+	go func() {
+		defer close(senderDone)
+		for _, frame := range [][]byte{first, second} {
+			if err := client.Send(context.Background(), &bin.Buffer{Buf: frame}); err != nil {
+				return
+			}
+			sent <- struct{}{}
+		}
+	}()
+	t.Cleanup(func() {
+		if err := server.Close(); err != nil {
+			t.Error(err)
+		}
+		if err := client.Close(); err != nil {
+			t.Error(err)
+		}
+		reader.join()
+		<-senderDone
+	})
+
+	reader.prefetch(nil)
+	select {
+	case <-sent:
+	case <-time.After(5 * time.Second):
+		t.Fatal("reader read nothing")
+	}
+	select {
+	case <-sent:
+		t.Fatal("reader queued a frame past the byte bound")
+	case <-time.After(100 * time.Millisecond):
 	}
 }
 
@@ -378,7 +491,7 @@ func TestQueuedFrameIsListedOnce(t *testing.T) {
 		Data: encodeDispatchTestBody(t, &tg.AuthLogOutRequest{}),
 	}))
 	held := func() bool {
-		return c.classifyReadAheadAcks(queued.frame.Buf, &binding, true, &queued.changes).authBinding
+		return c.classifyReadAheadAcks(queued.frame.Buf, &binding, true, queued.ackAdmission.inspection).authBinding
 	}
 
 	if !held() {
@@ -395,7 +508,7 @@ func TestQueuedFrameIsListedOnce(t *testing.T) {
 		t.Error("a logOut too old to execute still held")
 	}
 	binding.oldestMsgTime = func() time.Time { return time.Time{} }
-	queued.changes.requests = nil
+	queued.ackAdmission.inspection.changes.requests = nil
 	if held() {
 		t.Error("the body was read again")
 	}

@@ -19,7 +19,6 @@ type peerFrameResult struct {
 	frame        *bin.Buffer
 	receivedAt   time.Time
 	ackAdmission *readAheadAckAdmission
-	changes      bodyChanges
 	err          error
 }
 
@@ -76,7 +75,6 @@ func (r *peerFrameReader) run() {
 	lookupCtx, cancelLookups := context.WithCancel(parent)
 	defer cancelLookups()
 	var queue []peerFrameResult
-	var buffered int
 	var receiving <-chan peerFrameResult
 	// Receipts wait on the frame the serve loop has taken, or on a queued one.
 	var loopHold *frameHold
@@ -99,7 +97,7 @@ func (r *peerFrameReader) run() {
 	}
 	defer stopLapseTimer()
 	for {
-		if receiving == nil && !ended && (enabled || requested) && len(queue) < peerQueueFrames && buffered < peerQueueBytes {
+		if receiving == nil && !ended && (enabled || requested) && len(queue) < peerQueueFrames && queuedBytes(queue) < peerQueueBytes {
 			result := make(chan peerFrameResult, 1)
 			receiving = result
 			requested = false
@@ -109,9 +107,8 @@ func (r *peerFrameReader) run() {
 				err := r.transport.Recv(context.Background(), frame)
 				receivedAt := time.Now()
 				var ackAdmission *readAheadAckAdmission
-				var changes bodyChanges
 				if err == nil && readAhead {
-					ackAdmission = r.conn.classifyReadAheadAcks(frame.Buf, r.conn.ackBinding.Load(), handlerAllowsInvokeWithReCaptcha(r.handler), &changes)
+					ackAdmission = r.conn.classifyReadAheadAcks(frame.Buf, r.conn.ackBinding.Load(), handlerAllowsInvokeWithReCaptcha(r.handler), nil)
 					if ackAdmission.authBinding && ackAdmission.binding != nil {
 						// Only a definite miss can reject a bind early and unblock
 						// later receipts. A hit never authorizes dispatch.
@@ -132,7 +129,7 @@ func (r *peerFrameReader) run() {
 						}
 					}
 				}
-				result <- peerFrameResult{frame: frame, receivedAt: receivedAt, ackAdmission: ackAdmission, changes: changes, err: err}
+				result <- peerFrameResult{frame: frame, receivedAt: receivedAt, ackAdmission: ackAdmission, err: err}
 			}()
 		}
 		var output chan peerFrameResult
@@ -178,7 +175,6 @@ func (r *peerFrameReader) run() {
 			// may have moved on from the frame it repeats.
 			r.adoptReceipts(result.ackAdmission, queue)
 			queue = append(queue, result)
-			buffered += result.frame.Len()
 			recheck()
 		case output <- first:
 			r.taken = first.ackAdmission
@@ -190,11 +186,23 @@ func (r *peerFrameReader) run() {
 				loopHold = &frameHold{oldestMsgTime: r.server.oldestExecutableMsgTime}
 				loopHold.lapses.Store(a.lapses)
 			}
-			buffered -= first.frame.Len()
 			queue[0] = peerFrameResult{}
 			queue = queue[1:]
 		}
 	}
+}
+
+// queuedBytes is the memory queue holds: the frames and what has been inflated
+// out of them.
+func queuedBytes(queue []peerFrameResult) int {
+	total := 0
+	for _, frame := range queue {
+		total += frame.frame.Len()
+		if a := frame.ackAdmission; a != nil && a.inspection != nil {
+			total += a.inspection.retained
+		}
+	}
+	return total
 }
 
 // A receive can overlap admission. Recheck frames classified under another
@@ -219,7 +227,7 @@ func (r *peerFrameReader) resumeHeldAcks(queue []peerFrameResult) bool {
 				hold = true
 				break
 			}
-			a = r.conn.classifyReadAheadAcks(frame.frame.Buf, binding, handlerAllowsInvokeWithReCaptcha(r.handler), &frame.changes)
+			a = r.conn.classifyReadAheadAcks(frame.frame.Buf, binding, handlerAllowsInvokeWithReCaptcha(r.handler), a.inspection)
 			frame.ackAdmission = a
 		}
 		if a.authBinding {

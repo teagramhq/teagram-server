@@ -64,9 +64,10 @@ func ackSessionFrame(t *testing.T, key tdcrypto.AuthKey, sessionID, msgID int64,
 }
 
 func readAheadTestFrame(c *Conn, frame []byte) peerFrameResult {
-	result := peerFrameResult{frame: &bin.Buffer{Buf: frame}}
-	result.ackAdmission = c.classifyReadAheadAcks(frame, c.ackBinding.Load(), true, &result.changes)
-	return result
+	return peerFrameResult{
+		frame:        &bin.Buffer{Buf: frame},
+		ackAdmission: c.classifyReadAheadAcks(frame, c.ackBinding.Load(), true, nil),
+	}
 }
 
 // A queued read-ahead goroutine must not restore old acknowledgements after a

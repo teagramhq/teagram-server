@@ -59,6 +59,9 @@ type readAheadAckAdmission struct {
 	// lapses is the newest msg_id of the changes behind authBinding, 0 when
 	// age alone cannot end that hold.
 	lapses int64
+	// inspection passes to dispatch what has been read out of the frame, and
+	// with it the memory that holds.
+	inspection *frameInspection
 }
 
 // readAheadReceipt is the early acknowledgement of one msg_id under one
@@ -437,7 +440,7 @@ func (h *frameHold) updateLapseLocked() {
 // falls between reading the answered requests and publishing the hold.
 func (c *Conn) holdFrameAcks(req *Request, allowReCaptcha bool, oldestMsgTime func() time.Time) *frameHold {
 	// Listing inflates, so it stays outside writeMu.
-	changes := listBodyChanges(req.Buf, req.MsgID, 0, allowReCaptcha)
+	changes := req.inspection().list(req.Buf, req.MsgID, 0, allowReCaptcha)
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
 	hold := &frameHold{session: c.sessionID, oldestMsgTime: oldestMsgTime}
@@ -521,30 +524,32 @@ func (c *Conn) signalAnswer() {
 }
 
 // Only the reader can release these receipts, in socket order. Keep the
-// binding even for non-content frames: they can switch sessions too. changes
-// keeps what the frame's body lists, so that classifying it again does not read
-// the body again.
-func (c *Conn) classifyReadAheadAcks(frame []byte, binding *readAheadAckBinding, allowReCaptcha bool, changes *bodyChanges) *readAheadAckAdmission {
+// binding even for non-content frames: they can switch sessions too. The
+// admission carries inspection, what has been read out of the frame so far (nil
+// at first), to the next classification and on to dispatch.
+func (c *Conn) classifyReadAheadAcks(frame []byte, binding *readAheadAckBinding, allowReCaptcha bool, inspection *frameInspection) *readAheadAckAdmission {
+	if inspection == nil {
+		inspection = newFrameInspection()
+	}
+	unclassified := &readAheadAckAdmission{authBinding: true, inspection: inspection}
 	if binding == nil {
-		return &readAheadAckAdmission{authBinding: true}
+		return unclassified
 	}
 	encrypted := &crypto.EncryptedMessage{}
 	if err := encrypted.DecodeWithoutCopy(&bin.Buffer{Buf: frame}); err != nil || binding.key.ID != encrypted.AuthKeyID {
-		return &readAheadAckAdmission{authBinding: true}
+		return unclassified
 	}
 	msg, err := c.cipher.Decrypt(binding.key, encrypted)
 	if err != nil || msg.SessionID != binding.session {
-		return &readAheadAckAdmission{authBinding: true}
+		return unclassified
 	}
-	admission := &readAheadAckAdmission{binding: binding, messageID: msg.MessageID}
+	admission := &readAheadAckAdmission{binding: binding, messageID: msg.MessageID, inspection: inspection}
 	body := &bin.Buffer{Buf: msg.Data()}
 	typeID, err := body.PeekID()
 	if err != nil {
 		return admission
 	}
-	if !changes.listed {
-		*changes = listBodyChanges(body, msg.MessageID, 0, allowReCaptcha)
-	}
+	changes := inspection.list(body, msg.MessageID, 0, allowReCaptcha)
 	if binds, newest := changes.newest(binding.authorizationID, binding.keyKind, c.signUpClosed,
 		binding.oldestMsgTime(), binding.answered); binds {
 		admission.authBinding, admission.lapses = true, newest

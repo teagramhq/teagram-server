@@ -107,6 +107,8 @@ type Request struct {
 	contextCanceled bool
 	// gzipBody caches a safely decoded request body for scheduling and dispatch.
 	gzipBody *bin.Buffer
+	// frame is shared by every request the same frame carried.
+	frame *frameInspection
 	// ackQueued is set when the container or concurrent scheduler already
 	// queued the message's acknowledgement.
 	ackQueued bool
@@ -397,22 +399,69 @@ func declaredLayerFromBody(body *bin.Buffer) (int, bool) {
 	}
 }
 
-// inspectGZIPBudget is how much one look at a body ahead of dispatch may inflate
-// before it stops and keeps the safe answer. A gzip begun within it can still
-// run to the decoder's own 10 MiB limit.
+// inspectGZIPBudget is how many bytes of one frame's gzips are kept, and how far
+// the checks ahead of dispatch go on inflating them. A gzip begun within it can
+// still run to the decoder's own 10 MiB limit.
 const inspectGZIPBudget = 10 << 20
 
-// inspectGZIP inflates the gzip that b holds and charges budget for it, whether
-// or not it decodes.
-func inspectGZIP(b *bin.Buffer, budget *int) (*bin.Buffer, error) {
+// frameInspection is what has been read out of one frame's body. The reader, the
+// checks ahead of dispatch and dispatch share it, so that each gzip is inflated
+// once and they all draw on one budget. One goroutine holds it at a time.
+type frameInspection struct {
+	limit    int
+	retained int
+	// gzips is keyed by a gzip's encoded bytes.
+	gzips   map[string]inflatedGZIP
+	changes bodyChanges
+}
+
+type inflatedGZIP struct {
+	data []byte
+	err  error
+}
+
+func newFrameInspection() *frameInspection {
+	return &frameInspection{limit: inspectGZIPBudget}
+}
+
+// inflate returns what the gzip that b holds contains, and keeps it for whoever
+// reads it next while the budget lasts. b is not consumed.
+func (f *frameInspection) inflate(b *bin.Buffer) (*bin.Buffer, error) {
+	if kept, ok := f.gzips[string(b.Buf)]; ok {
+		return &bin.Buffer{Buf: kept.data}, kept.err
+	}
 	var packed proto.GZIP
-	err := packed.Decode(b)
-	*budget -= len(packed.Data)
+	err := packed.Decode(&bin.Buffer{Buf: b.Buf})
+	if f.retained < f.limit {
+		if f.gzips == nil {
+			f.gzips = make(map[string]inflatedGZIP)
+		}
+		f.gzips[string(b.Buf)] = inflatedGZIP{data: packed.Data, err: err}
+		f.retained += len(b.Buf) + len(packed.Data)
+	}
 	return &bin.Buffer{Buf: packed.Data}, err
 }
 
+// inspect is inflate for a check ahead of dispatch: past the budget it inflates
+// nothing and reports false.
+func (f *frameInspection) inspect(b *bin.Buffer) (*bin.Buffer, bool, error) {
+	if _, ok := f.gzips[string(b.Buf)]; !ok && f.retained >= f.limit {
+		return nil, false, nil
+	}
+	inflated, err := f.inflate(b)
+	return inflated, true, err
+}
+
+// inspection returns what has been read out of the frame that carried r.
+func (r *Request) inspection() *frameInspection {
+	if r.frame == nil {
+		r.frame = newFrameInspection()
+	}
+	return r.frame
+}
+
 // Like dispatch, this opens containers but nothing inside a gzip.
-func bodyHasDeclaredLayer(body *bin.Buffer, depth int, budget *int) bool {
+func bodyHasDeclaredLayer(body *bin.Buffer, depth int, inspection *frameInspection) bool {
 	if body == nil {
 		return false
 	}
@@ -428,10 +477,10 @@ func bodyHasDeclaredLayer(body *bin.Buffer, depth int, budget *int) bool {
 	}
 	switch id {
 	case proto.GZIPTypeID:
-		if *budget <= 0 {
+		inflated, ok, err := inspection.inspect(b)
+		if !ok {
 			return true
 		}
-		inflated, err := inspectGZIP(b, budget)
 		if err != nil {
 			return false
 		}
@@ -443,7 +492,7 @@ func bodyHasDeclaredLayer(body *bin.Buffer, depth int, budget *int) bool {
 			return false
 		}
 		for _, message := range container.Messages {
-			if bodyHasDeclaredLayer(&bin.Buffer{Buf: message.Body}, depth+1, budget) {
+			if bodyHasDeclaredLayer(&bin.Buffer{Buf: message.Body}, depth+1, inspection) {
 				return true
 			}
 		}
@@ -468,16 +517,15 @@ func requestBodyHasDeclaredLayer(req *Request) bool {
 		return false
 	}
 	if id != proto.GZIPTypeID {
-		budget := inspectGZIPBudget
-		return bodyHasDeclaredLayer(body, 0, &budget)
+		return bodyHasDeclaredLayer(body, 0, req.inspection())
 	}
-	// Dispatch reuses what is inflated here, so it is not charged to a budget.
+	// Dispatch needs this one whatever the budget says.
 	if req.gzipBody == nil {
-		var packed proto.GZIP
-		if err := packed.Decode(b); err != nil {
+		inflated, err := req.inspection().inflate(b)
+		if err != nil {
 			return false
 		}
-		req.gzipBody = &bin.Buffer{Buf: packed.Data}
+		req.gzipBody = inflated
 	}
 	_, hasLayer := declaredLayerFromBody(req.gzipBody)
 	return hasLayer
@@ -493,7 +541,7 @@ func requestBindsAuthorizationWithPolicy(body *bin.Buffer, authorizationID int64
 
 // The arguments after allowReCaptcha are those of bodyChanges.judge.
 func requestBindsAuthorizationAtMessage(body *bin.Buffer, authorizationID, messageID int64, depth int, allowReCaptcha, signUpClosed bool, keyKind AuthKeyKind, oldest time.Time, answered *answeredRequests) bool {
-	changes := listBodyChanges(body, messageID, depth, allowReCaptcha)
+	changes := newFrameInspection().list(body, messageID, depth, allowReCaptcha)
 	binds, _ := changes.newest(authorizationID, keyKind, signUpClosed, oldest, answered)
 	return binds
 }
@@ -523,16 +571,19 @@ type listedRequest struct {
 	resetHash *int64 // account.resetAuthorization's target, nil when unreadable
 }
 
-func listBodyChanges(body *bin.Buffer, messageID int64, depth int, allowReCaptcha bool) bodyChanges {
-	changes := bodyChanges{listed: true}
-	budget := inspectGZIPBudget
-	changes.add(body, messageID, depth, allowReCaptcha, &budget)
-	return changes
+// list returns what could change an authorization in body, the frame sent as
+// message messageID, reading it on the first call only.
+func (f *frameInspection) list(body *bin.Buffer, messageID int64, depth int, allowReCaptcha bool) *bodyChanges {
+	if !f.changes.listed {
+		f.changes.listed = true
+		f.changes.add(f, body, messageID, depth, allowReCaptcha)
+	}
+	return &f.changes
 }
 
 // add lists body, sent as message messageID. Like dispatch, it opens containers
 // but nothing inside a gzip.
-func (c *bodyChanges) add(body *bin.Buffer, messageID int64, depth int, allowReCaptcha bool, budget *int) {
+func (c *bodyChanges) add(inspection *frameInspection, body *bin.Buffer, messageID int64, depth int, allowReCaptcha bool) {
 	if body == nil {
 		return
 	}
@@ -556,18 +607,20 @@ func (c *bodyChanges) add(body *bin.Buffer, messageID int64, depth int, allowReC
 			return
 		}
 		for _, message := range container.Messages {
-			c.add(&bin.Buffer{Buf: message.Body}, message.ID, depth+1, allowReCaptcha, budget)
+			c.add(inspection, &bin.Buffer{Buf: message.Body}, message.ID, depth+1, allowReCaptcha)
 		}
 		return
 	case proto.GZIPTypeID:
-		if *budget <= 0 {
+		inflated, ok, err := inspection.inspect(b)
+		if !ok {
 			c.unlisted = true
 			return
 		}
-		if b, err = inspectGZIP(b, budget); err != nil {
+		if err != nil {
 			c.requests = append(c.requests, listedRequest{msgID: messageID})
 			return
 		}
+		b = inflated
 		if id, err = b.PeekID(); err != nil {
 			return
 		}
