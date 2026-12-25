@@ -1150,3 +1150,134 @@ func TestFrameBoundaryIsTheSerialReplyWrite(t *testing.T) {
 		})
 	}
 }
+
+// slowAnswerConn holds the Send of the first answer, the socket's second message
+// after new_session_created: before its write starts, as a transport waiting for
+// a lock does, or after the message is delivered.
+type slowAnswerConn struct {
+	*queuedFrameConn
+
+	holdReturn    bool
+	held, release chan struct{}
+	shut          chan struct{} // closed by the first Close
+	shutOnce      sync.Once
+	atWrite       func()
+	sends         atomic.Int32
+}
+
+func (c *slowAnswerConn) Close() error {
+	c.shutOnce.Do(func() { close(c.shut) })
+	return c.queuedFrameConn.Close()
+}
+
+func (c *slowAnswerConn) watchWrites(hook func()) bool {
+	c.atWrite = hook
+	return true
+}
+
+func (c *slowAnswerConn) Send(ctx context.Context, b *bin.Buffer) error {
+	answer := c.sends.Add(1) == 2
+	if answer && !c.holdReturn {
+		close(c.held)
+		<-c.release
+	}
+	if c.atWrite != nil {
+		c.atWrite()
+	}
+	err := c.queuedFrameConn.Send(ctx, b)
+	if answer && c.holdReturn {
+		close(c.held)
+		<-c.release
+	}
+	return err
+}
+
+// The client can have an answer, and send its next frame, before the Send that
+// wrote it returns. That frame is not queued behind the answer; one received
+// before the write starts is. This runs on the real clock: a synctest bubble
+// cannot advance time while the reader's ACK waits for writeMu.
+func TestFrameBoundaryIsTheSerialReplyWriteStart(t *testing.T) {
+	t.Parallel()
+	for _, tt := range []struct {
+		name       string
+		first      bin.Encoder
+		holdReturn bool
+		wantClosed bool
+	}{
+		{name: "after an rpc_result, before Send returns", first: &tg.HelpGetConfigRequest{}, holdReturn: true},
+		{name: "after a pong, before Send returns", first: &mt.PingRequest{PingID: 1}, holdReturn: true},
+		{name: "before the rpc_result is written", first: &tg.HelpGetConfigRequest{}, wantClosed: true},
+		{name: "before the pong is written", first: &mt.PingRequest{PingID: 1}, wantClosed: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			const firstID, nextID, ackID = 1 << 32, 2 << 32, 3 << 32
+			key := ackTestKey()
+			store := &logoutReadAheadAckStore{key: key}
+			store.user.Store(7)
+			wire := &slowAnswerConn{
+				queuedFrameConn: &queuedFrameConn{registrationTestFrameConn: newRegistrationTestFrameConn(), in: make(chan []byte)},
+				holdReturn:      tt.holdReturn,
+				held:            make(chan struct{}),
+				release:         make(chan struct{}),
+				shut:            make(chan struct{}),
+			}
+			ran := make(chan int64, 1) // the user the next frame ran as
+			server := New(exchange.PrivateKey{}, 2, store, HandlerFunc(func(c *Conn, req *Request) error {
+				err := c.SendResult(req, &tg.BoolTrue{})
+				if req.MsgID == nextID {
+					if err != nil {
+						t.Errorf("answer the next frame: %v", err)
+					}
+					ran <- req.UserID // answered on a socket that was still open
+				}
+				return err
+			}), nil)
+			served := make(chan error, 1)
+			go func() {
+				served <- server.serveConnModeWithDiagnostics(
+					t.Context(), t.Context(), wire, netip.Addr{}, nil, nil, true, server.handler, nil,
+				)
+			}()
+
+			wire.in <- ackTestFrame(t, key, firstID, tt.first)
+			<-wire.held
+			// Another connection unbinds the key; no eviction reaches this one.
+			store.user.Store(0)
+			wire.in <- ackTestFrame(t, key, nextID, &tg.HelpGetConfigRequest{})
+			// The reader takes this only once it has stamped the frame above.
+			wire.in <- ackTestFrame(t, key, ackID, &mt.MsgsAck{MsgIDs: []int64{1}})
+			close(wire.release)
+
+			if tt.wantClosed {
+				close(wire.in)
+				if err := <-served; err != nil {
+					t.Errorf("serve = %v, want a silent close", err)
+				}
+				if !wire.closed.Load() {
+					t.Error("socket kept for a frame received before the answer was written")
+				}
+				if len(ran) != 0 {
+					t.Error("queued frame ran")
+				}
+				return
+			}
+			select {
+			case user := <-ran:
+				if user != 0 {
+					t.Errorf("next frame ran as user %d, want no user", user)
+				}
+				if wire.closed.Load() {
+					t.Error("socket closed for a frame sent after the answer was delivered")
+				}
+			case <-wire.shut:
+				t.Error("socket closed for a frame sent after the answer was delivered")
+			}
+			close(wire.in)
+			// The end of input can race the request's cleanup.
+			if err := <-served; err != nil {
+				t.Logf("serve after the input ended: %v", err)
+			}
+		})
+	}
+}

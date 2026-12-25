@@ -271,8 +271,8 @@ type Conn struct {
 	// the request that took the key's user away: a self-revocation or a staged
 	// password login. Other RPC results cannot move this boundary.
 	lastUserRemovedResultAt atomic.Int64
-	// serveReplyAt is the write time of the latest answer the serve loop gave. A
-	// frame received before it waited behind the request it answers.
+	// serveReplyAt is when the last write started of the latest answer the serve
+	// loop gave. A frame received before it waited behind the request it answers.
 	serveReplyAt atomic.Int64
 
 	// pendingAcks holds the client content messages still owed an
@@ -1317,8 +1317,8 @@ func (c *Conn) send(ctx context.Context, t proto.MessageType, message bin.Encode
 }
 
 // sendAnswer is send for a response to the client message answered, which the
-// response acknowledges; 0 answers nothing. onWrite, when set, gets the write
-// time.
+// response acknowledges; 0 answers nothing. onWrite is as for
+// sendLockedWithWriteTime.
 func (c *Conn) sendAnswer(ctx context.Context, t proto.MessageType, message bin.Encoder, answered int64, onWrite func(time.Time)) error {
 	ctx, cancel := c.boundedWriteContext(ctx)
 	defer cancel()
@@ -1333,28 +1333,31 @@ func (c *Conn) sendAnswer(ctx context.Context, t proto.MessageType, message bin.
 	if answered != 0 {
 		c.answeredLocked(answered)
 	}
-	return c.sendLockedWithWriteTime(ctx, t, &b, nil, onWrite)
+	return c.sendLockedWithWriteTime(ctx, t, &b, onWrite)
 }
 
-// replyStamp records the write of an answer the serve loop gives req. It is nil
-// for one written off the loop, which no frame waits behind.
+// replyStamp records the write start of an answer the serve loop gives req. It
+// is nil for one written off the loop, which no frame waits behind.
 func (c *Conn) replyStamp(req *Request) func(time.Time) {
 	if req.offServeLoop {
 		return nil
 	}
-	return func(writtenAt time.Time) { c.serveReplyAt.Store(writtenAt.UnixNano()) }
+	return func(startedAt time.Time) { c.serveReplyAt.Store(startedAt.UnixNano()) }
 }
 
 // sendLocked encrypts an already-encoded body under the session key and writes
 // it to the transport. writeMu must be held: it guards both the session state
 // read here and the write itself.
 func (c *Conn) sendLocked(ctx context.Context, t proto.MessageType, b *bin.Buffer) error {
-	return c.sendLockedWithWriteTime(ctx, t, b, nil, nil)
+	return c.sendLockedWithWriteTime(ctx, t, b, nil)
 }
 
-// onStart, when set, runs as each socket write of the message starts, on a
-// transport that can tell. onWrite runs once Send succeeds.
-func (c *Conn) sendLockedWithWriteTime(ctx context.Context, t proto.MessageType, b *bin.Buffer, onStart func(), onWrite func(time.Time)) error {
+// onWrite, when set, runs once Send succeeds and gets the time the last socket
+// write of the message started. The client can have the message, and send its
+// next frame, from then on, even before Send returns; a frame received while the
+// message still waits to be written cannot be a reply to it. A transport that
+// cannot tell gives the time Send was called.
+func (c *Conn) sendLockedWithWriteTime(ctx context.Context, t proto.MessageType, b *bin.Buffer, onWrite func(time.Time)) error {
 	if err := c.writeContextError(ctx); err != nil {
 		return fmt.Errorf("send: %w", err)
 	}
@@ -1399,16 +1402,22 @@ func (c *Conn) sendLockedWithWriteTime(ctx context.Context, t proto.MessageType,
 		c.markWriteDeadlineExpired(writeGeneration)
 	})
 	defer writeDeadlineTimer.Stop()
-	if onStart != nil {
-		if starter, ok := c.transport.(writeStarter); ok && starter.watchWrites(onStart) {
+	// Atomic: a write outside writeMu can run the hook while this send waits.
+	var startedAt atomic.Pointer[time.Time]
+	if onWrite != nil {
+		markStart := func() {
+			now := time.Now()
+			startedAt.Store(&now)
+		}
+		markStart()
+		if starter, ok := c.transport.(writeStarter); ok && starter.watchWrites(markStart) {
 			defer starter.watchWrites(nil)
 		}
 	}
 	err := c.transport.Send(ctx, b)
-	writtenAt := time.Now()
-	writeDeadlineExpired := !writtenAt.Before(writeDeadline)
+	writeDeadlineExpired := !time.Now().Before(writeDeadline)
 	if err == nil && onWrite != nil {
-		onWrite(writtenAt)
+		onWrite(*startedAt.Load())
 	}
 	c.finishWriteDeadline(writeGeneration, err != nil && writeDeadlineExpired)
 	if err != nil {
@@ -2045,25 +2054,15 @@ func (c *Conn) sendResult(req *Request, msg bin.Encoder, onSuccess func()) error
 			// A result still unclassified here is a success once written.
 			removedUser := req.rpcResult == RPCResultPasswordRequired ||
 				((req.rpcResult == "" || req.rpcResult == RPCResultSuccess) && requestIsSelfRevocation(req))
-			// The client can have the answer, and send its next frame, as soon as
-			// the last write of it starts. A frame received while the answer still
-			// waits to be written cannot be a reply to it. A transport that cannot
-			// tell leaves the time read here.
-			var startedAt int64
-			var markStart func()
-			if removedUser {
-				startedAt = time.Now().UnixNano()
-				markStart = func() { startedAt = time.Now().UnixNano() }
-			}
-			sendErr = c.sendLockedWithWriteTime(writeCtx, proto.MessageServerResponse, &wire, markStart, func(writtenAt time.Time) {
+			sendErr = c.sendLockedWithWriteTime(writeCtx, proto.MessageServerResponse, &wire, func(startedAt time.Time) {
 				if removedUser {
-					c.lastUserRemovedResultAt.CompareAndSwap(0, startedAt)
+					c.lastUserRemovedResultAt.CompareAndSwap(0, startedAt.UnixNano())
 				}
 				if req.rpcResult == "" {
 					req.rpcResult = RPCResultSuccess
 				}
 				if stamp := c.replyStamp(req); stamp != nil {
-					stamp(writtenAt)
+					stamp(startedAt)
 				}
 			})
 			if sendErr != nil {
