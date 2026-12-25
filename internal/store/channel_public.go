@@ -175,6 +175,12 @@ func completePublicChannelRead(ctx context.Context, qtx Querier, userID int64, r
 	polls := make(map[int64]*Poll, len(pollIDs))
 	for _, localID := range pollIDs {
 		row, err := qtx.PollByChannelMessage(ctx, db.PollByChannelMessageParams{ChannelID: read.Channel.ID, LocalID: localID})
+		// The query checks expiry against its own statement time, so a post can
+		// expire after the page was read. It is shown without its poll, as to a
+		// member.
+		if errors.Is(err, pgx.ErrNoRows) {
+			continue
+		}
 		if err != nil {
 			return fmt.Errorf("public channel poll: %w", err)
 		}

@@ -5,17 +5,21 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"maps"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/gotd/td/bin"
 	"github.com/gotd/td/mt"
 	"github.com/gotd/td/tg"
+	"github.com/jackc/pgx/v5"
 
 	"github.com/teagramhq/teagram-server/internal/api"
 	"github.com/teagramhq/teagram-server/internal/config"
 	"github.com/teagramhq/teagram-server/internal/pgtest"
+	"github.com/teagramhq/teagram-server/internal/store"
 )
 
 // reads runs the four requests a public channel serves to a non-member.
@@ -126,10 +130,14 @@ func TestPublicChannelReadRefusals(t *testing.T) {
 				t.Fatalf("ban: %v", err)
 			}
 		}},
+		{name: "deleted account", close: func(t *testing.T, f publicChannelFixture) {
+			t.Helper()
+			channelExec(t, ctx, f.dsn, `UPDATE users SET deleted_at = now() WHERE id = $1`, f.reader.ID)
+		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			f := newPublicChannelFixture(t, []string{"201", "202", "203", "204"}[i], tc.megagroup)
+			f := newPublicChannelFixture(t, []string{"201", "202", "203", "204", "205"}[i], tc.megagroup)
 			docID, doc := f.document(t, f.channel.ID, 5201, []byte(downloadPayload))
 			_, photo := f.photoWithSmallSize(t, f.channel.ID, 5202, []byte("small bytes"))
 
@@ -409,6 +417,241 @@ func TestPublicChannelNonMemberStaysRefused(t *testing.T) {
 		}
 		if refused.ErrorCode != 400 {
 			t.Errorf("%s = %d %s, want a 400 refusal", name, refused.ErrorCode, refused.ErrorMessage)
+		}
+	}
+}
+
+// beforeQuery runs hook once, before the next statement of the named query.
+type beforeQuery struct {
+	name string
+	hook func()
+}
+
+func (b *beforeQuery) TraceQueryStart(ctx context.Context, _ *pgx.Conn, data pgx.TraceQueryStartData) context.Context {
+	if hook := b.hook; hook != nil && strings.Contains(data.SQL, "-- name: "+b.name+" ") {
+		b.hook = nil
+		hook()
+	}
+	return ctx
+}
+
+func (*beforeQuery) TraceQueryEnd(context.Context, *pgx.Conn, pgx.TraceQueryEndData) {}
+
+// A member who loses access between the gate and the read is refused.
+func TestPublicChannelMemberLosingAccessDuringHistoryIsRefused(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	trace := &beforeQuery{name: "CountChannelHistory"}
+	s, _ := openStoreDSNWithOptions(t, store.WithQueryTracer(trace))
+	creator, err := s.CreateUser(ctx, "+15556628101")
+	if err != nil {
+		t.Fatalf("create creator: %v", err)
+	}
+	for i, tc := range []struct {
+		name string
+		lose func(channelID, userID int64) error
+	}{
+		{"left", func(channelID, userID int64) error {
+			_, err := s.LeaveChannel(ctx, channelID, userID)
+			return err
+		}},
+		{"banned", func(channelID, userID int64) error {
+			until := time.Now().Add(time.Hour)
+			return s.SetChannelBan(ctx, channelID, creator.ID, userID, &until, false)
+		}},
+	} {
+		member, err := s.CreateUser(ctx, fmt.Sprintf("+1555662811%d", i))
+		if err != nil {
+			t.Fatalf("create member: %v", err)
+		}
+		channel, err := s.CreateChannel(ctx, creator.ID, tc.name, "", false)
+		if err != nil {
+			t.Fatalf("create channel: %v", err)
+		}
+		joinChannelByInvite(t, s, channel, member.ID)
+		lost := false
+		trace.hook = func() {
+			lost = true
+			if err := tc.lose(channel.ID, member.ID); err != nil {
+				t.Errorf("%s: %v", tc.name, err)
+			}
+		}
+		_, err = api.GetHistoryForTest(s, member.ID, &tg.MessagesGetHistoryRequest{Peer: channelPeer(member.ID, channel.ID), Limit: 10})
+		if !lost {
+			t.Fatalf("%s: the history was never counted", tc.name)
+		}
+		if err == nil {
+			t.Errorf("%s: history answered, want PEER_ID_INVALID", tc.name)
+			continue
+		}
+		rpcError(t, err, "PEER_ID_INVALID")
+	}
+}
+
+// Leaving removes the participant row, so a former member reads like anyone who
+// never joined and leaves nothing more behind.
+func TestPublicChannelFormerMemberReadsAsNonMember(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	f := newPublicChannelFixture(t, "291", false)
+	postID := f.text(t, f.channel.ID, f.creator.ID, 1, "post")
+	never := f
+	var err error
+	if never.reader, err = f.s.CreateUser(ctx, "+1555662919"); err != nil {
+		t.Fatalf("create never-joined account: %v", err)
+	}
+	joinChannelByInvite(t, f.s, f.channel, f.reader.ID)
+	if left, err := f.s.LeaveChannel(ctx, f.channel.ID, f.reader.ID); err != nil || !left {
+		t.Fatalf("leave: left=%v err=%v", left, err)
+	}
+	before := readerRows(t, f.dsn, f.channel.ID, f.reader.ID)
+
+	answers := func(who publicChannelFixture) map[string]string {
+		t.Helper()
+		out := map[string]string{}
+		for name, req := range who.reads(f.channel.ID, postID) {
+			var result bin.Encoder
+			var err error
+			if settings, ok := req.(*tg.MessagesGetPeerSettingsRequest); ok {
+				result, err = api.GetPeerSettingsForTest(who.s, who.reader.ID, settings)
+			} else {
+				result, err = api.PublicChannelReadForTest(who.s, who.reader.ID, req, nil)
+			}
+			if err != nil {
+				t.Fatalf("%s: %v", name, err)
+			}
+			var chats []tg.ChatClass
+			var messages []tg.MessageClass
+			var users []tg.UserClass
+			switch r := result.(type) {
+			case *tg.MessagesChannelMessages:
+				chats, messages, users = r.Chats, r.Messages, r.Users
+			case *tg.UpdatesChannelDifference:
+				chats, messages, users = r.Chats, r.NewMessages, r.Users
+			case *tg.MessagesPeerSettings:
+				chats, users = r.Chats, r.Users
+			default:
+				t.Fatalf("%s = %T", name, result)
+			}
+			channel, ok := chats[0].(*tg.Channel)
+			if !ok {
+				t.Fatalf("%s chat = %T", name, chats[0])
+			}
+			out[name] = fmt.Sprintf("left=%v posts=%v users=%d", channel.Left, channelMessageIDs(t, messages), len(users))
+		}
+		return out
+	}
+	if former, stranger := answers(f), answers(never); !maps.Equal(former, stranger) {
+		t.Errorf("former member got %v, a never-joined account %v", former, stranger)
+	}
+
+	after := readerRows(t, f.dsn, f.channel.ID, f.reader.ID)
+	if after != before || after.participants != 0 || after.dialogs != 0 {
+		t.Errorf("rows after reading = %+v, before = %+v", after, before)
+	}
+}
+
+type channelReaderRows struct {
+	participants, dialogs, readStates, readMaxID int
+}
+
+func readerRows(t *testing.T, dsn string, channelID, userID int64) channelReaderRows {
+	t.Helper()
+	ctx := context.Background()
+	conn, err := pgx.Connect(ctx, dsn)
+	if err != nil {
+		t.Fatalf("connect: %v", err)
+	}
+	defer func() {
+		if err := conn.Close(ctx); err != nil {
+			t.Errorf("close: %v", err)
+		}
+	}()
+	var rows channelReaderRows
+	if err := conn.QueryRow(ctx, `SELECT
+		(SELECT count(*) FROM channel_participants WHERE channel_id = $1 AND user_id = $2),
+		(SELECT count(*) FROM dialogs WHERE peer_id = $1 AND owner_id = $2),
+		(SELECT count(*) FROM channel_read_state WHERE channel_id = $1 AND user_id = $2),
+		(SELECT coalesce(max(read_max_id), 0) FROM channel_read_state WHERE channel_id = $1 AND user_id = $2)`,
+		channelID, userID,
+	).Scan(&rows.participants, &rows.dialogs, &rows.readStates, &rows.readMaxID); err != nil {
+		t.Fatalf("count reader rows: %v", err)
+	}
+	return rows
+}
+
+// A poll post that expires between two statements of one read is shown without
+// its poll, as to a member, instead of failing the whole read.
+func TestPublicChannelPollExpiringDuringRead(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	trace := &beforeQuery{name: "PollByChannelMessage"}
+	s, dsn := openStoreDSNWithOptions(t, store.WithQueryTracer(trace))
+	creator, err := s.CreateUser(ctx, "+15556628301")
+	if err != nil {
+		t.Fatalf("create creator: %v", err)
+	}
+	reader, err := s.CreateUser(ctx, "+15556628302")
+	if err != nil {
+		t.Fatalf("create reader: %v", err)
+	}
+	f := publicChannelFixture{s: s, dsn: dsn, creator: creator, reader: reader}
+	f.channel = f.publicChannel(t, "publicexpiringpoll", false)
+	post, poll, _, _, err := s.PostChannelPollAs(ctx, f.channel.ID, creator.ID, 1, "poll", store.PollDraft{
+		Question: []byte("Which?"),
+		Answers:  []store.PollAnswer{{Option: []byte("a"), Text: []byte("A")}, {Option: []byte("b"), Text: []byte("B")}},
+	})
+	if err != nil || poll.ID == 0 {
+		t.Fatalf("post poll %d: %v", poll.ID, err)
+	}
+	postID := int(post.LocalID)
+
+	for _, name := range []string{"getHistory", "getMessages", "getChannelDifference"} {
+		conn, err := pgx.Connect(ctx, dsn)
+		if err != nil {
+			t.Fatalf("connect: %v", err)
+		}
+		var expiresAt time.Time
+		err = conn.QueryRow(ctx,
+			`UPDATE channel_messages SET ttl_period = 86400, expires_at = clock_timestamp() + interval '3 seconds'
+			 WHERE channel_id = $1 AND local_id = $2 RETURNING expires_at`,
+			f.channel.ID, post.LocalID,
+		).Scan(&expiresAt)
+		if closeErr := conn.Close(ctx); err != nil || closeErr != nil {
+			t.Fatalf("%s: set expiry: %v, %v", name, err, closeErr)
+		}
+		expired := false
+		trace.hook = func() {
+			expired = true
+			time.Sleep(time.Until(expiresAt) + 500*time.Millisecond)
+		}
+		result, err := api.PublicChannelReadForTest(s, reader.ID, f.reads(f.channel.ID, postID)[name], nil)
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if !expired {
+			t.Fatalf("%s: the post was not read before it expired", name)
+		}
+		var messages []tg.MessageClass
+		switch r := result.(type) {
+		case *tg.MessagesChannelMessages:
+			messages = r.Messages
+		case *tg.UpdatesChannelDifference:
+			messages = r.NewMessages
+		default:
+			t.Fatalf("%s = %T", name, result)
+		}
+		found := false
+		for _, class := range messages {
+			if message, ok := class.(*tg.Message); ok && message.ID == postID {
+				found = true
+				if message.Media != nil {
+					t.Errorf("%s: expired poll still attached: %T", name, message.Media)
+				}
+			}
+		}
+		if !found {
+			t.Errorf("%s: the post is missing", name)
 		}
 	}
 }

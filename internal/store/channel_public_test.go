@@ -22,6 +22,17 @@ func publicStoreChannel(t *testing.T, s *store.Store, creatorID int64, username 
 	return channel
 }
 
+func markAccountDeleted(t *testing.T, s *store.Store, userID int64) {
+	t.Helper()
+	if err := store.StoreExecDialectSQLForTest(context.Background(), s,
+		`UPDATE users SET deleted_at = now() WHERE id = $1`,
+		`UPDATE users SET deleted_at = sqlite_now_unix_micros() WHERE id = $1`,
+		userID,
+	); err != nil {
+		t.Fatalf("delete account: %v", err)
+	}
+}
+
 func postIDs(msgs []store.ChannelMessage) []int64 {
 	ids := make([]int64, len(msgs))
 	for i, m := range msgs {
@@ -135,6 +146,11 @@ func TestPublicChannelReadNeedsAPublicChannelAndNoParticipantRow(t *testing.T) {
 	check("member", channel.ID, creator.ID, false)
 	check("unknown channel", channel.ID+1, reader.ID, false)
 
+	deleted := mustUser(t, s, "+15556630103")
+	check("live account", channel.ID, deleted.ID, true)
+	markAccountDeleted(t, s, deleted.ID)
+	check("deleted account", channel.ID, deleted.ID, false)
+
 	if err := store.StoreExecDialectSQLForTest(ctx, s,
 		`UPDATE channels SET pre_history_hidden = true WHERE id = $1`,
 		`UPDATE channels SET pre_history_hidden = 1 WHERE id = $1`,
@@ -217,8 +233,39 @@ func TestPublicChannelFileAccess(t *testing.T) {
 	}
 	check("posted again", true)
 
+	gone := mustUser(t, s, "+15556630203")
+	if _, err := s.FileForDownload(ctx, file.ID, file.AccessHash, gone.ID); err != nil {
+		t.Fatalf("live account: %v", err)
+	}
+	markAccountDeleted(t, s, gone.ID)
+	_, fileErr := s.FileForDownload(ctx, file.ID, file.AccessHash, gone.ID)
+	_, sizeErr := s.PhotoDerivativeForDownload(ctx, file.ID, file.AccessHash, gone.ID)
+	_, chunkErr := s.PhotoDerivativeChunkForDownload(ctx, file.ID, file.AccessHash, gone.ID, 0, 7)
+	for name, err := range map[string]error{"file": fileErr, "small size": sizeErr, "small size bytes": chunkErr} {
+		if !errors.Is(err, store.ErrFileNotFound) {
+			t.Errorf("deleted account: %s = %v, want ErrFileNotFound", name, err)
+		}
+	}
+
 	if err := s.EditChannelUsername(ctx, channel.ID, creator.ID, ""); err != nil {
 		t.Fatalf("remove username: %v", err)
 	}
 	check("username removed", false)
+}
+
+// A member read that loses its access before it runs is refused, not answered
+// with an empty page.
+func TestPublicChannelMemberHistoryLostAccessIsNotMember(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	s := open(t)
+	creator := mustUser(t, s, "+15556630301")
+	outsider := mustUser(t, s, "+15556630302")
+	private, err := s.CreateChannel(ctx, creator.ID, "private", "", false)
+	if err != nil {
+		t.Fatalf("create channel: %v", err)
+	}
+	if _, _, err := s.ChannelHistoryWithOffset(ctx, private.ID, outsider.ID, 0, 0, 0, 0, 0, 10); !errors.Is(err, store.ErrNotMember) {
+		t.Errorf("history without a participant row = %v, want ErrNotMember", err)
+	}
 }
