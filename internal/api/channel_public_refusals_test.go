@@ -986,3 +986,63 @@ func TestPublicChannelPollStatementsDoNotGrowWithPolls(t *testing.T) {
 		t.Errorf("statements grow with polls: %v with 1, %v with 9", one, many)
 	}
 }
+
+type reactionQueryCounter struct{ queries atomic.Int64 }
+
+func (c *reactionQueryCounter) TraceQueryStart(ctx context.Context, _ *pgx.Conn, data pgx.TraceQueryStartData) context.Context {
+	for _, name := range []string{"ChannelReactionCountsByMessageIDs", "ChannelOwnReactionsByMessageIDs"} {
+		if strings.Contains(data.SQL, "-- name: "+name+" ") {
+			c.queries.Add(1)
+		}
+	}
+	return ctx
+}
+
+func (*reactionQueryCounter) TraceQueryEnd(context.Context, *pgx.Conn, pgx.TraceQueryEndData) {}
+
+// A difference renders no reactions, so it must not count them: a non-member
+// polls it every few seconds with no rate limit.
+func TestPublicChannelReactionsAreReadOnlyForHistoryAndByID(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	counter := &reactionQueryCounter{}
+	s, dsn := openStoreDSNWithOptions(t, store.WithQueryTracer(counter))
+	creator, err := s.CreateUser(ctx, "+15556628901")
+	if err != nil {
+		t.Fatalf("create creator: %v", err)
+	}
+	reader, err := s.CreateUser(ctx, "+15556628902")
+	if err != nil {
+		t.Fatalf("create reader: %v", err)
+	}
+	f := publicChannelFixture{s: s, dsn: dsn, creator: creator, reader: reader}
+	f.channel = f.publicChannel(t, "publicreactionreads", false)
+	postID := f.text(t, f.channel.ID, creator.ID, 1, "post")
+
+	want := map[string]int64{"getHistory": 2, "getMessages": 2, "getChannelDifference": 0}
+	got := map[string]int64{}
+	for name, req := range f.reads(f.channel.ID, postID) {
+		if name == "getPeerSettings" {
+			continue
+		}
+		counter.queries.Store(0)
+		result, err := api.PublicChannelReadForTest(s, reader.ID, req, nil)
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		got[name] = counter.queries.Load()
+		var messages []tg.MessageClass
+		switch r := result.(type) {
+		case *tg.MessagesChannelMessages:
+			messages = r.Messages
+		case *tg.UpdatesChannelDifference:
+			messages = r.NewMessages
+		}
+		if ids := channelMessageIDs(t, messages); !slices.Contains(ids, postID) {
+			t.Fatalf("%s returned posts %v, want %d", name, ids, postID)
+		}
+	}
+	if !maps.Equal(got, want) {
+		t.Errorf("reaction queries = %v, want %v", got, want)
+	}
+}

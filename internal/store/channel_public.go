@@ -147,7 +147,8 @@ func (s *Store) readPublicChannel(
 }
 
 // completePublicChannelRead withholds the channel's picture from the posts read
-// and adds their polls and reaction counts.
+// and adds their polls. Only the history and by-id posts get reaction counts: a
+// difference renders none, and counting them reads every reaction on the posts.
 func completePublicChannelRead(ctx context.Context, qtx Querier, userID int64, read *PublicChannelRead) error {
 	var posts []int64
 	for i, m := range read.Messages {
@@ -156,6 +157,7 @@ func completePublicChannelRead(ctx context.Context, qtx Querier, userID int64, r
 			posts = append(posts, m.LocalID)
 		}
 	}
+	listed := len(posts)
 	for id, m := range read.EventMessages {
 		read.EventMessages[id] = withholdPicture(m)
 		if !m.Deleted {
@@ -178,11 +180,11 @@ func completePublicChannelRead(ctx context.Context, qtx Querier, userID int64, r
 		read.EventMessages[id] = m
 	}
 
-	read.Reactions, err = channelMessageReactionsByMessageIDs(ctx, qtx, read.Channel.ID, userID, posts)
-	if err != nil {
-		return err
+	if listed == 0 {
+		return nil
 	}
-	return nil
+	read.Reactions, err = channelMessageReactionsByMessageIDs(ctx, qtx, read.Channel.ID, userID, posts[:listed])
+	return err
 }
 
 // publicChannelPolls returns the polls of the posts that carry one, by post id.
