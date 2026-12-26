@@ -531,6 +531,7 @@ func TestEditChannelPostAppliesPrivateEditTextRules(t *testing.T) {
 	}{
 		{name: "text too long", want: "MESSAGE_TOO_LONG", localID: text.LocalID, text: strings.Repeat("a", 4097)},
 		{name: "caption too long", want: "MEDIA_CAPTION_TOO_LONG", localID: video.LocalID, text: strings.Repeat("a", 1025)},
+		{name: "caption over the message limit", want: "MEDIA_CAPTION_TOO_LONG", localID: video.LocalID, text: strings.Repeat("a", 4097)},
 		{name: "NUL byte", want: "MESSAGE_EMPTY", localID: text.LocalID, text: "a\x00b"},
 		{
 			name: "entity past the end", want: "ENTITY_BOUNDS_INVALID", localID: text.LocalID, text: "short",

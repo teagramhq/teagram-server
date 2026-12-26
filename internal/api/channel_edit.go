@@ -38,12 +38,15 @@ func (h *handlers) editChannelMessage(r *mtproto.Request, channelID int64, req *
 	if !sent || !validText(text) {
 		return nil, errMessageEmpty
 	}
-	if textExceedsLimit(text, messageLengthMax) {
-		return nil, errMessageTooLong
-	}
-	entities, err := h.encodeMessageEntitiesWithURLs(r.Ctx, r.UserID, text, req.Entities)
-	if err != nil {
-		return nil, err
+	// Over the message limit the store always refuses, naming the limit of the
+	// locked row. Formatting is not prepared for text that cannot be written.
+	var entities []store.PollDescriptionEntity
+	if !textExceedsLimit(text, messageLengthMax) {
+		var err error
+		entities, err = h.encodeMessageEntitiesWithURLs(r.Ctx, r.UserID, text, req.Entities)
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	limits, err := h.channelEditLimits(r, channelID, text)
