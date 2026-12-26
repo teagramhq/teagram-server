@@ -1313,7 +1313,7 @@ func ChannelPostPayload(channelID int64) string {
 	return strconv.FormatInt(channelID, 10)
 }
 
-// ChannelPostBatchPayload formats the one tg_channel_post payload for posts
+// ChannelPostBatchPayload formats the one tg_channel_post payload for changes
 // committed together, which hold every channel pts after afterPts.
 func ChannelPostBatchPayload(channelID int64, afterPts int) string {
 	return ChannelPostPayload(channelID) + ":" + strconv.Itoa(afterPts)

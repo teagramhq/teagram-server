@@ -224,15 +224,13 @@ func (h *handlers) notifyEvict(ctx context.Context, userID, authKeyID int64) {
 	}
 }
 
-// notifyChannelPost emits the cross-replica nudge for a new post in channelID.
-func (h *handlers) notifyChannelPost(ctx context.Context, channelID int64) {
-	h.notifyChannel(ctx, channelID, store.ChannelPostPayload(channelID))
-}
-
-func (h *handlers) notifyChannel(ctx context.Context, channelID int64, payload string) {
+// notifyChannelPost emits the cross-replica nudge for committed changes to
+// channelID, which start at pts firstPts. Naming the start means a later
+// notification that replaces this one in the queue still delivers them.
+func (h *handlers) notifyChannelPost(ctx context.Context, channelID int64, firstPts int) {
 	notifyCtx, cancel := senderNotifyContext(ctx)
 	defer cancel()
-	if err := h.store.Notify(notifyCtx, store.ChannelPost, payload); err != nil {
+	if err := h.store.Notify(notifyCtx, store.ChannelPost, store.ChannelPostBatchPayload(channelID, firstPts-1)); err != nil {
 		h.log.Error("notify channel post", "channel_id", channelID, "err", err)
 	}
 }
@@ -1767,7 +1765,9 @@ func (h *handlers) forwardSources(r *mtproto.Request, req *tg.MessagesForwardMes
 		}
 		for _, id := range localIDs {
 			m, ok := chMsgs[id]
-			if !ok || m.Deleted {
+			// A service message has no content to carry. It is refused here, before
+			// General reads the batch's photos.
+			if !ok || m.Deleted || m.Action != store.ChannelMessageActionNone {
 				return 0, nil, errMessageIDInvalid
 			}
 			fileID := int64(0)
@@ -2461,7 +2461,7 @@ func (h *handlers) pinChannelMessage(r *mtproto.Request, channelID int64, req *t
 	if !change.Changed {
 		return &tg.Updates{Date: int(time.Now().Unix())}, 0, nil
 	}
-	h.notifyChannelPost(r.Ctx, channelID)
+	h.notifyChannelPost(r.Ctx, channelID, change.Pts)
 
 	channels, err := h.loadChannels(r.Ctx, map[int64]bool{ch.ID: true}, r.UserID)
 	if err != nil {

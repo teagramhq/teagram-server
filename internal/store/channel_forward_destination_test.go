@@ -2,6 +2,7 @@ package store_test
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"strings"
@@ -437,4 +438,103 @@ func TestForwardChannelMessagesStatementsDoNotGrowWithStickerSets(t *testing.T) 
 	if !strings.HasPrefix(dsn, "sqlite:") && one == 0 {
 		t.Fatal("the tracer saw no statements")
 	}
+}
+
+// Sends and forwards share a channel's random_id space, and neither replays
+// the other's post.
+func TestChannelSendsAndForwardsDoNotReplayEachOther(t *testing.T) {
+	t.Parallel()
+	s := open(t)
+	ctx := context.Background()
+	owner := mustUser(t, s, "+15559320041")
+	channel, err := s.CreateChannel(ctx, owner.ID, "collisions", "", false)
+	if err != nil {
+		t.Fatalf("create channel: %v", err)
+	}
+	pts := func() int {
+		t.Helper()
+		value, err := s.ChannelState(ctx, channel.ID)
+		if err != nil {
+			t.Fatalf("channel pts: %v", err)
+		}
+		return value
+	}
+	source := func(fileID, groupedID int64, sourceID int64) store.ForwardSource {
+		return store.ForwardSource{
+			FromID: owner.ID, Date: time.Now(), Text: "forwarded", FileID: fileID, GroupedID: groupedID, SourceID: sourceID,
+		}
+	}
+	document := []store.File{storedFile(t, s, owner.ID), storedFile(t, s, owner.ID)}
+	photo := savedForwardPhoto(t, s, owner.ID)
+	if _, err = s.ForwardChannelMessages(ctx, channel.ID, owner.ID, []store.ForwardSource{
+		source(0, 0, 1), source(photo.ID, 0, 2), source(document[0].ID, 7, 3), source(document[1].ID, 7, 4),
+	}, []int64{1, 2, 3, 4}, store.ChannelForwardOptions{}); err != nil {
+		t.Fatalf("forward: %v", err)
+	}
+	before := pts()
+
+	album := store.AlbumSend{FromID: owner.ID, GroupedID: 9, GrantTTL: time.Hour}
+	for _, randomID := range []int64{3, 4} {
+		file := savedForwardPhoto(t, s, owner.ID)
+		album.Items = append(album.Items, store.AlbumItem{
+			FileID: file.ID, AccessHash: file.AccessHash, Photo: true, RandomID: randomID,
+		})
+	}
+	newPhoto := savedForwardPhoto(t, s, owner.ID)
+	for name, send := range map[string]func() error{
+		"album": func() error { _, err := s.PostChannelAlbumAs(ctx, channel.ID, 0, album); return err },
+		"album retry": func() error {
+			_, err := s.ChannelAlbumRetryAs(ctx, channel.ID, owner.ID, []int64{3, 4})
+			return err
+		},
+		"text": func() error {
+			_, _, _, err := s.PostChannelMessageAs(ctx, channel.ID, owner.ID, "typed", 1, nil, 0)
+			return err
+		},
+		"text retry": func() error {
+			_, _, _, err := s.ChannelTextMessageRetryAs(ctx, channel.ID, owner.ID, 1)
+			return err
+		},
+		"photo": func() error {
+			_, _, _, err := s.PostChannelPhotoAs(ctx, channel.ID, owner.ID, 2, "", newPhoto.ID, 0)
+			return err
+		},
+		"photo retry": func() error {
+			_, _, _, err := s.ChannelPhotoRetryAs(ctx, channel.ID, owner.ID, 2)
+			return err
+		},
+	} {
+		if err := send(); !errors.Is(err, store.ErrRandomIDDuplicate) {
+			t.Errorf("%s reusing a forward's random_id = %v, want ErrRandomIDDuplicate", name, err)
+		}
+	}
+	if after := pts(); after != before {
+		t.Fatalf("colliding sends moved pts %d to %d", before, after)
+	}
+
+	if _, _, _, err = s.PostChannelMessageAs(ctx, channel.ID, owner.ID, "typed", 5, nil, 0); err != nil {
+		t.Fatalf("post: %v", err)
+	}
+	before = pts()
+	_, err = s.ForwardChannelMessages(ctx, channel.ID, owner.ID, []store.ForwardSource{source(0, 0, 5)}, []int64{5}, store.ChannelForwardOptions{})
+	if !errors.Is(err, store.ErrRandomIDDuplicate) || pts() != before {
+		t.Fatalf("forward reusing a send's random_id = %v at pts %d, want ErrRandomIDDuplicate at %d", err, pts(), before)
+	}
+}
+
+// savedForwardPhoto is a stored photo ownerID holds an upload grant for.
+func savedForwardPhoto(t *testing.T, s *store.Store, ownerID int64) store.File {
+	t.Helper()
+	file, _, err := s.AllocateAndCompletePhotoFileWithDerivativesAndUploadGrant(
+		context.Background(), ownerID, 10, "image/jpeg", "photo.jpg", 1<<30, time.Hour,
+		func(store.File) (store.PhotoAssembly, error) {
+			digest := sha256.Sum256([]byte("jpeg bytes"))
+			return store.PhotoAssembly{
+				Dimensions: store.PhotoDimensions{Width: 640, Height: 480}, ContentSHA256: digest[:],
+			}, nil
+		})
+	if err != nil {
+		t.Fatalf("store photo: %v", err)
+	}
+	return file
 }

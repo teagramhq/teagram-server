@@ -10,6 +10,7 @@ import (
 
 	"github.com/gotd/td/bin"
 	"github.com/gotd/td/tg"
+	"github.com/jackc/pgx/v5"
 
 	"github.com/teagramhq/teagram-server/internal/mtproto"
 	"github.com/teagramhq/teagram-server/internal/pgtest"
@@ -195,10 +196,145 @@ func pushedPostPts(batches []*tg.Updates) []int {
 	return pts
 }
 
-// A batch's notification that replaces a pending single forward still delivers
-// that forward's post.
+func callHandler(
+	t *testing.T, handle func(*mtproto.Request) (bin.Encoder, error), userID int64, req bin.Encoder,
+) bin.Encoder {
+	t.Helper()
+	var buf bin.Buffer
+	if err := req.Encode(&buf); err != nil {
+		t.Fatalf("encode %T: %v", req, err)
+	}
+	result, err := handle(&mtproto.Request{Ctx: context.Background(), UserID: userID, Buf: &buf})
+	if err != nil {
+		t.Fatalf("%T: %v", req, err)
+	}
+	return result
+}
+
+// Every channel post notification names where its events start, so whichever
+// one replaces it in the queue still delivers them.
+func TestChannelNotificationsNameTheirFirstPts(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	s, dsn, admin, _, channel := forwardPushFixture(t)
+	log := slog.New(slog.DiscardHandler)
+	h := testHandlers(s)
+	started := make(chan int, 16)
+	_, stop, err := store.StartListener(ctx, dsn,
+		func(context.Context, int64) {},
+		func(context.Context, int64, int64) {},
+		func(context.Context, int64, int64) {},
+		func(ctx context.Context, channelID int64) {
+			afterPts, ok := store.ChannelPostBatchFromContext(ctx)
+			if !ok {
+				afterPts = -1
+			}
+			started <- afterPts
+		},
+		func(context.Context, int64, int64) {},
+		func(context.Context, int64, bool) {},
+		func(context.Context, int64, int) {},
+		func(context.Context, int64, int64, int64) {},
+		func(context.Context, store.PeerType, int64, int32) {},
+		log,
+	)
+	if err != nil {
+		t.Fatalf("start listener: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := stop(); err != nil {
+			t.Errorf("stop listener: %v", err)
+		}
+	})
+
+	notified := func(what string, commit func()) {
+		t.Helper()
+		before, err := s.ChannelState(ctx, channel.ID)
+		if err != nil {
+			t.Fatalf("channel pts: %v", err)
+		}
+		commit()
+		select {
+		case got := <-started:
+			if got != before {
+				t.Errorf("%s: notification starts after pts %d, want %d", what, got, before)
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatalf("%s: no notification", what)
+		}
+	}
+	input := InputChannel(admin.ID, channel.ID)
+	peer := InputPeerChannel(admin.ID, channel.ID)
+	var ids []int
+	for i := range 3 {
+		notified("send", func() {
+			updates, ok := callHandler(t, h.handleSendMessage, admin.ID, &tg.MessagesSendMessageRequest{
+				Peer: peer, Message: "post", RandomID: int64(i + 1),
+			}).(*tg.Updates)
+			if !ok {
+				t.Fatal("send answered no updates")
+			}
+			for _, update := range updates.Updates {
+				if up, ok := update.(*tg.UpdateMessageID); ok {
+					ids = append(ids, up.ID)
+				}
+			}
+		})
+	}
+	if len(ids) != 3 {
+		t.Fatalf("sent ids = %v", ids)
+	}
+	notified("pin", func() {
+		callHandler(t, h.handleUpdatePinnedMessage, admin.ID, &tg.MessagesUpdatePinnedMessageRequest{Peer: peer, ID: ids[0]})
+	})
+	notified("delete of two", func() {
+		callHandler(t, h.handleDeleteChannelMessages, admin.ID, &tg.ChannelsDeleteMessagesRequest{Channel: input, ID: ids[1:]})
+	})
+	notified("title", func() {
+		callHandler(t, h.handleEditChannelTitle, admin.ID, &tg.ChannelsEditTitleRequest{Channel: input, Title: "renamed"})
+	})
+	notified("about", func() {
+		callHandler(t, h.handleEditChatAbout, admin.ID, &tg.MessagesEditChatAboutRequest{Peer: peer, About: "about"})
+	})
+	for range 2 {
+		if _, _, _, err = s.PostChannelMessage(ctx, channel.ID, admin.ID, "expiring", 0, nil, 0); err != nil {
+			t.Fatalf("post: %v", err)
+		}
+	}
+	conn, err := pgx.Connect(ctx, dsn)
+	if err != nil {
+		t.Fatalf("connect: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := conn.Close(context.Background()); err != nil {
+			t.Errorf("close: %v", err)
+		}
+	})
+	if _, err = conn.Exec(ctx, `UPDATE channel_messages SET expires_at = statement_timestamp()
+		WHERE channel_id = $1 AND message = 'expiring'`, channel.ID); err != nil {
+		t.Fatalf("expire posts: %v", err)
+	}
+	notified("expiry sweep of two", func() {
+		if deleted, _, err := s.SweepExpiredChannelPosts(ctx, 100); err != nil || deleted != 2 {
+			t.Fatalf("sweep = %d, %v", deleted, err)
+		}
+	})
+}
+
+// A batch's notification that replaces a pending single forward, or a pending
+// ordinary post, still delivers that post.
 func TestForwardIntoChannelSingleSurvivesCoalescingWithBatch(t *testing.T) {
 	t.Parallel()
+	for _, first := range []string{"forward", "send"} {
+		t.Run(first, func(t *testing.T) {
+			t.Parallel()
+			runSinglePostSurvivesBatch(t, first)
+		})
+	}
+}
+
+func runSinglePostSurvivesBatch(t *testing.T, first string) {
+	t.Helper()
 	ctx := context.Background()
 	s, dsn, admin, subscriber, channel := forwardPushFixture(t)
 	other, err := s.CreateUser(ctx, "+15555662043")
@@ -274,21 +410,24 @@ func TestForwardIntoChannelSingleSurvivesCoalescingWithBatch(t *testing.T) {
 	if err != nil {
 		t.Fatalf("channel pts: %v", err)
 	}
-	for i, part := range [][]int{ids[:1], ids[1:]} {
+	forward := func(randomID int64, part []int) {
+		t.Helper()
 		req := &tg.MessagesForwardMessagesRequest{
 			FromPeer: InputPeerUser(admin.ID, other.ID), ID: part, ToPeer: InputPeerChannel(admin.ID, channel.ID),
 		}
 		for j := range part {
-			req.RandomID = append(req.RandomID, int64(100*(i+1)+j))
+			req.RandomID = append(req.RandomID, randomID+int64(j))
 		}
-		var buf bin.Buffer
-		if err = req.Encode(&buf); err != nil {
-			t.Fatalf("encode: %v", err)
-		}
-		if _, err = h.handleForwardMessages(&mtproto.Request{Ctx: ctx, UserID: admin.ID, Buf: &buf}); err != nil {
-			t.Fatalf("forward: %v", err)
-		}
+		callHandler(t, h.handleForwardMessages, admin.ID, req)
 	}
+	if first == "send" {
+		callHandler(t, h.handleSendMessage, admin.ID, &tg.MessagesSendMessageRequest{
+			Peer: InputPeerChannel(admin.ID, channel.ID), Message: "typed", RandomID: 100,
+		})
+	} else {
+		forward(100, ids[:1])
+	}
+	forward(200, ids[1:])
 	// Notifications arrive in order, so both posts are queued once this one is.
 	if err = s.Notify(ctx, store.ChannelEvict, store.EvictPayload(admin.ID, 1)); err != nil {
 		t.Fatalf("notify: %v", err)

@@ -1437,6 +1437,22 @@ func (q *Queries) PhotoDerivativesByFileIDs(ctx context.Context, ids []int64) ([
 	return items, nil
 }
 
+const setFileContentSHA256 = `-- name: SetFileContentSHA256 :exec
+UPDATE files SET content_sha256 = $2 WHERE id = $1 AND content_sha256 IS NULL
+`
+
+type SetFileContentSHA256Params struct {
+	ID            int64
+	ContentSha256 []byte
+}
+
+// SetFileContentSHA256 records the digest of a file stored without one. A
+// recorded digest is never replaced.
+func (q *Queries) SetFileContentSHA256(ctx context.Context, arg SetFileContentSHA256Params) error {
+	_, err := q.db.Exec(ctx, setFileContentSHA256, arg.ID, arg.ContentSha256)
+	return err
+}
+
 const userStoredBytes = `-- name: UserStoredBytes :one
 SELECT coalesce(sum(f.size + coalesce(octet_length(d.m_bytes), 0) + coalesce(octet_length(d.stripped), 0)), 0)::bigint
 FROM files f

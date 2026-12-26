@@ -989,7 +989,7 @@ func (h *handlers) sendChannelSticker(
 		return nil, nil, nil, errInternal
 	}
 	if !duplicate {
-		h.notifyChannelPost(r.Ctx, channelID)
+		h.notifyChannelPost(r.Ctx, channelID, pts)
 	}
 	return h.channelPhotoSendResponse(r, req, channelID, message, pts)
 }
@@ -1049,7 +1049,7 @@ func (h *handlers) sendChannelPhoto(
 	// Only notify when the post is new. A duplicate means another caller already
 	// committed the same random_id and fired the notify.
 	if !duplicate {
-		h.notifyChannelPost(r.Ctx, channelID)
+		h.notifyChannelPost(r.Ctx, channelID, pts)
 	}
 	return h.channelPhotoSendResponse(r, req, channelID, message, pts)
 }
@@ -1305,7 +1305,7 @@ func (h *handlers) assemblePhotoFile(
 func (h *handlers) assemblePhotoFileWithIdentity(
 	ctx context.Context, userID, clientFileID int64, parts int, name, checksum string,
 ) (store.File, string, error) {
-	return h.assemblePhotoFileWithGrantModeAndIdentity(ctx, userID, clientFileID, parts, name, checksum, false, true)
+	return h.assemblePhotoFileWithGrantModeAndIdentity(ctx, userID, clientFileID, parts, name, checksum, false)
 }
 
 func (h *handlers) assemblePhotoFileWithUploadGrant(
@@ -1317,12 +1317,12 @@ func (h *handlers) assemblePhotoFileWithUploadGrant(
 func (h *handlers) assemblePhotoFileWithGrantMode(
 	ctx context.Context, userID, clientFileID int64, parts int, name, checksum string, createGrant bool,
 ) (store.File, error) {
-	file, _, err := h.assemblePhotoFileWithGrantModeAndIdentity(ctx, userID, clientFileID, parts, name, checksum, createGrant, false)
+	file, _, err := h.assemblePhotoFileWithGrantModeAndIdentity(ctx, userID, clientFileID, parts, name, checksum, createGrant)
 	return file, err
 }
 
 func (h *handlers) assemblePhotoFileWithGrantModeAndIdentity(
-	ctx context.Context, userID, clientFileID int64, parts int, name, checksum string, createGrant, captureIdentity bool,
+	ctx context.Context, userID, clientFileID int64, parts int, name, checksum string, createGrant bool,
 ) (store.File, string, error) {
 	refs, total, err := h.uploadPartsForAssembly(ctx, userID, clientFileID, parts)
 	if err != nil {
@@ -1347,15 +1347,7 @@ func (h *handlers) assemblePhotoFileWithGrantModeAndIdentity(
 	var contentDigest string
 	assemble := func(file store.File) (store.PhotoAssembly, error) {
 		reader := newPartsReader(ctx, h.store, refs, total)
-		var dimensions photoDimensions
-		var written int64
-		var digest string
-		var assembleErr error
-		if captureIdentity || createGrant {
-			dimensions, written, digest, assembleErr = h.putAndValidateJPEGWithDigest(ctx, blob.Key(file.ID), reader, total, checksum, capture)
-		} else {
-			dimensions, written, assembleErr = h.putAndValidateJPEG(ctx, blob.Key(file.ID), reader, total, checksum, capture)
-		}
+		dimensions, written, digest, assembleErr := h.putAndValidateJPEGWithDigest(ctx, blob.Key(file.ID), reader, total, checksum, capture)
 		reader.stopAndWait()
 		if assembleErr != nil {
 			if lease != nil {
@@ -1379,11 +1371,9 @@ func (h *handlers) assemblePhotoFileWithGrantModeAndIdentity(
 		contentDigest = digest
 		// validateJPEG caps each dimension at maxPhotoDimension before this conversion.
 		assembly := store.PhotoAssembly{Dimensions: store.PhotoDimensions{Width: int32(dimensions.width), Height: int32(dimensions.height)}} //nolint:gosec // G115: dimensions are capped at 10,000 by validateJPEG.
-		if digest != "" {
-			assembly.ContentSHA256, assembleErr = hex.DecodeString(digest)
-			if assembleErr != nil {
-				return store.PhotoAssembly{}, fmt.Errorf("decode photo SHA-256 digest: %w", assembleErr)
-			}
+		assembly.ContentSHA256, assembleErr = hex.DecodeString(digest)
+		if assembleErr != nil {
+			return store.PhotoAssembly{}, fmt.Errorf("decode photo SHA-256 digest: %w", assembleErr)
 		}
 		if lease != nil {
 			result, reason := lease.ProcessCaptured(ctx, capture, total, dimensions.width, dimensions.height)

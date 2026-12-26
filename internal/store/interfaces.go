@@ -722,6 +722,7 @@ type Querier interface {
 	SetDeleted(ctx context.Context, arg db.SetDeletedParams) (int64, error)
 	SetEditedText(ctx context.Context, arg db.SetEditedTextParams) error
 	SetEditedTextWithEntities(ctx context.Context, arg db.SetEditedTextWithEntitiesParams) error
+	SetFileContentSHA256(ctx context.Context, arg db.SetFileContentSHA256Params) error
 	SetInstalledStickerSetPositions(ctx context.Context, arg db.SetInstalledStickerSetPositionsParams) (int64, error)
 	SetPendingUser(ctx context.Context, arg db.SetPendingUserParams) (db.SetPendingUserRow, error)
 	SetProfileUploadReceiptFile(ctx context.Context, arg db.SetProfileUploadReceiptFileParams) (int64, error)

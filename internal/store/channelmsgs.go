@@ -1214,7 +1214,9 @@ func channelMessageRetry(
 	if err != nil {
 		return ChannelMessage{}, 0, false, fmt.Errorf("random_id lookup: %w", err)
 	}
-	if existing.Deleted || existing.FromID != fromID || existing.ActionType != int16(ChannelMessageActionNone) {
+	// A forward's post shares the random_id space but is no send's replay.
+	if existing.Deleted || existing.FromID != fromID || existing.ActionType != int16(ChannelMessageActionNone) ||
+		existing.FwdDate.Valid {
 		return ChannelMessage{}, 0, false, ErrRandomIDDuplicate
 	}
 	var retryPoll *Poll

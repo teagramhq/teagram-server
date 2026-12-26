@@ -59,13 +59,11 @@ func (h *handlers) forwardToChannel(
 }
 
 // notifyChannelForward sends one notification for the posts a forward stored.
-// Their pts are consecutive and ascend with their place in the batch. It names
-// where they start even for one post, so a later batch's notification that
-// replaces it still covers that post.
+// Their pts are consecutive and ascend with their place in the batch.
 func (h *handlers) notifyChannelForward(ctx context.Context, channelID int64, posts []store.ChannelForwardedPost) {
 	for _, post := range posts {
 		if !post.Duplicate {
-			h.notifyChannel(ctx, channelID, store.ChannelPostBatchPayload(channelID, post.Pts-1))
+			h.notifyChannelPost(ctx, channelID, post.Pts)
 			return
 		}
 	}
@@ -128,8 +126,8 @@ func (h *handlers) channelForwardOptions(
 }
 
 // forwardPhotoDigests hashes the photos among sources whose file rows carry no
-// content digest, which only General sends and upload grants record. It runs
-// ahead of the write, which holds the destination's lock.
+// content digest and records it, so each is read once. It runs ahead of the
+// write, which holds the destination's lock.
 func (h *handlers) forwardPhotoDigests(r *mtproto.Request, sources []store.ForwardSource) (map[int64][]byte, error) {
 	digests := make(map[int64][]byte)
 	// The duplicate limit that needs them does not apply to the tailnet.
@@ -168,6 +166,10 @@ func (h *handlers) forwardPhotoDigests(r *mtproto.Request, sources []store.Forwa
 		}
 		digest := sha256.Sum256(data)
 		digests[file.ID] = digest[:]
+		if err := h.store.SetFileContentSHA256(r.Ctx, file.ID, digest[:]); err != nil {
+			h.log.Error("record forwarded photo digest", "user_id", r.UserID, "file_id", file.ID, "err", err)
+			return nil, errInternal
+		}
 	}
 	return digests, nil
 }

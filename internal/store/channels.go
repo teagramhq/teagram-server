@@ -1525,36 +1525,36 @@ func (s *Store) SetChannelTitle(
 
 // SetChannelAbout stores the new description and appends a durable channel
 // refresh event after the same current-member and change_info check as a title
-// edit.
-func (s *Store) SetChannelAbout(ctx context.Context, channelID, callerID int64, about string) (Channel, error) {
+// edit. It returns the pts of that event.
+func (s *Store) SetChannelAbout(ctx context.Context, channelID, callerID int64, about string) (Channel, int, error) {
 	tx, qtx, locked, err := s.beginChannelInfoMutation(ctx, channelID, callerID)
 	if err != nil {
-		return Channel{}, err
+		return Channel{}, 0, err
 	}
 	defer func() { _ = tx.Rollback(ctx) }() //nolint:errcheck // no-op after commit
 	if locked.About == about {
-		return Channel{}, ErrChannelAboutNotModified
+		return Channel{}, 0, ErrChannelAboutNotModified
 	}
 	if _, err = qtx.LockChannelState(ctx, channelID); err != nil {
-		return Channel{}, fmt.Errorf("lock channel state for about: %w", err)
+		return Channel{}, 0, fmt.Errorf("lock channel state for about: %w", err)
 	}
 	pts, err := bumpChannelPtsOnly(ctx, qtx, channelID)
 	if err != nil {
-		return Channel{}, fmt.Errorf("bump channel pts for about: %w", err)
+		return Channel{}, 0, fmt.Errorf("bump channel pts for about: %w", err)
 	}
 	row, err := qtx.SetChannelAbout(ctx, db.SetChannelAboutParams{ID: channelID, About: about})
 	if err != nil {
-		return Channel{}, fmt.Errorf("set channel about: %w", err)
+		return Channel{}, 0, fmt.Errorf("set channel about: %w", err)
 	}
 	if err = qtx.InsertChannelEvent(ctx, db.InsertChannelEventParams{
 		ChannelID: channelID, Pts: pts, Type: int16(ChannelEventMetadataRefresh), LocalID: 0,
 	}); err != nil {
-		return Channel{}, fmt.Errorf("insert channel about event: %w", err)
+		return Channel{}, 0, fmt.Errorf("insert channel about event: %w", err)
 	}
 	if err = tx.Commit(ctx); err != nil {
-		return Channel{}, fmt.Errorf("commit channel about: %w", err)
+		return Channel{}, 0, fmt.Errorf("commit channel about: %w", err)
 	}
-	return channelFromRow(row), nil
+	return channelFromRow(row), int(pts), nil
 }
 
 // SetChannelBan bans or unbans targetID, under the G3 rule set above and in one

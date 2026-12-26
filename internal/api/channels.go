@@ -179,7 +179,7 @@ func (h *handlers) handleCreateChannel(r *mtproto.Request) (bin.Encoder, error) 
 		h.log.Error("create channel", "user_id", r.UserID, "err", err)
 		return nil, errInternal
 	}
-	h.notifyChannelPost(r.Ctx, ch.ID)
+	h.notifyChannelPost(r.Ctx, ch.ID, pts)
 
 	chats, err := h.loadChannels(r.Ctx, map[int64]bool{ch.ID: true}, r.UserID)
 	if err != nil {
@@ -239,7 +239,7 @@ func (h *handlers) handleEditChannelTitle(r *mtproto.Request) (bin.Encoder, erro
 		h.log.Error("edit channel title", "channel_id", channelID, "user_id", r.UserID, "err", err)
 		return nil, errInternal
 	}
-	h.notifyChannelPost(r.Ctx, channelID)
+	h.notifyChannelPost(r.Ctx, channelID, pts)
 
 	chats, err := h.loadChannels(r.Ctx, map[int64]bool{channelID: true}, r.UserID)
 	if err != nil {
@@ -350,7 +350,7 @@ func (h *handlers) handleEditChannelPhoto(r *mtproto.Request) (bin.Encoder, erro
 	if !changed {
 		return &tg.Updates{Updates: []tg.UpdateClass{}, Date: int(h.now().Unix())}, nil
 	}
-	h.notifyChannelPost(r.Ctx, channelID)
+	h.notifyChannelPost(r.Ctx, channelID, pts)
 	chats, err := h.loadChannels(r.Ctx, map[int64]bool{channelID: true}, r.UserID)
 	if err != nil {
 		h.log.Error("edit channel photo render", "channel_id", channelID, "user_id", r.UserID, "err", err)
@@ -1007,7 +1007,7 @@ func (h *handlers) sendChannelMessage(r *mtproto.Request, channelID int64, req *
 	// Only notify when the post is new. A duplicate means another caller
 	// already committed the same random_id and fired the notify.
 	if !dup {
-		h.notifyChannelPost(r.Ctx, channelID)
+		h.notifyChannelPost(r.Ctx, channelID, pts)
 	}
 	broadcast, kindErr := h.channelIsBroadcast(r.Ctx, channelID)
 	if kindErr != nil {
@@ -1287,7 +1287,8 @@ func (h *handlers) handleDeleteChannelMessages(r *mtproto.Request) (bin.Encoder,
 		return nil, errInternal
 	}
 	if count > 0 {
-		h.notifyChannelPost(r.Ctx, channelID)
+		// The deletions take count consecutive pts ending at pts.
+		h.notifyChannelPost(r.Ctx, channelID, pts-count+1)
 	}
 	return &tg.MessagesAffectedMessages{Pts: pts, PtsCount: count}, nil
 }

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -732,6 +733,10 @@ func channelAlbumDedup(ctx context.Context, qtx Querier, channelID, fromID int64
 	}
 	if len(rows) == 0 {
 		return ChannelAlbumResult{}, nil
+	}
+	// A forward's post shares the random_id space but is no send's replay.
+	if slices.ContainsFunc(rows, func(row db.ChannelMessagesByRandomIDsRow) bool { return row.FwdDate.Valid }) {
+		return ChannelAlbumResult{}, ErrRandomIDDuplicate
 	}
 	if len(rows) != len(randomIDs) || rows[0].GroupedID == nil {
 		return ChannelAlbumResult{}, ErrMediaInvalid

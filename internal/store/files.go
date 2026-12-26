@@ -1343,6 +1343,15 @@ func (s *Store) ExistingFileIDs(ctx context.Context, ids []int64) (map[int64]str
 	return out, nil
 }
 
+// SetFileContentSHA256 records the digest of a file stored without one. A
+// recorded digest is never replaced.
+func (s *Store) SetFileContentSHA256(ctx context.Context, fileID int64, digest []byte) error {
+	if err := s.q.SetFileContentSHA256(ctx, db.SetFileContentSHA256Params{ID: fileID, ContentSha256: digest}); err != nil {
+		return fmt.Errorf("set file %d content digest: %w", fileID, err)
+	}
+	return nil
+}
+
 // FilesByIDs loads stored files by id, keyed by id, for hydrating media onto
 // message rows. Absent and unstored ids are simply missing from the map.
 func (s *Store) FilesByIDs(ctx context.Context, ids []int64) (map[int64]File, error) {

@@ -194,7 +194,7 @@ func (s *Store) sweepExpiredChannelPostBatch(ctx context.Context, channelID int6
 	if err != nil {
 		return 0, fmt.Errorf("lock still-expired posts in channel %d: %w", channelID, err)
 	}
-	_, count, err := tombstoneChannelMessages(ctx, qtx, channelID, state.Pts, state.NextLocalID, rows)
+	pts, count, err := tombstoneChannelMessages(ctx, qtx, channelID, state.Pts, state.NextLocalID, rows)
 	if err != nil {
 		return 0, err
 	}
@@ -203,7 +203,8 @@ func (s *Store) sweepExpiredChannelPostBatch(ctx context.Context, channelID int6
 	}
 	if count > 0 {
 		notifyCtx, cancel := NotificationContext(ctx)
-		if notifyErr := s.Notify(notifyCtx, ChannelPost, ChannelPostPayload(channelID)); notifyErr != nil {
+		// The deletions take count consecutive pts ending at pts.
+		if notifyErr := s.Notify(notifyCtx, ChannelPost, ChannelPostBatchPayload(channelID, pts-count)); notifyErr != nil {
 			s.log.Error("notify expired channel post delete", "channel_id", channelID, "err", notifyErr)
 		}
 		cancel()

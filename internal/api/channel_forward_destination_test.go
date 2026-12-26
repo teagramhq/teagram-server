@@ -1,11 +1,14 @@
 package api_test
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -457,7 +460,14 @@ func TestForwardIntoSupergroupAppliesDefaultRestrictions(t *testing.T) {
 	from := api.InputPeerUser(c.member.ID, other.ID)
 	text := chatText(t, s, c.member.ID, other.ID, 1, "text", 0)
 	photo := chatText(t, s, c.member.ID, other.ID, 2, "photo", savedForwardFile(t, s, other.ID, true).ID)
-	file := chatText(t, s, c.member.ID, other.ID, 3, "file", savedForwardFile(t, s, other.ID, false).ID)
+	// A document upload records an empty subtype list; a file that recorded
+	// none at all is refused under any subtype ban.
+	document, err := s.AllocateAndCompleteFileWithUploadGrant(ctx, other.ID, 10, "text/plain", "notes.txt", 1<<30,
+		[]string{}, nil, time.Hour, func(store.File) error { return nil })
+	if err != nil {
+		t.Fatalf("store document: %v", err)
+	}
+	file := chatText(t, s, c.member.ID, other.ID, 3, "file", document.ID)
 	if _, _, _, _, err := s.SendStickerMessageWithEntities(ctx, other.ID, c.member.ID, "", 4, sticker.ID, 0, nil); err != nil {
 		t.Fatalf("send sticker: %v", err)
 	}
@@ -472,6 +482,23 @@ func TestForwardIntoSupergroupAppliesDefaultRestrictions(t *testing.T) {
 	c.assertRefused(t, c.member.ID, c.request(c.member.ID, from, text, photo), "CHAT_WRITE_FORBIDDEN")
 	if _, err := c.forward(c.member.ID, c.request(c.member.ID, from, text)); err != nil {
 		t.Fatalf("text under a media ban: %v", err)
+	}
+
+	// Each subtype ban reads the stored media's own right: what it does not name
+	// still goes through, and a batch holding what it names stores nothing.
+	ids := map[string]int{"text": text, "photo": photo, "file": file, "sticker": stickerID}
+	for right, banned := range map[string]string{"send_photos": "photo", "send_stickers": "sticker", "send_plain": "text"} {
+		c.restrict(t, right)
+		c.assertRefused(t, c.member.ID, c.request(c.member.ID, from, ids[banned]), "CHAT_WRITE_FORBIDDEN")
+		for kind, id := range ids {
+			if kind == banned {
+				continue
+			}
+			c.assertRefused(t, c.member.ID, c.request(c.member.ID, from, id, ids[banned]), "CHAT_WRITE_FORBIDDEN")
+			if _, err := c.forward(c.member.ID, c.request(c.member.ID, from, id)); err != nil {
+				t.Fatalf("%s under a %s ban: %v", kind, right, err)
+			}
+		}
 	}
 
 	c.restrict(t, "send_messages")
@@ -1207,5 +1234,147 @@ func TestForwardIntoChannelSourceReadsDoNotGrowWithMessages(t *testing.T) {
 		if !strings.HasPrefix(dsn, "sqlite:") && one == 0 {
 			t.Fatal("the tracer saw no statements")
 		}
+	}
+}
+
+type readCountingBlobs struct {
+	blob.Store
+
+	reads atomic.Int64
+}
+
+func (b *readCountingBlobs) ReadAt(ctx context.Context, key string, offset, length int64) ([]byte, error) {
+	b.reads.Add(1)
+	return b.Store.ReadAt(ctx, key, offset, length)
+}
+
+// photoWithoutDigest is a stored photo row that no upload hashed.
+func photoWithoutDigest(t *testing.T, s *store.Store, ownerID, size int64) store.File {
+	t.Helper()
+	file, _, err := s.AllocateAndCompletePhotoFileWithDerivatives(context.Background(), ownerID, size, "image/jpeg", "photo.jpg", 1<<30,
+		func(store.File) (store.PhotoAssembly, error) {
+			return store.PhotoAssembly{Dimensions: store.PhotoDimensions{Width: 640, Height: 480}}, nil
+		})
+	if err != nil || len(file.ContentSHA256) != 0 {
+		t.Fatalf("store photo = digest %x, %v", file.ContentSHA256, err)
+	}
+	return file
+}
+
+// A channel's service message is refused before General reads any photo of the
+// batch.
+func TestForwardChannelServiceMessageIntoGeneralReadsNoBlob(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	s := openStore(t)
+	general := createGeneralChat(t, s)
+	author := mustUser(t, s, "+15555662023")
+	member := mustUser(t, s, "+15555662024")
+	if _, _, err := s.JoinChannelByUsername(ctx, general.ID, member.ID); err != nil {
+		t.Fatalf("join General: %v", err)
+	}
+	source, err := s.CreateChannel(ctx, author.ID, "photo source", "", false)
+	if err != nil {
+		t.Fatalf("create source: %v", err)
+	}
+	joinByInvite(t, s, source, member.ID)
+	// Neither photo has bytes in the blob store, so any read of one fails.
+	posted := photoWithoutDigest(t, s, author.ID, 10)
+	post, _, _, err := s.PostChannelMessage(ctx, source.ID, author.ID, "", 1, &posted.ID, 0)
+	if err != nil {
+		t.Fatalf("post photo: %v", err)
+	}
+	avatar := photoWithoutDigest(t, s, author.ID, 10)
+	changed, _, service, _, err := s.SetChannelPhoto(ctx, source.ID, author.ID, avatar.ID)
+	if err != nil || !changed {
+		t.Fatalf("set channel photo: %v", err)
+	}
+	before, err := s.ChannelState(ctx, general.ID)
+	if err != nil {
+		t.Fatalf("General pts: %v", err)
+	}
+
+	blobs := &readCountingBlobs{Store: newBlobs(t)}
+	_, err = api.ForwardMessagesForTestWithDemoGeneralChat(s, member.ID, &tg.MessagesForwardMessagesRequest{
+		FromPeer: api.InputPeerChannel(member.ID, source.ID), ToPeer: api.InputPeerChannel(member.ID, general.ID),
+		ID: []int{int(post.LocalID), int(service.LocalID)}, RandomID: []int64{8001, 8002},
+	}, blobs)
+	rpcError(t, err, "MESSAGE_ID_INVALID")
+	if got := blobs.reads.Load(); got != 0 {
+		t.Errorf("blob reads = %d, want 0", got)
+	}
+	if after, err := s.ChannelState(ctx, general.ID); err != nil || after != before {
+		t.Fatalf("refused forward moved pts %d to %d: %v", before, after, err)
+	}
+}
+
+// A photo stored without a digest is read once; the repeats General refuses as
+// duplicates read nothing.
+func TestForwardIntoDemoGeneralChatHashesAPhotoOnce(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	s := openStore(t)
+	general := createGeneralChat(t, s)
+	other := mustUser(t, s, "+15555662025")
+	member := mustUser(t, s, "+15555662026")
+	if _, _, err := s.JoinChannelByUsername(ctx, general.ID, member.ID); err != nil {
+		t.Fatalf("join General: %v", err)
+	}
+	blobs := &readCountingBlobs{Store: newBlobs(t)}
+	content := "one picture"
+	file := photoWithoutDigest(t, s, other.ID, int64(len(content)))
+	if _, err := blobs.Put(ctx, blob.Key(file.ID), strings.NewReader(content)); err != nil {
+		t.Fatalf("store photo bytes: %v", err)
+	}
+	id := chatText(t, s, member.ID, other.ID, 1, "", file.ID)
+	forward := func(randomID int64) error {
+		_, err := api.ForwardMessagesForTestWithDemoGeneralChat(s, member.ID, &tg.MessagesForwardMessagesRequest{
+			FromPeer: api.InputPeerUser(member.ID, other.ID), ToPeer: api.InputPeerChannel(member.ID, general.ID),
+			ID: []int{id}, RandomID: []int64{randomID},
+		}, blobs)
+		return err
+	}
+	if err := forward(9001); err != nil {
+		t.Fatalf("first forward: %v", err)
+	}
+	if blobs.reads.Load() == 0 {
+		t.Fatal("the first forward did not hash the photo")
+	}
+	blobs.reads.Store(0)
+	for randomID := int64(9002); randomID < 9005; randomID++ {
+		rpcError(t, forward(randomID), "FLOOD_WAIT_30")
+	}
+	if got := blobs.reads.Load(); got != 0 {
+		t.Fatalf("repeats read the blob %d times, want 0", got)
+	}
+	files, err := s.FilesByIDs(ctx, []int64{file.ID})
+	want := sha256.Sum256([]byte(content))
+	if err != nil || !bytes.Equal(files[file.ID].ContentSHA256, want[:]) {
+		t.Fatalf("cached digest = %+v, %v", files, err)
+	}
+}
+
+// Every photo upload records its digest, so General never has to read it back.
+func TestUploadedPhotoRecordsItsDigest(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	s := openStore(t)
+	sender := mustUser(t, s, "+15555662027")
+	recipient := mustUser(t, s, "+15555662028")
+	payload := reencodeStableJPEG(t, 32, 32)
+	saveParts(t, s, sender.ID, 5662, payload)
+	if _, err := api.SendMediaForTest(s, sender.ID, newBlobs(t), api.TestMaxUserStorageBytes, &tg.MessagesSendMediaRequest{
+		Peer: api.InputPeerUser(sender.ID, recipient.ID), Media: uploadedPhoto(5662, 1, "photo.jpg", ""), RandomID: 1,
+	}); err != nil {
+		t.Fatalf("send photo: %v", err)
+	}
+	history, err := s.History(ctx, sender.ID, store.PeerTypeUser, recipient.ID, 0, 10)
+	if err != nil || len(history) != 1 {
+		t.Fatalf("history = %d, %v", len(history), err)
+	}
+	files, err := s.FilesByIDs(ctx, []int64{history[0].FileID})
+	want := sha256.Sum256(payload)
+	if err != nil || !bytes.Equal(files[history[0].FileID].ContentSHA256, want[:]) {
+		t.Fatalf("uploaded photo digest = %+v, %v", files, err)
 	}
 }

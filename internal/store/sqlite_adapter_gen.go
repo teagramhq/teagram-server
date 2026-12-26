@@ -12918,6 +12918,16 @@ func (q *sqliteQuerier) SetEditedTextWithEntities(ctx context.Context, arg db.Se
 	return normalizeSQLiteQueryError(err)
 }
 
+func (q *sqliteQuerier) SetFileContentSHA256(ctx context.Context, arg db.SetFileContentSHA256Params) error {
+	sqliteArg0, err := sqliteConvert[dbsqlite.SetFileContentSHA256Params](arg)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		return err
+	}
+	err = q.queries.SetFileContentSHA256(ctx, sqliteArg0)
+	return normalizeSQLiteQueryError(err)
+}
+
 func (q *sqliteQuerier) SetInstalledStickerSetPositions(ctx context.Context, arg db.SetInstalledStickerSetPositionsParams) (int64, error) {
 	sqliteArg0, err := sqliteConvert[dbsqlite.SetInstalledStickerSetPositionsParams](arg)
 	if err != nil {

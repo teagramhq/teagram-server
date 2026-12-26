@@ -212,7 +212,7 @@ func (h *handlers) sendChannelPoll(
 		return nil, nil, nil, errInternal
 	}
 	if !duplicate {
-		h.notifyChannelPost(r.Ctx, channelID)
+		h.notifyChannelPost(r.Ctx, channelID, pts)
 	}
 	return h.channelPollSendResponse(r, req, channelID, message, poll, pts)
 }
@@ -465,7 +465,7 @@ func (h *handlers) handleClosePollAfterReplyOnConn(
 			h.log.Error("render closed channel poll message", "channel_id", peerID, "local_id", localID, "err", renderErr)
 			return nil, nil, nil, errInternal
 		}
-		h.notifyChannelPost(r.Ctx, peerID)
+		h.notifyChannelPost(r.Ctx, peerID, pts)
 		return &tg.Updates{
 			Updates: []tg.UpdateClass{&tg.UpdateEditChannelMessage{
 				Message: messageTL,

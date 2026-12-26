@@ -19,6 +19,11 @@ SET stored = true,
     subtype_rights = ARRAY['send_photos']::TEXT[]
 WHERE id = $1 AND stored = false;
 
+-- SetFileContentSHA256 records the digest of a file stored without one. A
+-- recorded digest is never replaced.
+-- name: SetFileContentSHA256 :exec
+UPDATE files SET content_sha256 = $2 WHERE id = $1 AND content_sha256 IS NULL;
+
 -- UserStoredBytes sums original and derivative bytes for retained file rows.
 -- Media erasure removes those rows and cascades derivatives, releasing quota.
 -- Derivatives are committed with stored=true publication.
