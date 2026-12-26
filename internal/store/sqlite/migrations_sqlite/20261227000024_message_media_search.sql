@@ -12,7 +12,7 @@ CREATE TABLE _sqlite_media_search_postings (
     date INTEGER NOT NULL,
     peer_id INTEGER NOT NULL,
     local_id INTEGER NOT NULL,
-    PRIMARY KEY (owner_id, tag, scope, lexeme, ttl_period, date, peer_id, local_id)
+    PRIMARY KEY (owner_id, tag, lexeme, scope, ttl_period, date, peer_id, local_id)
 ) WITHOUT ROWID;
 
 CREATE TABLE _sqlite_channel_media_search_postings (

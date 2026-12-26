@@ -137,7 +137,7 @@ func assertSQLiteSearchGlobalMediaTextPlan(t *testing.T, ctx context.Context, s 
 	})
 	plan := strings.Join(details, "\n")
 	for _, access := range []string{
-		"SEARCH p USING PRIMARY KEY (owner_id=? AND tag=? AND scope=? AND lexeme=? AND ttl_period=? AND date>? AND date<?)",
+		"SEARCH p USING PRIMARY KEY (owner_id=? AND tag=? AND lexeme=? AND scope=? AND ttl_period=? AND date>? AND date<?)",
 		"SEARCH p USING PRIMARY KEY (channel_id=? AND tag=? AND lexeme=? AND ttl_period=? AND date>? AND date<?)",
 		"SEARCH m USING INDEX sqlite_autoindex_messages_1 (owner_id=? AND local_id=?)",
 		"SEARCH cm USING INDEX sqlite_autoindex_channel_messages_1 (channel_id=? AND local_id=?)",
@@ -490,6 +490,8 @@ func assertMediaTextPlans(t *testing.T, ctx context.Context, conn *pgx.Conn, cal
 		// Only documents that expired days ago have this one.
 		{word: "gone", tag: store.MediaSearchFilterDocument},
 		{word: "nowhere", tag: store.MediaSearchFilterURL},
+		// A common word next to an absent one.
+		{word: "plan nowhere", tag: store.MediaSearchFilterPhoto},
 	} {
 		for page, p := range map[string]db.SearchGlobalDocumentsParams{"first": first, "deep": deep} {
 			capture := &statementCapture{}

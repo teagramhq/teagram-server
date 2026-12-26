@@ -546,8 +546,6 @@ const searchGlobalMediaText = `-- name: SearchGlobalMediaText :many
 WITH query_terms AS (
     SELECT CAST(value AS TEXT) AS lexeme
     FROM json_each(sqlite_search_terms_json(?4))
-), anchor AS (
-    SELECT lexeme FROM query_terms ORDER BY length(lexeme) DESC, lexeme LIMIT 1
 ), wanted AS (
     SELECT CAST(value AS INTEGER) AS tag FROM json_each(?3)
 ), lifetimes AS (
@@ -559,23 +557,39 @@ WITH query_terms AS (
     SELECT 1 AS peer_type, 0 AS scope
     UNION ALL
     SELECT 2, cp.chat_id FROM chat_participants AS cp WHERE cp.user_id = ?2
+), owned_anchors AS MATERIALIZED (
+    
+    
+    SELECT wanted.tag, chat.peer_type, chat.scope, (
+        SELECT q.lexeme
+        FROM query_terms AS q
+        ORDER BY (
+            SELECT COUNT(*) FROM (
+                SELECT 1 FROM _sqlite_media_search_postings AS n
+                WHERE n.owner_id = ?2 AND n.tag = wanted.tag AND n.lexeme = q.lexeme
+                  AND n.scope = chat.scope
+                LIMIT 1024
+            )
+        ), length(q.lexeme) DESC, q.lexeme
+        LIMIT 1
+    ) AS lexeme
+    FROM wanted
+    CROSS JOIN scopes AS chat
 ), owned_matches AS (
     SELECT DISTINCT p.local_id
-    FROM anchor
-    CROSS JOIN wanted
-    CROSS JOIN scopes AS chat
+    FROM owned_anchors AS anchor
     CROSS JOIN lifetimes AS lifetime
     CROSS JOIN _sqlite_media_search_postings AS p
     WHERE p.owner_id = ?2
-      AND p.tag = wanted.tag
-      AND p.scope = chat.scope
+      AND p.tag = anchor.tag
       AND p.lexeme = anchor.lexeme
+      AND p.scope = anchor.scope
       AND p.ttl_period = lifetime.ttl_period
       AND p.date > lifetime.live_after
       AND p.date <= ?5
       AND (?6 = false
            OR p.date < ?7
-           OR (chat.peer_type, p.peer_id, p.local_id)
+           OR (anchor.peer_type, p.peer_id, p.local_id)
                < (?8, ?9, ?10))
       AND NOT EXISTS (
           SELECT 1 FROM query_terms AS q
@@ -599,28 +613,41 @@ WITH query_terms AS (
       AND (m.expires_at IS NULL OR m.expires_at > sqlite_now_unix_micros())
     ORDER BY m.date DESC, m.peer_type DESC, m.peer_id DESC, m.local_id DESC
     LIMIT ?1
-), post_matches AS (
-    SELECT DISTINCT p.channel_id, p.local_id
-    FROM anchor
-    CROSS JOIN channel_participants AS member
+), channel_anchors AS MATERIALIZED (
+    SELECT member.channel_id, member.available_min_id, wanted.tag, (
+        SELECT q.lexeme
+        FROM query_terms AS q
+        ORDER BY (
+            SELECT COUNT(*) FROM (
+                SELECT 1 FROM _sqlite_channel_media_search_postings AS n
+                WHERE n.channel_id = member.channel_id AND n.tag = wanted.tag AND n.lexeme = q.lexeme
+                LIMIT 1024
+            )
+        ), length(q.lexeme) DESC, q.lexeme
+        LIMIT 1
+    ) AS lexeme
+    FROM channel_participants AS member
     CROSS JOIN wanted
-    CROSS JOIN lifetimes AS lifetime
-    CROSS JOIN _sqlite_channel_media_search_postings AS p
     WHERE member.user_id = ?2
       AND (member.banned_until IS NULL OR member.banned_until <= sqlite_now_unix_micros())
-      AND p.channel_id = member.channel_id
-      AND p.tag = wanted.tag
+), post_matches AS (
+    SELECT DISTINCT p.channel_id, p.local_id
+    FROM channel_anchors AS anchor
+    CROSS JOIN lifetimes AS lifetime
+    CROSS JOIN _sqlite_channel_media_search_postings AS p
+    WHERE p.channel_id = anchor.channel_id
+      AND p.tag = anchor.tag
       AND p.lexeme = anchor.lexeme
       AND p.ttl_period = lifetime.ttl_period
       AND p.date >= sqlite_greatest(lifetime.live_after, coalesce((
           SELECT below.date - 3600000000
           FROM channel_messages AS below
-          WHERE below.channel_id = member.channel_id
-            AND below.local_id <= member.available_min_id
+          WHERE below.channel_id = anchor.channel_id
+            AND below.local_id <= anchor.available_min_id
           ORDER BY below.local_id DESC
           LIMIT 1
       ), -9223372036854775808))
-      AND p.local_id > member.available_min_id
+      AND p.local_id > anchor.available_min_id
       AND p.date <= ?5
       AND (?6 = false
            OR p.date < ?7
