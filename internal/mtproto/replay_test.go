@@ -158,9 +158,10 @@ func TestResentRequestIsAnsweredFromFirstExecution(t *testing.T) {
 }
 
 // TestResentRequestIsNotAnsweredToAnotherUser covers one key and session moving
-// from one user to another. A stored result goes back only to the user it was
-// produced for, nobody being a user of its own, or, on a key with nobody signed
-// in, to a resend of the request that removed that user.
+// from one user to another. A result produced for a signed-in user goes back
+// only to that user or, on a key with nobody signed in, to a resend of the
+// request that removed that user. One produced while nobody was signed in goes
+// back to whoever holds the key and session.
 func TestResentRequestIsNotAnsweredToAnotherUser(t *testing.T) {
 	t.Parallel()
 	key := rebindTestKey()
@@ -192,7 +193,7 @@ func TestResentRequestIsNotAnsweredToAnotherUser(t *testing.T) {
 			name:    "request run before anyone signed in",
 			request: &tg.HelpGetConfigRequest{},
 			users:   []int64{0, 7, 0, 9},
-			answers: 2,
+			answers: 4,
 		},
 		{
 			name:    "sign-in",

@@ -15,8 +15,7 @@ import (
 // captured on a temporary key cannot run again once the key is bound. Binding
 // changes the key's authorization identity but not its cipher key or session,
 // so the replay cache must survive it: a resend of the captured msg_id after
-// the bind is never dispatched a second time, and the result produced before
-// anyone was signed in is not sent to the user the bind brought.
+// the bind is answered from the first execution, never dispatched a second time.
 func TestCapturedPreBindRequestIsNotRerunAfterBind(t *testing.T) {
 	t.Parallel()
 	const user int64 = 7
@@ -49,14 +48,14 @@ func TestCapturedPreBindRequestIsNotRerunAfterBind(t *testing.T) {
 	if got := h.calls[bindMsgID]; got != 1 {
 		t.Fatalf("bind handler ran %d times, want 1", got)
 	}
-	if results := resultsFor(bodies, preBindMsgID); len(results) != 1 {
-		t.Fatalf("got %d results for the pre-bind msg_id, want 1 (the original only)", len(results))
+	if results := resultsFor(bodies, preBindMsgID); len(results) != 2 {
+		t.Fatalf("got %d results for the pre-bind msg_id, want 2 (original and resend)", len(results))
 	}
 }
 
 // TestTemporaryBindResultIsReplayedToTheBoundUser: a bind that adopts a signed-in
-// permanent key answers for that user, so its resend gets the result again.
-// What ran before anyone was signed in stays unanswered.
+// permanent key answers for that user, so its resend gets the result again, as
+// does what ran before anyone was signed in.
 func TestTemporaryBindResultIsReplayedToTheBoundUser(t *testing.T) {
 	t.Parallel()
 	const user int64 = 7
@@ -101,17 +100,17 @@ func TestTemporaryBindResultIsReplayedToTheBoundUser(t *testing.T) {
 			if results := resultsFor(bodies, bindMsgID); len(results) != 2 {
 				t.Errorf("got %d results for the bind, want 2 (original and resend)", len(results))
 			}
-			if results := resultsFor(bodies, preBindMsgID); len(results) != 1 {
-				t.Errorf("got %d results for the pre-bind msg_id, want 1 (the original only)", len(results))
+			if results := resultsFor(bodies, preBindMsgID); len(results) != 2 {
+				t.Errorf("got %d results for the pre-bind msg_id, want 2 (original and resend)", len(results))
 			}
 		})
 	}
 }
 
-// TestUnownedBindResultIsNotGivenToALaterUser: a bind that adopts a permanent
-// key nobody is signed in on answers for nobody, and a later sign-in on that key
-// does not make its result that user's.
-func TestUnownedBindResultIsNotGivenToALaterUser(t *testing.T) {
+// TestUnownedBindResultIsReplayedAfterSignIn: a bind that adopts a permanent key
+// nobody is signed in on answers for nobody, so its resend gets the result again
+// after a sign-in on that key.
+func TestUnownedBindResultIsReplayedAfterSignIn(t *testing.T) {
 	t.Parallel()
 	const user int64 = 7
 	const bindMsgID, signInMsgID = 1 << 32, 2 << 32
@@ -153,8 +152,8 @@ func TestUnownedBindResultIsNotGivenToALaterUser(t *testing.T) {
 			if got := h.calls[signInMsgID]; got != 1 {
 				t.Fatalf("sign-in ran %d times, want 1", got)
 			}
-			if results := resultsFor(bodies, bindMsgID); len(results) != 1 {
-				t.Errorf("got %d results for the bind, want 1 (the original only)", len(results))
+			if results := resultsFor(bodies, bindMsgID); len(results) != 2 {
+				t.Errorf("got %d results for the bind, want 2 (original and resend)", len(results))
 			}
 		})
 	}
