@@ -3679,6 +3679,22 @@ func testSmokeChannel(t *testing.T) {
 		if len(roles) != 2 || roles[creator.id] != "creator" || roles[subscriber.id] != "member" {
 			return fmt.Errorf("getParticipants roles = %v, want creator %d and subscriber %d", roles, creator.id, subscriber.id)
 		}
+		searchResult, err := api.ChannelsGetParticipants(ctx, &tg.ChannelsGetParticipantsRequest{
+			Channel: inputChannel(creator.id, channelID),
+			Filter:  &tg.ChannelParticipantsSearch{},
+			Limit:   10,
+		})
+		if err != nil {
+			return fmt.Errorf("getParticipants empty search: %w", err)
+		}
+		searched, ok := searchResult.(*tg.ChannelsChannelParticipants)
+		if !ok {
+			return fmt.Errorf("getParticipants empty search response = %T, want *tg.ChannelsChannelParticipants", searchResult)
+		}
+		if searched.Count != participants.Count || !reflect.DeepEqual(searched.Participants, participants.Participants) {
+			return fmt.Errorf("getParticipants empty search = %d %v, want %d %v",
+				searched.Count, searched.Participants, participants.Count, participants.Participants)
+		}
 		return nil
 	}); err != nil {
 		t.Fatalf("creator channel membership reads: %v", err)

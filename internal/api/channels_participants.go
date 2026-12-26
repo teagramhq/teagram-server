@@ -38,11 +38,14 @@ func parseChannelParticipantsFilter(filter tg.ChannelParticipantsFilterClass) (c
 		parsed.query = f.Q
 		parsed.adminOnly = true
 	case *tg.ChannelParticipantsSearch:
+		// Clients list members with an empty search. Serving it as the recent
+		// filter also keeps it off the per-user name matching.
+		if f.Q == "" {
+			parsed.storeFilter = store.ChannelParticipantFilterRecent
+			break
+		}
 		parsed.storeFilter = store.ChannelParticipantFilterSearch
 		parsed.query = f.Q
-		if parsed.query == "" {
-			return channelParticipantsFilter{}, errSearchQueryEmpty
-		}
 	case *tg.ChannelParticipantsContacts:
 		parsed.storeFilter = store.ChannelParticipantFilterContacts
 	case *tg.ChannelParticipantsBots:
