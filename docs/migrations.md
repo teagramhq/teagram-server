@@ -252,7 +252,8 @@ refuses at startup; drop it and apply again.
 `20261227000024` adds the key functions of a media search with a text, and
 `20261227000025` and `20261227000026` build one GIN index per message table on
 them, concurrently. The indexes hold only messages with media or a link. SQLite
-keeps the same keys in two posting tables, filled when the database is opened;
+keeps the same keys in two posting tables with a count of rows per word, filled
+when the database is opened;
 they hold words of those messages in plain text inside the encrypted database,
 with the same retention and access boundaries as its other search postings.
 

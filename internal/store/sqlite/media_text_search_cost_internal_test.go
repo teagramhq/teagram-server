@@ -12,8 +12,9 @@ import (
 var searchGlobalMediaTextSQL string
 
 // A tab with several words walks the postings of the rarest one in each chat and
-// channel: a word the account does not have, or has in three messages, costs the
-// same however many messages hold the other, longer word.
+// channel: a word the account does not have, or has far less often than another,
+// costs the same however many messages hold the longer word, also when the rarer
+// word is itself held by over a thousand messages.
 func TestMediaTextSearchCostFollowsTheRarestWord(t *testing.T) {
 	ctx := t.Context()
 	steps := func(common int) (absent, rare int) {
@@ -35,14 +36,19 @@ func TestMediaTextSearchCostFollowsTheRarestWord(t *testing.T) {
 				t.Fatalf("seed: %v", err)
 			}
 		}
-		// Every message has the long word; three of each kind of chat also have
-		// the short one.
+		// Every numbered message has the long word, and three of each kind of
+		// chat the short one too. 1,100 more in each have the short word alone.
 		numbers := fmt.Sprintf(`WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < %d)`, common)
+		const shortAlone = `WITH RECURSIVE n(i) AS (SELECT 100001 UNION ALL SELECT i + 1 FROM n WHERE i < 101100)`
 		for _, seed := range []string{
 			numbers + ` INSERT INTO messages (owner_id, local_id, peer_id, peer_type, from_id, message, out, file_id)
 			 SELECT 1, i, 2, 1, 2, CASE WHEN i <= 3 THEN 'quarterly fox' ELSE 'quarterly' END, false, 7 FROM n`,
 			numbers + ` INSERT INTO channel_messages (channel_id, local_id, from_id, message, file_id)
 			 SELECT 9, i, 2, CASE WHEN i <= 3 THEN 'quarterly fox' ELSE 'quarterly' END, 7 FROM n`,
+			shortAlone + ` INSERT INTO messages (owner_id, local_id, peer_id, peer_type, from_id, message, out, file_id)
+			 SELECT 1, i, 2, 1, 2, 'fox', false, 7 FROM n`,
+			shortAlone + ` INSERT INTO channel_messages (channel_id, local_id, from_id, message, file_id)
+			 SELECT 9, i, 2, 'fox', 7 FROM n`,
 		} {
 			if _, err := db.ExecContext(ctx, seed); err != nil {
 				t.Fatalf("seed messages: %v", err)
@@ -62,14 +68,76 @@ func TestMediaTextSearchCostFollowsTheRarestWord(t *testing.T) {
 		return search("quarterly zz", 0), search("quarterly fox", 6)
 	}
 
-	// Both sizes are past the count at which the choice of a word stops counting.
-	absentSmall, rareSmall := steps(2000)
-	absentLarge, rareLarge := steps(8000)
-	t.Logf("VM steps with 2,000 and 8,000 messages holding the long word: absent word %d and %d, rare word %d and %d",
+	// The long word is the more common one at both sizes.
+	absentSmall, rareSmall := steps(1500)
+	absentLarge, rareLarge := steps(4500)
+	t.Logf("VM steps with 1,500 and 4,500 messages holding the long word: absent word %d and %d, rarer word %d and %d",
 		absentSmall, absentLarge, rareSmall, rareLarge)
 	const slack = 200
 	if absentLarge > absentSmall+slack || rareLarge > rareSmall+slack {
 		t.Errorf("cost grows with the messages that do not match: absent word %d to %d steps, rare word %d to %d",
 			absentSmall, absentLarge, rareSmall, rareLarge)
+	}
+}
+
+// The counts that pick the word to walk follow every way a posting changes.
+func TestMediaSearchPostingCountsFollowTheMessages(t *testing.T) {
+	ctx := t.Context()
+	db, err := Open(filepath.Join(t.TempDir(), "media-counts.db"), testKey(), Options{})
+	if err != nil {
+		t.Fatalf("open database: %v", err)
+	}
+	t.Cleanup(func() { closeTestDB(t, db) })
+	for _, step := range []string{
+		`UPDATE server_administration SET election_closed = 1 WHERE singleton_id = 1`,
+		`INSERT INTO users (id, kind) VALUES (1, 'human'), (2, 'human')`,
+		`INSERT INTO files (id, uploader_id, access_hash, size, mime_type, file_name, stored, subtype_rights)
+		 VALUES (7, 2, 1, 1, 'text/plain', 'file.txt', true, '[]')`,
+		`INSERT INTO channels (id, title, creator_id, megagroup) VALUES (9, 'Counts', 2, false)`,
+		`INSERT INTO channel_state (channel_id, pts, next_local_id) VALUES (9, 1, 1)`,
+		`INSERT INTO messages (owner_id, local_id, peer_id, peer_type, from_id, message, out, file_id)
+		 VALUES (1, 1, 2, 1, 2, 'red fox', false, 7), (1, 2, 2, 1, 2, 'red fox www.example.org', false, 7),
+		        (1, 3, 2, 1, 2, 'red hen', false, 7)`,
+		`INSERT INTO channel_messages (channel_id, local_id, from_id, message, file_id)
+		 VALUES (9, 1, 2, 'red fox', 7), (9, 2, 2, 'red hen', 7)`,
+		`UPDATE messages SET message = 'grey owl' WHERE owner_id = 1 AND local_id = 1`,
+		`UPDATE messages SET deleted = true WHERE owner_id = 1 AND local_id = 2`,
+		`DELETE FROM messages WHERE owner_id = 1 AND local_id = 3`,
+		`UPDATE channel_messages SET message = 'grey owl' WHERE channel_id = 9 AND local_id = 1`,
+		`UPDATE channel_messages SET deleted = true WHERE channel_id = 9 AND local_id = 2`,
+	} {
+		if _, err := db.ExecContext(ctx, step); err != nil {
+			t.Fatalf("%s: %v", step, err)
+		}
+		for name, query := range map[string]string{
+			"owned": `WITH actual AS (
+				SELECT owner_id, tag, lexeme, scope, count(*) AS postings
+				FROM _sqlite_media_search_postings GROUP BY 1, 2, 3, 4)
+			SELECT (SELECT count(*) FROM (SELECT * FROM actual EXCEPT SELECT * FROM _sqlite_media_search_counts))
+			     + (SELECT count(*) FROM (SELECT * FROM _sqlite_media_search_counts EXCEPT SELECT * FROM actual))`,
+			"channel": `WITH actual AS (
+				SELECT channel_id, tag, lexeme, count(*) AS postings
+				FROM _sqlite_channel_media_search_postings GROUP BY 1, 2, 3)
+			SELECT (SELECT count(*) FROM (SELECT * FROM actual EXCEPT SELECT * FROM _sqlite_channel_media_search_counts))
+			     + (SELECT count(*) FROM (SELECT * FROM _sqlite_channel_media_search_counts EXCEPT SELECT * FROM actual))`,
+		} {
+			var wrong int
+			if err := db.QueryRowContext(ctx, query).Scan(&wrong); err != nil {
+				t.Fatalf("compare %s counts: %v", name, err)
+			}
+			if wrong != 0 {
+				t.Fatalf("after %s: %d %s counts are wrong", step, wrong, name)
+			}
+		}
+	}
+	// What is left is the two edited rows, a document each with two words.
+	var owned, posts int
+	if err := db.QueryRowContext(ctx, `SELECT
+		(SELECT count(*) FROM _sqlite_media_search_counts),
+		(SELECT count(*) FROM _sqlite_channel_media_search_counts)`).Scan(&owned, &posts); err != nil {
+		t.Fatalf("read counts: %v", err)
+	}
+	if owned != 2 || posts != 2 {
+		t.Fatalf("count rows = %d owned and %d channel, want 2 and 2", owned, posts)
 	}
 }

@@ -560,17 +560,15 @@ WITH query_terms AS (
 ), owned_anchors AS MATERIALIZED (
     
     
+    
     SELECT wanted.tag, chat.peer_type, chat.scope, (
         SELECT q.lexeme
         FROM query_terms AS q
-        ORDER BY (
-            SELECT COUNT(*) FROM (
-                SELECT 1 FROM _sqlite_media_search_postings AS n
-                WHERE n.owner_id = ?2 AND n.tag = wanted.tag AND n.lexeme = q.lexeme
-                  AND n.scope = chat.scope
-                LIMIT 1024
-            )
-        ), length(q.lexeme) DESC, q.lexeme
+        ORDER BY coalesce((
+            SELECT n.postings FROM _sqlite_media_search_counts AS n
+            WHERE n.owner_id = ?2 AND n.tag = wanted.tag AND n.lexeme = q.lexeme
+              AND n.scope = chat.scope
+        ), 0), q.lexeme
         LIMIT 1
     ) AS lexeme
     FROM wanted
@@ -617,13 +615,10 @@ WITH query_terms AS (
     SELECT member.channel_id, member.available_min_id, wanted.tag, (
         SELECT q.lexeme
         FROM query_terms AS q
-        ORDER BY (
-            SELECT COUNT(*) FROM (
-                SELECT 1 FROM _sqlite_channel_media_search_postings AS n
-                WHERE n.channel_id = member.channel_id AND n.tag = wanted.tag AND n.lexeme = q.lexeme
-                LIMIT 1024
-            )
-        ), length(q.lexeme) DESC, q.lexeme
+        ORDER BY coalesce((
+            SELECT n.postings FROM _sqlite_channel_media_search_counts AS n
+            WHERE n.channel_id = member.channel_id AND n.tag = wanted.tag AND n.lexeme = q.lexeme
+        ), 0), q.lexeme
         LIMIT 1
     ) AS lexeme
     FROM channel_participants AS member
