@@ -737,6 +737,9 @@ run_demo_seed() {
       status=1
     fi
   fi
+  if ! report_postgres_seed_headroom "$cgroup" "$phase" "$oom_kill_start"; then
+    ((status != 0)) || status=1
+  fi
   if ((status != 0)); then
     if ! report_postgres_seed_container_state "$pg_id" "$phase"; then
       printf 'could not report PostgreSQL container state after failed demo-seed phase=%s\n' \
