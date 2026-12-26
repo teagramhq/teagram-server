@@ -176,6 +176,7 @@ func (h *handlers) handleSendMultiMediaAfterReplyOnConn(c *mtproto.Conn, r *mtpr
 		if !result.Duplicate {
 			h.notifyChannelPost(r.Ctx, toID)
 		}
+		h.clearSentDraft(r, req.ClearDraft && !result.Duplicate, peerType, toID)
 		return h.channelAlbumResponse(r, toID, result)
 	}
 
@@ -245,6 +246,7 @@ func (h *handlers) handleSendMultiMediaAfterReplyOnConn(c *mtproto.Conn, r *mtpr
 		}
 		notifyCommitted = func() { h.clearSenderAndNotify(attempt, r) }
 	}
+	h.clearSentDraft(r, req.ClearDraft, peerType, toID)
 
 	res, err := h.userAlbumUpdates(r, peerType, toID, result)
 	if err != nil {

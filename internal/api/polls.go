@@ -193,6 +193,7 @@ func (h *handlers) sendPrivatePoll(
 	if !duplicate {
 		h.notifyOwners(r.Ctx, perOwner, r.UserID)
 	}
+	h.clearSentDraft(r, req.ClearDraft && !duplicate, store.PeerTypeUser, peerID)
 	return h.pollSendResponseWithAttempt(c, r, sender, poll, senderPts, req.RandomID, attempt, perOwner)
 }
 
@@ -236,6 +237,7 @@ func (h *handlers) sendChannelPoll(
 	if !duplicate {
 		h.notifyChannelPost(r.Ctx, channelID)
 	}
+	h.clearSentDraft(r, req.ClearDraft && !duplicate, store.PeerTypeChannel, channelID)
 	return h.channelPollSendResponse(r, req, channelID, message, poll, pts)
 }
 
@@ -628,6 +630,7 @@ func (h *handlers) sendChatPoll(
 	if !duplicate {
 		h.notifyOwners(r.Ctx, perOwner, 0)
 	}
+	h.clearSentDraft(r, req.ClearDraft && !duplicate, store.PeerTypeChat, chatID)
 	return h.pollSendResponse(nil, r, sender, poll, perOwner[r.UserID], req.RandomID, perOwner)
 }
 
@@ -658,6 +661,7 @@ func (h *handlers) sendSavedPoll(
 	}
 	setSenderRPCPts(attempt, pts)
 	h.logDirectMessageOutcome(r.UserID, r.UserID, sender.LocalID, pts, true, duplicate)
+	h.clearSentDraft(r, req.ClearDraft && !duplicate, store.PeerTypeUser, r.UserID)
 	return h.pollSendResponseWithAttempt(c, r, sender, poll, pts, req.RandomID, attempt)
 }
 

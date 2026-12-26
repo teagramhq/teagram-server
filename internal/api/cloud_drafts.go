@@ -167,9 +167,43 @@ func (h *handlers) handleSaveDraftAfterReplyOnConn(_ *mtproto.Conn, r *mtproto.R
 		}
 		ctx, cancel := senderNotifyContext(r.Ctx)
 		defer cancel()
-		if notifyErr := h.store.Notify(ctx, store.ChannelUpdates, store.CloudDraftNotificationPayload(r.UserID, peer)); notifyErr != nil {
-			h.log.Error("notify cloud draft", "user_id", r.UserID, "peer_type", peerType, "peer_id", peerID, "err", notifyErr)
-		}
+		h.notifyCloudDraft(ctx, r.UserID, peer)
 	}
 	return &tg.BoolTrue{}, nil, afterReply, nil
+}
+
+func (h *handlers) notifyCloudDraft(ctx context.Context, ownerID int64, peer store.PeerDialogKey) {
+	if err := h.store.Notify(ctx, store.ChannelUpdates, store.CloudDraftNotificationPayload(ownerID, peer)); err != nil {
+		h.log.Error("notify cloud draft", "user_id", ownerID, "peer_type", peer.PeerType, "peer_id", peer.PeerID, "err", err)
+	}
+}
+
+// clearSentDraft erases the sender's draft for the chat an accepted send went
+// to. Call it only for a newly committed send: a replayed random_id must leave a
+// draft written since. The message is already stored, so a failure here is
+// logged and never fails the send. It does not spend the draft-save budget.
+func (h *handlers) clearSentDraft(r *mtproto.Request, requested bool, peerType store.PeerType, peerID int64) {
+	if !requested {
+		return
+	}
+	ctx, cancel := store.NotificationContext(r.Ctx)
+	defer cancel()
+	peer := store.PeerDialogKey{PeerType: peerType, PeerID: peerID}
+	// Most sends have no draft: one read spares them the locking write.
+	drafts, err := h.store.CloudDraftsForPeers(ctx, r.UserID, []store.PeerDialogKey{peer})
+	if err != nil {
+		h.log.Error("read sent cloud draft", "user_id", r.UserID, "peer_type", peerType, "peer_id", peerID, "err", err)
+		return
+	}
+	if _, ok := drafts[peer]; !ok {
+		return
+	}
+	changed, _, err := h.store.SaveCloudDraftUnmetered(ctx, r.UserID, peerType, peerID, "", false, 0)
+	if err != nil {
+		h.log.Error("clear sent cloud draft", "user_id", r.UserID, "peer_type", peerType, "peer_id", peerID, "err", err)
+		return
+	}
+	if changed {
+		h.notifyCloudDraft(ctx, r.UserID, peer)
+	}
 }
