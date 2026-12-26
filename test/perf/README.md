@@ -44,6 +44,11 @@ request and its same-connection `help.getConfig` follow-up, plus the client
 latency for `help.getConfig` while the counters query is active. Both 100x
 maximum values must stay at or below 50 ms.
 
+Before its measured samples, every scenario makes 6 unmeasured warm-up calls on
+each fixture. They fill the plan cache and the buffer pool and cover the calls
+that still pay for planning, so p50 and p95 describe the settled call. The
+latency of the first calls on a new database connection is not measured.
+
 `cmd/perfreport` judges the reports:
 
 - Blocking from the first run: statement count and rows read against the base

@@ -63,8 +63,10 @@ type scenario struct {
 	cleanup          func(ctx context.Context, e *env) error
 }
 
-// warmup samples fill the plan cache and the buffer pool before measuring.
-const warmup = 2
+// warmup samples fill the plan cache and the buffer pool before measuring. The
+// first six calls of messages.getDialogs still pay for planning and take about
+// twice as long as the settled ones.
+const warmup = 6
 
 // TestRPCPerformance measures every scenario on both fixtures against one
 // in-process server per fixture and writes the report to TG_PERF_REPORT.
@@ -448,6 +450,32 @@ func TestGetDialogsProfilingUsesEveryMeasuredSample(t *testing.T) {
 	}
 	if shouldProfileGetDialogsSample("messages.getHistory", warmup) {
 		t.Fatal("profiled a different scenario")
+	}
+}
+
+// The calls that still pay for planning are slower than the settled ones, and
+// with 20 samples p95 is the second slowest of them.
+func TestMeasureLeavesSlowFirstCallsOutOfPercentiles(t *testing.T) {
+	calls := 0
+	sc := scenario{
+		name: "slow first calls", kind: perfreport.Read, samples: readSamples,
+		setup: fixed(func(e *env) call {
+			return func(context.Context) error {
+				calls++
+				e.elapsed = 10 * time.Millisecond
+				if calls <= 6 {
+					e.elapsed = 20 * time.Millisecond
+				}
+				return nil
+			}
+		}),
+	}
+	r := measure(t, t.Context(), &env{srv: &server{tracer: &queryTracer{}}}, &explainer{}, sc)
+	if r.Error != "" {
+		t.Fatal(r.Error)
+	}
+	if r.Samples != readSamples || r.P50Ms != 10 || r.P95Ms != 10 {
+		t.Fatalf("samples, p50, p95 = %d, %.0f ms, %.0f ms, want %d, 10 ms, 10 ms", r.Samples, r.P50Ms, r.P95Ms, readSamples)
 	}
 }
 
