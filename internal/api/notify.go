@@ -1541,8 +1541,9 @@ func (u *Updater) deliverChannelPost(ctx context.Context, channelID int64, userI
 			// The newest event is repeated when nothing is new.
 			floor = min(last.pts, currentPts-1)
 		} else {
-			// Too far behind to replay; the client pulls the difference.
-			floor = max(floor, last.pts)
+			// Too far behind to replay: one window goes out and the client
+			// pulls the rest.
+			floor = max(floor, currentPts-maxDiffEvents)
 		}
 		pushedPts = max(pushedPts, last.pts)
 	}

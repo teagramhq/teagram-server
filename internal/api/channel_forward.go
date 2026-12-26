@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"log/slog"
 	"maps"
 	"time"
 
@@ -89,7 +90,19 @@ func (h *handlers) channelForwardOptions(
 	if err != nil {
 		return store.ChannelForwardOptions{}, err
 	}
-	admit := func(items []store.ChannelForwardItem) ([]store.RateLimitCharge, error) {
+	return store.ChannelForwardOptions{
+		DemoGeneralStickers: true, RefuseFiles: true,
+		Admit: demoGeneralForwardAdmit(h.demoGeneralChatPolicy, r.Tailnet(), r.UserID, digests, h.log),
+	}, nil
+}
+
+// demoGeneralForwardAdmit is the demo General chat's Admit. It runs inside the
+// forward's write transaction, so it takes values only and cannot reach the
+// store.
+func demoGeneralForwardAdmit(
+	policy demoGeneralChatPolicy, tailnet bool, userID int64, digests map[int64][]byte, log *slog.Logger,
+) func([]store.ChannelForwardItem) ([]store.RateLimitCharge, error) {
+	return func(items []store.ChannelForwardItem) ([]store.RateLimitCharge, error) {
 		texts := make([]string, len(items))
 		identities := make([]string, len(items))
 		for i, item := range items {
@@ -104,9 +117,9 @@ func (h *handlers) channelForwardOptions(
 				}
 				if len(digest) == sha256.Size {
 					identities[i] = fmt.Sprintf("photo:%x", digest)
-				} else if !r.Tailnet() {
+				} else if !tailnet {
 					// The source changed after it was hashed.
-					h.log.Error("forwarded photo has no content digest", "user_id", r.UserID, "file_id", item.FileID)
+					log.Error("forwarded photo has no content digest", "user_id", userID, "file_id", item.FileID)
 					return nil, errInternal
 				}
 			}
@@ -117,12 +130,11 @@ func (h *handlers) channelForwardOptions(
 				return nil, errMessageTooLong
 			}
 		}
-		if err := h.preflightDemoGeneralChatRateLimits(r, texts, len(items), identities...); err != nil {
+		if err := policy.preflight(tailnet, texts, len(items), identities...); err != nil {
 			return nil, err
 		}
-		return h.demoGeneralChatRateLimitCharges(r, texts, len(items), identities...), nil
+		return policy.charges(tailnet, texts, len(items), identities...), nil
 	}
-	return store.ChannelForwardOptions{DemoGeneralStickers: true, RefuseFiles: true, Admit: admit}, nil
 }
 
 // forwardPhotoDigests hashes the photos among sources whose file rows carry no
@@ -195,8 +207,10 @@ func (h *handlers) channelForwardError(r *mtproto.Request, channelID int64, err 
 		return errSlowModeMultiMessages
 	case errors.Is(err, store.ErrRandomIDDuplicate), errors.Is(err, store.ErrRandomIDExpired):
 		return errRandomIDDuplicate
-	case errors.Is(err, store.ErrMessageInvalid), errors.Is(err, store.ErrFileMissing), errors.Is(err, store.ErrMediaInvalid):
+	case errors.Is(err, store.ErrMessageInvalid), errors.Is(err, store.ErrFileMissing):
 		return errMessageIDInvalid
+	case errors.Is(err, store.ErrMediaInvalid):
+		return errInputRequestInvalid
 	}
 	h.log.Error("forward to channel", "user_id", r.UserID, "channel_id", channelID, "err", err)
 	return errInternal

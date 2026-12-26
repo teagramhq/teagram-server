@@ -519,19 +519,7 @@ func TestDeliverChannelPostContinuesPastOneWindow(t *testing.T) {
 		t.Fatalf("channel pts: %v", err)
 	}
 	const posts = maxDiffEvents + 1
-	for sent := 0; sent < posts; {
-		n := min(100, posts-sent)
-		sources := make([]store.ForwardSource, n)
-		randomIDs := make([]int64, n)
-		for i := range sources {
-			sources[i] = store.ForwardSource{FromID: admin.ID, Date: time.Now(), Text: "post", SourceID: int64(i + 1)}
-			randomIDs[i] = int64(sent + i + 1)
-		}
-		if _, err = s.ForwardChannelMessages(ctx, channel.ID, admin.ID, sources, randomIDs, store.ChannelForwardOptions{}); err != nil {
-			t.Fatalf("forward: %v", err)
-		}
-		sent += n
-	}
+	forwardTextPosts(t, s, channel.ID, admin.ID, posts)
 
 	u := &Updater{h: testHandlers(s), log: slog.New(slog.DiscardHandler)}
 	conn := &fakePushConn{}
@@ -545,5 +533,53 @@ func TestDeliverChannelPostContinuesPastOneWindow(t *testing.T) {
 	}
 	if !slices.Equal(got, want) {
 		t.Fatalf("pushed %d posts in %d batches, want %d in order", len(got), len(conn.got), posts)
+	}
+}
+
+// A replica that fell more than one window behind replays only the last window,
+// whatever the batch names; the client pulls the rest.
+func TestDeliverChannelPostBoundsABurstAfterADelivery(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	s, _, admin, subscriber, channel := forwardPushFixture(t)
+	before, err := s.ChannelState(ctx, channel.ID)
+	if err != nil {
+		t.Fatalf("channel pts: %v", err)
+	}
+	u := &Updater{h: testHandlers(s), log: slog.New(slog.DiscardHandler)}
+	conn := &fakePushConn{}
+	deliver := func(ctx context.Context) {
+		u.deliverChannelPost(ctx, channel.ID, []int64{subscriber.ID}, func(int64) []pushConn { return []pushConn{conn} })
+	}
+	deliver(ctx)
+
+	const posts = maxDiffEvents + 100
+	forwardTextPosts(t, s, channel.ID, admin.ID, posts)
+	deliver(store.WithChannelPostBatch(ctx, before))
+
+	want := make([]int, maxDiffEvents)
+	for i := range want {
+		want[i] = before + posts - maxDiffEvents + i + 1
+	}
+	if got := pushedPostPts(conn.got); !slices.Equal(got, want) {
+		t.Fatalf("pushed %d posts in %d batches, want the last %d", len(got), len(conn.got), maxDiffEvents)
+	}
+}
+
+// forwardTextPosts stores n posts in channelID without publishing them.
+func forwardTextPosts(t *testing.T, s *store.Store, channelID, adminID int64, n int) {
+	t.Helper()
+	for sent := 0; sent < n; {
+		batch := min(100, n-sent)
+		sources := make([]store.ForwardSource, batch)
+		randomIDs := make([]int64, batch)
+		for i := range sources {
+			sources[i] = store.ForwardSource{FromID: adminID, Date: time.Now(), Text: "post", SourceID: int64(i + 1)}
+			randomIDs[i] = int64(sent + i + 1)
+		}
+		if _, err := s.ForwardChannelMessages(context.Background(), channelID, adminID, sources, randomIDs, store.ChannelForwardOptions{}); err != nil {
+			t.Fatalf("forward: %v", err)
+		}
+		sent += batch
 	}
 }

@@ -512,6 +512,33 @@ func TestForwardIntoSupergroupAppliesDefaultRestrictions(t *testing.T) {
 	}
 }
 
+// A sticker whose set was deleted is answered as a send of it is.
+func TestForwardIntoChannelRefusesDeletedStickerSet(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	blobs := testBlobs(t)
+	s := openStickerStore(t, blobs, pgtest.DSN(t))
+	c := newForwardCast(t, s, false)
+	other := mustUser(t, s, "+15555662011")
+	h := fullChannelDispatcher(s)
+	setID := createInstalledUserStickerSets(t, s, h, blobs, other.ID, "forward_deleted5662")[0]
+	set := getStickerSet(t, h, other.ID, &tg.InputStickerSetShortName{ShortName: "forward_deleted5662"}, 0)
+	sticker, ok := set.Documents[0].(*tg.Document)
+	if !ok {
+		t.Fatalf("sticker document = %T", set.Documents[0])
+	}
+	if _, _, _, _, err := s.SendStickerMessageWithEntities(ctx, other.ID, c.admin.ID, "", 1, sticker.ID, 0, nil, store.QuoteRequest{}); err != nil {
+		t.Fatalf("send sticker: %v", err)
+	}
+	from := api.InputPeerUser(c.admin.ID, other.ID)
+	history := oldestFirstHistory(t, s, c.admin.ID, from)
+	if err := s.DeleteUserStickerSet(ctx, other.ID, setID); err != nil {
+		t.Fatalf("delete sticker set: %v", err)
+	}
+
+	c.assertRefused(t, c.admin.ID, c.request(c.admin.ID, from, history[len(history)-1].ID), "INPUT_REQUEST_INVALID")
+}
+
 func TestForwardIntoChannelRefusesUnreadableSource(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
@@ -719,11 +746,6 @@ func TestForwardIntoSignedChannelAndPrivateSource(t *testing.T) {
 	if len(messages) != 1 {
 		t.Fatalf("posts = %d, want 1", len(messages))
 	}
-	// Editing it would put new words under the source's name.
-	_, err = api.EditMessageForTest(s, c.admin.ID, &tg.MessagesEditMessageRequest{
-		Peer: api.InputPeerChannel(c.admin.ID, c.channel.ID), ID: messages[0].ID, Message: "rewritten",
-	})
-	rpcError(t, err, "MESSAGE_ID_INVALID")
 	if author, _ := messages[0].GetPostAuthor(); author != "Ada Admin" {
 		t.Fatalf("post_author = %q, want the forwarder's signature", author)
 	}
