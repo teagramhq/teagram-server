@@ -97,6 +97,19 @@ func (s *Store) PublicChannelDifference(ctx context.Context, channelID, userID i
 			}
 		}
 		read.EventMessages, err = channelMessagesByLocalIDs(ctx, qtx, channelID, localIDs)
+		if err != nil {
+			return err
+		}
+		var editedIDs []int64
+		for _, ev := range read.Events[:min(len(read.Events), limit)] {
+			if ev.Type == EventEdit {
+				editedIDs = append(editedIDs, ev.LocalID)
+			}
+		}
+		if len(editedIDs) == 0 {
+			return nil
+		}
+		read.Reactions, err = channelMessageReactionsByMessageIDs(ctx, qtx, channelID, userID, editedIDs)
 		return err
 	})
 }
@@ -148,8 +161,8 @@ func (s *Store) readPublicChannel(
 
 // completePublicChannelRead withholds the channel's picture from the posts read
 // and adds their polls. Only the history and by-id posts get reaction counts
-// here, as counting them reads every reaction on the posts; a difference loads
-// them for edited posts alone, when it renders them.
+// here, as counting them reads every reaction on the posts; a difference has
+// already counted them for its edited posts alone.
 func completePublicChannelRead(ctx context.Context, qtx Querier, userID int64, read *PublicChannelRead) error {
 	var posts []int64
 	for i, m := range read.Messages {

@@ -740,3 +740,249 @@ func TestEditChannelPostReachesPublicReader(t *testing.T) {
 		t.Fatalf("public edit = %q reactions %#v, want Hello with one reaction and no list", message.Message, reactions)
 	}
 }
+
+// An edit that carries no message asks for no new text. Reading the absent
+// field as empty would erase the post.
+func TestEditChannelPostKeepsTextWhenNoneIsSent(t *testing.T) {
+	t.Parallel()
+	f := newChannelEditFixture(t, false, "channel_edit_omitted")
+	post := f.post(t, f.creator.ID, "original", 5649015)
+	video := f.videoPost(t, f.creator.ID, "caption", 5649016)
+	if _, err := f.edit(f.creator.ID, post.LocalID, "kept text", &tg.MessageEntityBold{Length: 4}); err != nil {
+		t.Fatalf("format post: %v", err)
+	}
+	stored := f.stored(t, post.LocalID)
+	before := f.state(t)
+
+	bare := func() *tg.MessagesEditMessageRequest {
+		return &tg.MessagesEditMessageRequest{Peer: api.InputPeerChannel(f.creator.ID, f.channel.ID), ID: int(post.LocalID)}
+	}
+	rich := bare()
+	rich.SetRichMessage(&tg.InputRichMessageHTML{HTML: "<b>new</b>"})
+	richWithText := f.request(f.creator.ID, post.LocalID, "new text")
+	richWithText.SetRichMessage(&tg.InputRichMessageHTML{HTML: "<b>new</b>"})
+	entitiesOnly := bare()
+	entitiesOnly.SetEntities([]tg.MessageEntityClass{&tg.MessageEntityItalic{Length: 4}})
+	for _, tc := range []struct {
+		name, want string
+		req        *tg.MessagesEditMessageRequest
+	}{
+		{"rich message", "INPUT_REQUEST_INVALID", rich},
+		{"rich message with text", "INPUT_REQUEST_INVALID", richWithText},
+		{"no fields", "MESSAGE_EMPTY", bare()},
+		{"entities without text", "MESSAGE_EMPTY", entitiesOnly},
+	} {
+		if _, err := api.EditMessageForTest(f.s, f.creator.ID, tc.req); !tgerr.Is(err, tc.want) {
+			t.Fatalf("%s = %v, want %s", tc.name, err, tc.want)
+		}
+	}
+	if got := f.stored(t, post.LocalID); got.Message != stored.Message || got.Entities != stored.Entities || f.state(t) != before {
+		t.Fatalf("refused edits changed the post: %q %q pts %d, want %d", got.Message, got.Entities, f.state(t), before)
+	}
+
+	// Sending the empty string clears a caption.
+	if _, err := f.edit(f.creator.ID, video.LocalID, ""); err != nil {
+		t.Fatalf("clear caption: %v", err)
+	}
+	if got := f.stored(t, video.LocalID); got.Message != "" || got.FileID == nil || got.EditDate == nil {
+		t.Fatalf("cleared caption = %q file %v", got.Message, got.FileID)
+	}
+}
+
+// Scheduled and quick-reply messages have their own id spaces: their ids must
+// not reach the published post with the same number.
+func TestEditChannelPostRefusesOtherIDSpaces(t *testing.T) {
+	t.Parallel()
+	f := newChannelEditFixture(t, false, "channel_edit_scheduled")
+	post := f.post(t, f.creator.ID, "published", 5649017)
+	sent, err := api.SendMediaForTest(f.s, f.creator.ID, newBlobs(t), api.TestMaxUserStorageBytes, &tg.MessagesSendMediaRequest{
+		Peer: api.InputPeerChannel(f.creator.ID, f.channel.ID), Media: fixedPollMedia("Still open?", "A", "B"), RandomID: 5649018,
+	})
+	if err != nil {
+		t.Fatalf("send poll: %v", err)
+	}
+	poll := channelMessageFromSendResult(t, sent)
+	before := f.state(t)
+	closed := fixedPollMedia("ignored", "a", "b")
+	closed.Poll.SetClosed(true)
+
+	for name, set := range map[string]func(*tg.MessagesEditMessageRequest){
+		"schedule date":   func(req *tg.MessagesEditMessageRequest) { req.SetScheduleDate(1 << 30) },
+		"schedule repeat": func(req *tg.MessagesEditMessageRequest) { req.SetScheduleRepeatPeriod(86400) },
+		"quick reply":     func(req *tg.MessagesEditMessageRequest) { req.SetQuickReplyShortcutID(1) },
+	} {
+		text := f.request(f.creator.ID, post.LocalID, "from another id space")
+		set(text)
+		if _, err := api.EditMessageForTest(f.s, f.creator.ID, text); !tgerr.Is(err, "INPUT_REQUEST_INVALID") {
+			t.Fatalf("%s text edit = %v, want INPUT_REQUEST_INVALID", name, err)
+		}
+		closeReq := &tg.MessagesEditMessageRequest{
+			Peer: api.InputPeerChannel(f.creator.ID, f.channel.ID), ID: poll.ID, Media: closed,
+		}
+		set(closeReq)
+		if _, err := api.EditMessageForTest(f.s, f.creator.ID, closeReq); !tgerr.Is(err, "INPUT_REQUEST_INVALID") {
+			t.Fatalf("%s poll close = %v, want INPUT_REQUEST_INVALID", name, err)
+		}
+	}
+	if got := f.stored(t, post.LocalID); got.Message != "published" || got.EditDate != nil || f.state(t) != before {
+		t.Fatalf("refused edits changed the channel: %q pts %d, want %d", got.Message, f.state(t), before)
+	}
+}
+
+// Desktop offers Edit on another author's post only to an admin told they hold
+// the right.
+func TestEditChannelPostRightReachesBroadcastAdmins(t *testing.T) {
+	t.Parallel()
+	for _, megagroup := range []bool{false, true} {
+		f := newChannelEditFixture(t, megagroup, "channel_edit_right")
+		for _, tc := range []struct {
+			name   string
+			userID int64
+			want   bool
+		}{{"admin", f.admin.ID, !megagroup}, {"member", f.member.ID, false}, {"creator", f.creator.ID, false}} {
+			enc, err := api.GetChannelsForTest(f.s, tc.userID, &tg.ChannelsGetChannelsRequest{
+				ID: []tg.InputChannelClass{api.InputChannel(tc.userID, f.channel.ID)},
+			})
+			if err != nil {
+				t.Fatalf("get channel as %s: %v", tc.name, err)
+			}
+			chats, ok := enc.(*tg.MessagesChats)
+			if !ok || len(chats.Chats) != 1 {
+				t.Fatalf("channels reply = %T", enc)
+			}
+			channel, ok := chats.Chats[0].(*tg.Channel)
+			if !ok {
+				t.Fatalf("chat = %T", chats.Chats[0])
+			}
+			rights, _ := channel.GetAdminRights()
+			if rights.EditMessages != tc.want {
+				t.Fatalf("megagroup=%v %s edit_messages = %v, want %v", megagroup, tc.name, rights.EditMessages, tc.want)
+			}
+		}
+	}
+}
+
+// Catch-up carries the text of the snapshot its pts and membership came from.
+func TestEditChannelPostDifferenceCarriesItsSnapshot(t *testing.T) {
+	t.Parallel()
+	f := newChannelEditFixture(t, false, "channel_edit_snapshot")
+	post := f.post(t, f.creator.ID, "original", 5649019)
+	before := f.state(t)
+	if _, err := f.edit(f.creator.ID, post.LocalID, "first edit"); err != nil {
+		t.Fatalf("first edit: %v", err)
+	}
+	enc, err := api.GetChannelDifferenceForTestWithAfterSnapshotHook(f.s, f.member.ID, &tg.UpdatesGetChannelDifferenceRequest{
+		Channel: api.InputChannel(f.member.ID, f.channel.ID),
+		Filter:  &tg.ChannelMessagesFilterEmpty{}, Pts: before, Limit: 100,
+	}, func() {
+		if _, err := f.edit(f.creator.ID, post.LocalID, "second edit"); err != nil {
+			t.Errorf("second edit: %v", err)
+		}
+	})
+	if err != nil {
+		t.Fatalf("difference: %v", err)
+	}
+	difference, ok := enc.(*tg.UpdatesChannelDifference)
+	if !ok {
+		t.Fatalf("difference = %T", enc)
+	}
+	edit, message := editedChannelMessage(t, difference.OtherUpdates)
+	if edit.Pts != before+1 || message.Message != "first edit" {
+		t.Fatalf("difference = pts %d %q, want pts %d with the first edit", edit.Pts, message.Message, before+1)
+	}
+}
+
+// Each of several racing edits is answered with its own text at its own pts.
+func TestEditChannelPostRepliesWithItsOwnEdit(t *testing.T) {
+	t.Parallel()
+	f := newChannelEditFixture(t, false, "channel_edit_replies")
+	post := f.post(t, f.creator.ID, "original", 5649020)
+
+	var wg sync.WaitGroup
+	for i := range 12 {
+		wg.Go(func() {
+			text := "edit " + strings.Repeat("x", i+1)
+			result, err := f.edit(f.creator.ID, post.LocalID, text)
+			if err != nil {
+				t.Errorf("edit %d: %v", i, err)
+				return
+			}
+			edit, ok := result.Updates[0].(*tg.UpdateEditChannelMessage)
+			if !ok {
+				t.Errorf("edit %d update = %T", i, result.Updates[0])
+				return
+			}
+			if message, ok := edit.Message.(*tg.Message); !ok || message.Message != text {
+				t.Errorf("edit %d reply at pts %d = %#v, want %q", i, edit.Pts, edit.Message, text)
+			}
+		})
+	}
+	wg.Wait()
+}
+
+// The same spans in another order are the same formatting.
+func TestEditChannelPostIgnoresEntityOrder(t *testing.T) {
+	t.Parallel()
+	f := newChannelEditFixture(t, false, "channel_edit_entity_order")
+	post := f.post(t, f.creator.ID, "original", 5649021)
+	bold, italic := &tg.MessageEntityBold{Length: 3}, &tg.MessageEntityItalic{Offset: 4, Length: 3}
+	if _, err := f.edit(f.creator.ID, post.LocalID, "one two", bold, italic); err != nil {
+		t.Fatalf("format: %v", err)
+	}
+	before := f.state(t)
+
+	_, err := f.edit(f.creator.ID, post.LocalID, "one two", italic, bold)
+	rpcError(t, err, "MESSAGE_NOT_MODIFIED")
+	if f.state(t) != before {
+		t.Fatalf("reordering moved channel pts to %d, want %d", f.state(t), before)
+	}
+}
+
+// A post can expire while its edit waits for a custom emoji's sticker set.
+func TestEditChannelPostRefusesAPostThatExpiredWhileWaiting(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	blobs := testBlobs(t)
+	dsn := pgtest.DSN(t)
+	s := openStickerStore(t, blobs, dsn)
+	owner, err := s.CreateUser(ctx, "+15556490201")
+	if err != nil {
+		t.Fatalf("create owner: %v", err)
+	}
+	emoji, setID := seedReportableEmojiSet(t, ctx, s, blobs, fullChannelDispatcher(s), owner.ID, "edit_expiry_set")
+	channel, err := s.CreateChannel(ctx, owner.ID, "Expiring", "", false)
+	if err != nil {
+		t.Fatalf("create channel: %v", err)
+	}
+	f := channelEditFixture{s: s, dsn: dsn, creator: owner, channel: channel}
+	post := f.post(t, owner.ID, "original", 5649022)
+	before := f.state(t)
+	blocker, _ := beginForwardRaceTransaction(t, ctx, dsn, `SELECT id FROM user_created_sticker_sets WHERE id = $1 FOR UPDATE`, setID)
+	channelExec(t, ctx, dsn,
+		`UPDATE channel_messages SET expires_at = clock_timestamp() + interval '3 seconds' WHERE channel_id = $1 AND local_id = $2`,
+		channel.ID, post.LocalID)
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := f.edit(owner.ID, post.LocalID, "x", &tg.MessageEntityCustomEmoji{Length: 1, DocumentID: emoji.ID})
+		done <- err
+	}()
+	observer, err := pgx.Connect(ctx, dsn)
+	if err != nil {
+		t.Fatalf("connect lock observer: %v", err)
+	}
+	defer func() {
+		if err := observer.Close(ctx); err != nil {
+			t.Errorf("close lock observer: %v", err)
+		}
+	}()
+	waitForChannelLockWaiters(t, ctx, observer, 1)
+	channelExec(t, ctx, dsn, `SELECT pg_sleep(3.2)`)
+	if err := blocker.Commit(ctx); err != nil {
+		t.Fatalf("release sticker set: %v", err)
+	}
+	rpcError(t, <-done, "MESSAGE_ID_INVALID")
+	if f.state(t) != before {
+		t.Fatalf("expired post edit moved channel pts to %d, want %d", f.state(t), before)
+	}
+}

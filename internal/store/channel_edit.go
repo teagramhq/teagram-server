@@ -21,9 +21,18 @@ var (
 	ErrCaptionTooLong = errors.New("media caption too long")
 )
 
+// ChannelEdit is one committed edit of a channel post.
+type ChannelEdit struct {
+	Pts       int
+	Broadcast bool
+	// Log holds the edit's own event, the post as this edit wrote it and its
+	// reactions as the editor sees them.
+	Log ChannelLog
+}
+
 // EditChannelMessage replaces the text and formatting of one live post and
-// appends one edit event, returning the channel pts of that event. captionLimit
-// bounds the text of a post with media, which only the locked row can tell.
+// appends one edit event. captionLimit bounds the text of a post with media,
+// which only the locked row can tell.
 //
 // A broadcast channel's creator and admins may edit any post. In a supergroup
 // only the author may edit a message, under the default restrictions of a send.
@@ -32,14 +41,14 @@ var (
 func (s *Store) EditChannelMessage(
 	ctx context.Context, channelID, userID, localID int64,
 	text string, entities []PollDescriptionEntity, captionLimit int,
-) (int, error) {
+) (ChannelEdit, error) {
 	entityData, err := EncodeMessageEntities(entities)
 	if err != nil {
-		return 0, fmt.Errorf("encode message entities: %w", err)
+		return ChannelEdit{}, fmt.Errorf("encode message entities: %w", err)
 	}
 	tx, err := s.begin(ctx)
 	if err != nil {
-		return 0, fmt.Errorf("begin channel message edit: %w", err)
+		return ChannelEdit{}, fmt.Errorf("begin channel message edit: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }() //nolint:errcheck // no-op after commit
 	qtx := s.queriesForTx(tx)
@@ -47,9 +56,9 @@ func (s *Store) EditChannelMessage(
 	state, err := qtx.LockChannelState(ctx, channelID)
 	switch {
 	case errors.Is(err, pgx.ErrNoRows):
-		return 0, ErrNotMember
+		return ChannelEdit{}, ErrNotMember
 	case err != nil:
-		return 0, fmt.Errorf("lock channel state for edit: %w", err)
+		return ChannelEdit{}, fmt.Errorf("lock channel state for edit: %w", err)
 	}
 	// The row is absent for a banned or erased account as for a non-member.
 	participant, err := qtx.ChannelParticipantForDelete(ctx, db.ChannelParticipantForDeleteParams{
@@ -58,38 +67,38 @@ func (s *Store) EditChannelMessage(
 	})
 	switch {
 	case errors.Is(err, pgx.ErrNoRows):
-		return 0, ErrNotMember
+		return ChannelEdit{}, ErrNotMember
 	case err != nil:
-		return 0, fmt.Errorf("lock channel participant for edit: %w", err)
+		return ChannelEdit{}, fmt.Errorf("lock channel participant for edit: %w", err)
 	}
 	member := channelMemberFromRow(participant)
 	channel, err := qtx.ChannelPostDefaults(ctx, channelID)
 	switch {
 	case errors.Is(err, pgx.ErrNoRows):
-		return 0, ErrNotMember
+		return ChannelEdit{}, ErrNotMember
 	case err != nil:
-		return 0, fmt.Errorf("read channel for edit: %w", err)
+		return ChannelEdit{}, fmt.Errorf("read channel for edit: %w", err)
 	}
 	if !channel.Megagroup && member.Role < channelRoleAdmin || localID <= member.AvailableMinID {
-		return 0, ErrMessageInvalid
+		return ChannelEdit{}, ErrMessageInvalid
 	}
 
-	post, err := qtx.ChannelMessageByLocal(ctx, db.ChannelMessageByLocalParams{ChannelID: channelID, LocalID: localID})
+	post, err := qtx.ChannelMessageForEdit(ctx, db.ChannelMessageForEditParams{ChannelID: channelID, LocalID: localID})
 	switch {
 	case errors.Is(err, pgx.ErrNoRows):
-		return 0, ErrMessageInvalid
+		return ChannelEdit{}, ErrMessageInvalid
 	case err != nil:
-		return 0, fmt.Errorf("load channel message for edit: %w", err)
+		return ChannelEdit{}, fmt.Errorf("lock channel message for edit: %w", err)
 	}
 	if post.Deleted || post.ActionType != int16(ChannelMessageActionNone) || channel.Megagroup && post.FromID != userID {
-		return 0, ErrMessageInvalid
+		return ChannelEdit{}, ErrMessageInvalid
 	}
 	_, err = qtx.PollByChannelMessage(ctx, db.PollByChannelMessageParams{ChannelID: channelID, LocalID: localID})
 	switch {
 	case err == nil:
-		return 0, ErrPollTextEdit
+		return ChannelEdit{}, ErrPollTextEdit
 	case !errors.Is(err, pgx.ErrNoRows):
-		return 0, fmt.Errorf("check channel message poll for edit: %w", err)
+		return ChannelEdit{}, fmt.Errorf("check channel message poll for edit: %w", err)
 	}
 
 	var fileID int64
@@ -100,48 +109,47 @@ func (s *Store) EditChannelMessage(
 	if channel.Megagroup {
 		mediaRights, err := storedMediaRights(ctx, qtx, fileID, post.StickerDocumentID)
 		if err != nil {
-			return 0, err
+			return ChannelEdit{}, err
 		}
 		if err = checkDefaultMessageRestriction(channel.DefaultBannedRights, member.Role >= channelRoleAdmin, isMedia, mediaRights); err != nil {
-			return 0, err
+			return ChannelEdit{}, err
 		}
 	}
 	if isMedia && utf8.RuneCountInString(text) > captionLimit {
-		return 0, ErrCaptionTooLong
+		return ChannelEdit{}, ErrCaptionTooLong
 	}
 
-	// Stored formatting is re-encoded so that only a real change counts.
 	previous := DecodeMessageEntities(post.Entities)
-	previousData, err := EncodeMessageEntities(previous)
-	if err != nil {
-		return 0, fmt.Errorf("encode stored message entities: %w", err)
-	}
-	if post.Message == text && previousData == entityData {
-		return 0, ErrMessageNotModified
+	if post.Message == text && sameFormatting(previous, entities) {
+		return ChannelEdit{}, ErrMessageNotModified
 	}
 	newEmojiDocumentIDs := newPositiveCustomEmojiDocumentIDs(previous, entities)
 	if err = lockLiveUserStickerDocuments(ctx, qtx, newEmojiDocumentIDs...); err != nil {
-		return 0, err
+		return ChannelEdit{}, err
 	}
 	if err = validateLiveUserCustomEmojiDocuments(ctx, qtx, newEmojiDocumentIDs...); err != nil {
-		return 0, err
+		return ChannelEdit{}, err
 	}
 
 	if err = requireChannelStateCapacity(channelID, state.Pts, state.NextLocalID, 1, 0); err != nil {
-		return 0, err
+		return ChannelEdit{}, err
 	}
-	updated, err := qtx.UpdateChannelMessageText(ctx, db.UpdateChannelMessageTextParams{
+	written, err := qtx.UpdateChannelMessageText(ctx, db.UpdateChannelMessageTextParams{
 		ChannelID: channelID, LocalID: localID, Message: text, Entities: entityData,
 	})
-	if err != nil {
-		return 0, fmt.Errorf("edit channel message %d: %w", localID, err)
+	switch {
+	case errors.Is(err, pgx.ErrNoRows):
+		return ChannelEdit{}, ErrMessageInvalid
+	case err != nil:
+		return ChannelEdit{}, fmt.Errorf("edit channel message %d: %w", localID, err)
 	}
-	if updated != 1 {
-		return 0, fmt.Errorf("edit channel message %d: updated %d rows, want 1", localID, updated)
+	reactions, err := readChannelReactions(ctx, qtx, channelID, []int64{userID}, []int64{localID})
+	if err != nil {
+		return ChannelEdit{}, err
 	}
 	pts, err := bumpChannelPtsOnly(ctx, qtx, channelID)
 	if err != nil {
-		return 0, fmt.Errorf("bump channel pts for edit %d: %w", localID, err)
+		return ChannelEdit{}, fmt.Errorf("bump channel pts for edit %d: %w", localID, err)
 	}
 	if err = qtx.InsertChannelEvent(ctx, db.InsertChannelEventParams{
 		ChannelID: channelID,
@@ -149,10 +157,37 @@ func (s *Store) EditChannelMessage(
 		Type:      int16(EventEdit),
 		LocalID:   localID,
 	}); err != nil {
-		return 0, fmt.Errorf("insert channel edit event %d: %w", localID, err)
+		return ChannelEdit{}, fmt.Errorf("insert channel edit event %d: %w", localID, err)
 	}
 	if err = tx.Commit(ctx); err != nil {
-		return 0, fmt.Errorf("commit channel message edit: %w", err)
+		return ChannelEdit{}, fmt.Errorf("commit channel message edit: %w", err)
 	}
-	return int(pts), nil
+	return ChannelEdit{
+		Pts:       int(pts),
+		Broadcast: !channel.Megagroup,
+		Log: ChannelLog{
+			Events:    []ChannelEvent{{Pts: int(pts), Type: EventEdit, LocalID: localID}},
+			Messages:  map[int64]ChannelMessage{localID: channelMessageFromFields(channelMsgFields(written))},
+			reactions: reactions,
+		},
+	}, nil
+}
+
+// sameFormatting reports whether two entity lists mark the same spans, in
+// whatever order each lists them.
+func sameFormatting(a, b []PollDescriptionEntity) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	unmatched := make(map[PollDescriptionEntity]int, len(a))
+	for _, entity := range a {
+		unmatched[entity]++
+	}
+	for _, entity := range b {
+		if unmatched[entity] == 0 {
+			return false
+		}
+		unmatched[entity]--
+	}
+	return true
 }

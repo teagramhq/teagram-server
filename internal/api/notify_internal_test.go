@@ -1913,9 +1913,10 @@ func TestDeliverChannelPostPushesViaRealStore(t *testing.T) {
 	if _, _, _, err = s.PostChannelMessage(ctx, ch.ID, alice.ID, "hello", 1, nil, 0); err != nil {
 		t.Fatalf("post: %v", err)
 	}
-	currentPts, err := s.ChannelState(ctx, ch.ID)
+	read, err := s.ReadChannelUpdates(ctx, ch.ID, []int64{alice.ID},
+		func(_ []store.ChannelMember, pts int) (int, int) { return pts - 1, maxDiffEvents + 1 })
 	if err != nil {
-		t.Fatalf("channel state: %v", err)
+		t.Fatalf("channel updates read: %v", err)
 	}
 
 	conn := &fakePushConn{}
@@ -1924,7 +1925,7 @@ func TestDeliverChannelPostPushesViaRealStore(t *testing.T) {
 	u.deliverChannel(ctx, []store.ChannelMember{member}, time.Now(),
 		func(userID int64) []pushConn { return []pushConn{conn} },
 		func(memberID int64, fromPts int) (channelBatch, error) {
-			return u.h.buildChannelUpdates(ctx, ch.ID, memberID, max(fromPts, currentPts-1), maxDiffEvents, currentPts, !ch.Megagroup, 0)
+			return u.h.buildChannelUpdates(ctx, ch.ID, memberID, read.Log.After(fromPts), maxDiffEvents, read.Pts, !ch.Megagroup, 0)
 		},
 	)
 	if len(conn.got) != 1 {
@@ -2101,10 +2102,12 @@ func TestDeliverChannelPostPushesTombstoneDeletesToEveryMember(t *testing.T) {
 		t.Fatalf("close tombstone connection: %v", err)
 	}
 
-	members, currentPts, err := s.ChannelDeliverySnapshot(ctx, channel.ID)
-	if err != nil || len(members) != 2 {
-		t.Fatalf("delivery snapshot = %d members, err %v; want creator and member", len(members), err)
+	read, err := s.ReadChannelUpdates(ctx, channel.ID, []int64{creator.ID, member.ID},
+		func(_ []store.ChannelMember, pts int) (int, int) { return pts - 1, maxDiffEvents + 1 })
+	if err != nil || len(read.Members) != 2 {
+		t.Fatalf("delivery snapshot = %d members, err %v; want creator and member", len(read.Members), err)
 	}
+	members, currentPts := read.Members, read.Pts
 	conns := map[int64]*fakePushConn{creator.ID: {}, member.ID: {}}
 	u := &Updater{
 		h:   &handlers{store: s, log: slog.New(slog.DiscardHandler), peers: pgtest.PeerDeriver()},
@@ -2113,7 +2116,7 @@ func TestDeliverChannelPostPushesTombstoneDeletesToEveryMember(t *testing.T) {
 	u.deliverChannel(ctx, members, time.Now(), func(userID int64) []pushConn {
 		return []pushConn{conns[userID]}
 	}, func(memberID int64, fromPts int) (channelBatch, error) {
-		return u.h.buildChannelUpdates(ctx, channel.ID, memberID, max(fromPts, currentPts-1), maxDiffEvents, currentPts, !channel.Megagroup, 0)
+		return u.h.buildChannelUpdates(ctx, channel.ID, memberID, read.Log.After(fromPts), maxDiffEvents, currentPts, !channel.Megagroup, 0)
 	})
 
 	for userID, pushed := range conns {

@@ -2,6 +2,7 @@ package e2e_test
 
 import (
 	"context"
+	"fmt"
 	"testing"
 
 	"github.com/gotd/td/tg"
@@ -67,6 +68,28 @@ func testSmokeChannelEditPost(t *testing.T) {
 		if posted.Msg.Message == "Helo" {
 			postID = posted.Msg.ID
 		}
+	}
+
+	// Desktop offers Edit on Alice's post only once Bob is told of the right.
+	if err := bob.call(f.ctx, func(ctx context.Context, client *tg.Client) error {
+		result, err := client.ChannelsGetChannels(ctx, []tg.InputChannelClass{inputChannel(bob.id, channelID)})
+		if err != nil {
+			return err
+		}
+		chats, ok := result.(*tg.MessagesChats)
+		if !ok || len(chats.Chats) != 1 {
+			return fmt.Errorf("channels = %T", result)
+		}
+		channel, ok := chats.Chats[0].(*tg.Channel)
+		if !ok {
+			return fmt.Errorf("channel = %T", chats.Chats[0])
+		}
+		if rights, _ := channel.GetAdminRights(); !rights.EditMessages {
+			return fmt.Errorf("admin rights = %+v, want edit_messages", rights)
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("Bob's channel: %v", err)
 	}
 
 	var result tg.UpdatesClass

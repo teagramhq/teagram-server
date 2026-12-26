@@ -1260,6 +1260,11 @@ func (h *handlers) handleEditMessageAfterReplyOnConn(c *mtproto.Conn, r *mtproto
 		return nil, nil, nil, err
 	}
 	if peerType == store.PeerTypeChannel {
+		// Scheduled and quick-reply messages number their own id spaces, so their
+		// ids must not reach the published post with the same number.
+		if editsAnotherIDSpace(&req) {
+			return nil, nil, nil, errInputRequestInvalid
+		}
 		pollMedia, isPoll := req.Media.(*tg.InputMediaPoll)
 		if !isPoll {
 			res, err := h.editChannelMessage(r, peerID, &req)

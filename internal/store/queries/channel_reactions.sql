@@ -155,3 +155,12 @@ SELECT EXISTS (SELECT 1 FROM visible_message) AS message_visible,
 FROM (SELECT 1) AS requested
 LEFT JOIN page ON true
 ORDER BY page.reactor_id NULLS LAST;
+
+-- ChannelReactionChoicesByReactors marks which of the counted reactions each of
+-- several viewers chose, so one delivery reads them for all its viewers.
+-- name: ChannelReactionChoicesByReactors :many
+SELECT reactor_id, local_id, reaction
+FROM channel_message_reactions
+WHERE channel_id = sqlc.arg(channel_id)::bigint
+  AND reactor_id = ANY(sqlc.arg(reactor_ids)::bigint[])
+  AND local_id = ANY(sqlc.arg(local_ids)::bigint[]);

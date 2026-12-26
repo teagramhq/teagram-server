@@ -212,22 +212,19 @@ func GetChannelDifferenceForTestWithAfterSnapshotHook(
 func BuildChannelUpdatesForTest(s *store.Store, userID, channelID int64, fromPts, limit int) (bin.Encoder, error) {
 	h := testHandlers(s)
 	ctx := context.Background()
-	currentPts, err := s.ChannelState(ctx, channelID)
-	if err != nil {
-		return nil, err
-	}
 	broadcast, err := h.channelIsBroadcast(ctx, channelID)
 	if err != nil {
 		return nil, err
 	}
-	member, ok, err := s.ChannelMemberOf(ctx, channelID, userID)
+	read, err := s.ReadChannelUpdates(ctx, channelID, []int64{userID},
+		func([]store.ChannelMember, int) (int, int) { return fromPts, limit + 1 })
 	if err != nil {
 		return nil, err
 	}
-	if !ok {
+	if len(read.Members) == 0 {
 		return nil, store.ErrNotMember
 	}
-	batch, err := h.buildChannelUpdates(ctx, channelID, userID, fromPts, limit, currentPts, broadcast, member.AvailableMinID)
+	batch, err := h.buildChannelUpdates(ctx, channelID, userID, read.Log, limit, read.Pts, broadcast, read.Members[0].AvailableMinID)
 	if err != nil {
 		return nil, err
 	}

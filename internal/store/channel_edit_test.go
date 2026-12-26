@@ -3,6 +3,7 @@ package store_test
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 
 	"github.com/teagramhq/teagram-server/internal/pgtest"
@@ -83,13 +84,13 @@ func TestEditChannelMessageReplacesTextInOneStep(t *testing.T) {
 	before, pts := f.read(t, localID)
 
 	bold := []store.PollDescriptionEntity{{Type: store.PollDescriptionEntityBold, Length: 7}}
-	got, err := f.s.EditChannelMessage(ctx, f.channel.ID, f.admin.ID, localID, "narwhal news", bold, 1024)
+	edit, err := f.s.EditChannelMessage(ctx, f.channel.ID, f.admin.ID, localID, "narwhal news", bold, 1024)
 	if err != nil {
 		t.Fatalf("edit: %v", err)
 	}
 	after, afterPts := f.read(t, localID)
-	if got != pts+1 || afterPts != pts+1 {
-		t.Fatalf("edit pts = %d, channel pts = %d, want %d", got, afterPts, pts+1)
+	if edit.Pts != pts+1 || afterPts != pts+1 {
+		t.Fatalf("edit pts = %d, channel pts = %d, want %d", edit.Pts, afterPts, pts+1)
 	}
 	if after.Message != "narwhal news" || after.Entities == "" || after.EditDate == nil {
 		t.Fatalf("post = %q entities %q edited %v", after.Message, after.Entities, after.EditDate)
@@ -212,5 +213,71 @@ func TestEditChannelMessageRefusesCustomEmojiThatIsNotLive(t *testing.T) {
 	}
 	if after, afterPts := f.read(t, localID); after.Message != "original" || afterPts != pts {
 		t.Fatalf("refused edit changed the post: %q pts %d, want pts %d", after.Message, afterPts, pts)
+	}
+}
+
+// A non-member's difference reads the reactions of edited posts in the same
+// snapshot as the posts.
+func TestPublicChannelDifferenceReadsEditedReactions(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	f := newChannelEditStore(t, false)
+	if err := f.s.EditChannelUsername(ctx, f.channel.ID, f.creator.ID, "editedpublic"); err != nil {
+		t.Fatalf("set username: %v", err)
+	}
+	localID := f.post(t, f.creator.ID, "original", 1)
+	if _, err := f.s.SetChannelMessageReaction(ctx, f.channel.ID, f.member.ID, localID, "👍"); err != nil {
+		t.Fatalf("react: %v", err)
+	}
+	_, before := f.read(t, localID)
+	if _, err := f.s.EditChannelMessage(ctx, f.channel.ID, f.creator.ID, localID, "changed", nil, 1024); err != nil {
+		t.Fatalf("edit: %v", err)
+	}
+	read, err := f.s.PublicChannelDifference(ctx, f.channel.ID, f.outsider.ID, before, 10)
+	if err != nil {
+		t.Fatalf("public difference: %v", err)
+	}
+	if got := read.Reactions[localID]; len(got) != 1 || got[0].Count != 1 {
+		t.Fatalf("reactions read with the difference = %#v, want one", got)
+	}
+}
+
+// One read serves every viewer of a delivery: the same post and counts, each
+// viewer's own choices marked.
+func TestReadChannelUpdatesMarksEachViewersReactions(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	f := newChannelEditStore(t, false)
+	localID := f.post(t, f.creator.ID, "original", 1)
+	for userID, reaction := range map[int64]string{f.member.ID: "👍", f.admin.ID: "❤"} {
+		if _, err := f.s.SetChannelMessageReaction(ctx, f.channel.ID, userID, localID, reaction); err != nil {
+			t.Fatalf("react: %v", err)
+		}
+	}
+	if _, err := f.s.EditChannelMessage(ctx, f.channel.ID, f.creator.ID, localID, "changed", nil, 1024); err != nil {
+		t.Fatalf("edit: %v", err)
+	}
+	read, err := f.s.ReadChannelUpdates(ctx, f.channel.ID, []int64{f.member.ID, f.admin.ID, f.outsider.ID},
+		func(_ []store.ChannelMember, pts int) (int, int) { return pts - 1, 10 })
+	if err != nil {
+		t.Fatalf("read: %v", err)
+	}
+	if len(read.Members) != 2 || len(read.Log.Events) != 1 || read.Log.Messages[localID].Message != "changed" {
+		t.Fatalf("read = %d members, events %#v, post %q", len(read.Members), read.Log.Events, read.Log.Messages[localID].Message)
+	}
+	for userID, want := range map[int64]string{f.member.ID: "👍", f.admin.ID: "❤", f.creator.ID: ""} {
+		counts := read.Log.ReactionsFor(userID)[localID]
+		var chosen []string
+		for _, count := range counts {
+			if count.Chosen {
+				chosen = append(chosen, count.Reaction)
+			}
+		}
+		if len(counts) != 2 || strings.Join(chosen, "") != want {
+			t.Fatalf("viewer %d reactions = %#v, want two with %q chosen", userID, counts, want)
+		}
+	}
+	if got := read.Log.After(read.Pts).Events; len(got) != 0 {
+		t.Fatalf("events after the head = %#v", got)
 	}
 }
