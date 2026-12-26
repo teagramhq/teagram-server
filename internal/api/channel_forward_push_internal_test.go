@@ -452,12 +452,15 @@ func TestDeliverChannelPostNeverGoesBackOnALateNotification(t *testing.T) {
 	t.Parallel()
 	for name, c := range map[string]struct {
 		deliveredBefore bool
+		slotTaken       bool  // another channel takes the slot before the late one
 		want            []int // pts pushed, counted from the channel's pts at the start
 	}{
 		// The replica knows where it stopped, so the batch carries the post.
-		"after an earlier delivery": {true, []int{1, 2, 3, 3}},
+		"after an earlier delivery": {deliveredBefore: true, want: []int{1, 2, 3, 3}},
 		// It does not, so the client pulls the post over the gap.
-		"first delivery": {false, []int{2, 3, 3}},
+		"first delivery": {want: []int{2, 3, 3}},
+		// What was pushed is forgotten, so only the newest post is safe.
+		"after another channel took its slot": {slotTaken: true, want: []int{2, 3, 3}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -490,7 +493,10 @@ func TestDeliverChannelPostNeverGoesBackOnALateNotification(t *testing.T) {
 				t.Fatalf("forward: %v", err)
 			}
 			deliver(store.WithChannelPostBatch(ctx, start+1)) // the forward's
-			deliver(store.WithChannelPostBatch(ctx, start))   // the post's, late
+			if c.slotTaken {
+				u.channelPushedSlot(channel.ID).Store(&channelPushMark{channelID: channel.ID + channelPushedSlots})
+			}
+			deliver(store.WithChannelPostBatch(ctx, start)) // the post's, late
 
 			want := make([]int, len(c.want))
 			for i, offset := range c.want {

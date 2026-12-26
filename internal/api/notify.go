@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/gotd/td/bin"
@@ -39,15 +40,28 @@ type Updater struct {
 	// channelPollVoteBeforePushHook lets tests commit a ban after poll results
 	// are prepared but before the transient push. Production leaves it nil.
 	channelPollVoteBeforePushHook func()
-	// channelPushedPts maps a channel ID to the pts its last post delivery on
-	// this replica ran to. A channel's deliveries never run concurrently.
-	channelPushedPts      sync.Map
+	// channelPushed holds where recent channel post deliveries on this replica
+	// ran to, in the slot channelPushedSlot picks. A channel's deliveries never
+	// run concurrently; channels that share a slot replace each other's entry.
+	channelPushed         [channelPushedSlots]atomic.Pointer[channelPushMark]
 	recoverySlots         chan struct{}
 	recoveryWG            sync.WaitGroup
 	recoveryScanEpoch     uint64
 	recoveryScanRemaining int
 	// recoveryClaimHook pauses a claimed attempt in deterministic concurrency tests.
 	recoveryClaimHook func(*mtproto.Conn)
+}
+
+// channelPushedSlots bounds what an Updater remembers about channel deliveries.
+const channelPushedSlots = 1 << 14
+
+type channelPushMark struct {
+	channelID int64
+	pts       int
+}
+
+func (u *Updater) channelPushedSlot(channelID int64) *atomic.Pointer[channelPushMark] {
+	return &u.channelPushed[uint64(channelID)%channelPushedSlots] //nolint:gosec // G115: only picks a slot
 }
 
 // NewUpdater builds an Updater over the store and the server's session registry.
@@ -1469,7 +1483,8 @@ func (u *Updater) pushTypingToUsers(ctx context.Context, userIDs []int64, fromID
 // Writes publish after their own commit, so notifications can arrive out of
 // commit order. Once this replica has delivered a channel, the next window
 // starts where that one ended: it carries whatever committed in between, and a
-// late notification cannot send an older pts after a newer one. A duplicate
+// late notification cannot send an older pts after a newer one. If another
+// channel has since taken the slot, only the newest event is pushed. A duplicate
 // UpdateNewChannelMessage is safe (the client dedups on pts); a missed one is
 // backfilled by the next getChannelDifference.
 func (u *Updater) DeliverChannelPost(ctx context.Context, channelID int64) {
@@ -1513,17 +1528,23 @@ func (u *Updater) deliverChannelPost(ctx context.Context, channelID int64, userI
 	if afterPts, ok := store.ChannelPostBatchFromContext(ctx); ok {
 		floor = min(floor, afterPts)
 	}
+	slot := u.channelPushedSlot(channelID)
 	pushedPts := currentPts
-	if last, ok := u.channelPushedPts.Load(channelID); ok {
-		lastPts := last.(int) //nolint:errcheck // only ints are stored
-		if currentPts-lastPts <= maxDiffEvents {
+	switch last := slot.Load(); {
+	case last == nil:
+		// Nothing was pushed for this channel, so no window can go back.
+	case last.channelID != channelID:
+		// What was pushed for this channel may be forgotten.
+		floor = currentPts - 1
+	default:
+		if currentPts-last.pts <= maxDiffEvents {
 			// The newest event is repeated when nothing is new.
-			floor = min(lastPts, currentPts-1)
+			floor = min(last.pts, currentPts-1)
 		} else {
 			// Too far behind to replay; the client pulls the difference.
-			floor = max(floor, lastPts)
+			floor = max(floor, last.pts)
 		}
-		pushedPts = max(pushedPts, lastPts)
+		pushedPts = max(pushedPts, last.pts)
 	}
 
 	u.deliverChannel(ctx, members, time.Now(), connsFor,
@@ -1531,7 +1552,7 @@ func (u *Updater) deliverChannelPost(ctx context.Context, channelID int64, userI
 			return u.h.buildChannelUpdates(ctx, channelID, memberID, max(fromPts, floor), maxDiffEvents, currentPts, broadcast, availableMinIDs[memberID])
 		},
 	)
-	u.channelPushedPts.Store(channelID, pushedPts)
+	slot.Store(&channelPushMark{channelID: channelID, pts: pushedPts})
 }
 
 // deliverChannel is the testable core of DeliverChannelPost. For each
