@@ -133,20 +133,32 @@ func setUserProfilePhoto(user *tg.User, photoID int64, dcID int) {
 	}
 }
 
-func (h *handlers) attachCurrentProfilePhotos(ctx context.Context, viewerID int64, owners []store.User, rendered []*tg.User) error {
-	if len(owners) != len(rendered) {
-		return errors.New("profile photo hydration: owners and users have different lengths")
+// attachUserListPhotos adds the current profile photo viewerID may see to every
+// full user in rendered. userEmpty entries stay empty.
+func (h *handlers) attachUserListPhotos(ctx context.Context, viewerID int64, rendered []tg.UserClass) error {
+	users := make([]*tg.User, 0, len(rendered))
+	for _, class := range rendered {
+		if user, ok := class.(*tg.User); ok {
+			users = append(users, user)
+		}
 	}
-	ids := make([]int64, len(owners))
-	for i, owner := range owners {
-		ids[i] = owner.ID
+	return h.attachCurrentProfilePhotos(ctx, viewerID, users)
+}
+
+func (h *handlers) attachCurrentProfilePhotos(ctx context.Context, viewerID int64, rendered []*tg.User) error {
+	if len(rendered) == 0 {
+		return nil
+	}
+	ids := make([]int64, len(rendered))
+	for i, user := range rendered {
+		ids[i] = user.ID
 	}
 	photos, err := h.store.CurrentProfilePhotoIDsForViewer(ctx, ids, viewerID)
 	if err != nil {
 		return err
 	}
-	for i, owner := range owners {
-		setUserProfilePhoto(rendered[i], photos[owner.ID], h.dcID)
+	for _, user := range rendered {
+		setUserProfilePhoto(user, photos[user.ID], h.dcID)
 	}
 	return nil
 }

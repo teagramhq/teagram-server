@@ -15,7 +15,6 @@ import (
 )
 
 func TestProfilePhotoSelectionChangesCurrentWithoutChangingGallery(t *testing.T) {
-	pgtest.SkipSQLite(t, "uses PostgreSQL profile-photo locks and raw SQL fixtures")
 	t.Parallel()
 	f := newProfileFixture(t)
 	ctx := context.Background()
@@ -30,7 +29,7 @@ func TestProfilePhotoSelectionChangesCurrentWithoutChangingGallery(t *testing.T)
 	if err != nil {
 		t.Fatalf("upload second photo: %v", err)
 	}
-	before := profileSnapshot(t, ctx, f.dsn, f.owner, 72)
+	before := profileSnapshot(t, ctx, f.s, f.owner, 72)
 	if !before.currentFile.Valid || before.currentFile.Int64 != second.File.ID {
 		t.Fatalf("current photo before selection = %v, want second photo %d", before.currentFile, second.File.ID)
 	}
@@ -52,7 +51,7 @@ func TestProfilePhotoSelectionChangesCurrentWithoutChangingGallery(t *testing.T)
 	if selected.ID != first.File.ID || !selected.Date.Equal(first.File.Date) {
 		t.Fatalf("selected photo = id %d date %s, want id %d date %s", selected.ID, selected.Date, first.File.ID, first.File.Date)
 	}
-	after := profileSnapshot(t, ctx, f.dsn, f.owner, 72)
+	after := profileSnapshot(t, ctx, f.s, f.owner, 72)
 	if !after.currentFile.Valid || after.currentFile.Int64 != first.File.ID {
 		t.Fatalf("current photo after selection = %v, want first photo %d", after.currentFile, first.File.ID)
 	}
@@ -82,14 +81,13 @@ func TestProfilePhotoSelectionChangesCurrentWithoutChangingGallery(t *testing.T)
 	if selected.ID != first.File.ID {
 		t.Fatalf("already-current selection returned photo %d, want %d", selected.ID, first.File.ID)
 	}
-	noOp := profileSnapshot(t, ctx, f.dsn, f.owner, 72)
+	noOp := profileSnapshot(t, ctx, f.s, f.owner, 72)
 	if noOp != after {
 		t.Fatalf("already-current selection changed state: before=%+v after=%+v", after, noOp)
 	}
 }
 
 func TestProfilePhotoSelectionRejectsForeignAndMissingEntriesWithoutWrites(t *testing.T) {
-	pgtest.SkipSQLite(t, "uses PostgreSQL profile-photo locks and raw SQL fixtures")
 	t.Parallel()
 	f := newProfileFixture(t)
 	ctx := context.Background()
@@ -111,16 +109,16 @@ func TestProfilePhotoSelectionRejectsForeignAndMissingEntriesWithoutWrites(t *te
 	if err != nil {
 		t.Fatalf("upload foreign owner's photo: %v", err)
 	}
-	ownerBefore := profileSnapshot(t, ctx, f.dsn, f.owner, 81)
-	foreignBefore := profileSnapshot(t, ctx, f.dsn, foreign.ID, 82)
+	ownerBefore := profileSnapshot(t, ctx, f.s, f.owner, 81)
+	foreignBefore := profileSnapshot(t, ctx, f.s, foreign.ID, 82)
 
 	for _, fileID := range []int64{foreignPhoto.File.ID, 999999999} {
 		if _, _, err := f.s.SelectProfilePhoto(ctx, f.owner, fileID); !errors.Is(err, store.ErrProfilePhotoUnavailable) {
 			t.Errorf("select file %d: got %v, want ErrProfilePhotoUnavailable", fileID, err)
 		}
 	}
-	ownerAfter := profileSnapshot(t, ctx, f.dsn, f.owner, 81)
-	foreignAfter := profileSnapshot(t, ctx, f.dsn, foreign.ID, 82)
+	ownerAfter := profileSnapshot(t, ctx, f.s, f.owner, 81)
+	foreignAfter := profileSnapshot(t, ctx, f.s, foreign.ID, 82)
 	if ownerAfter != ownerBefore {
 		t.Errorf("rejected selections changed caller state: before=%+v after=%+v", ownerBefore, ownerAfter)
 	}
@@ -142,7 +140,7 @@ func TestProfilePhotoSelectionTimesOutOnProfileLockWithoutMessagingLock(t *testi
 	if err != nil {
 		t.Fatalf("upload photo: %v", err)
 	}
-	before := profileSnapshot(t, ctx, f.dsn, f.owner, 91)
+	before := profileSnapshot(t, ctx, f.s, f.owner, 91)
 
 	holder, err := pgx.Connect(ctx, f.dsn)
 	if err != nil {
@@ -167,7 +165,7 @@ func TestProfilePhotoSelectionTimesOutOnProfileLockWithoutMessagingLock(t *testi
 	if got := profileMessagingOwnerLocks(t, ctx, holder, f.owner); got != 0 {
 		t.Fatalf("selection touched the messaging owner lock: %d locks held", got)
 	}
-	if after := profileSnapshot(t, ctx, f.dsn, f.owner, 91); after != before {
+	if after := profileSnapshot(t, ctx, f.s, f.owner, 91); after != before {
 		t.Fatalf("busy selection changed profile state: before=%+v after=%+v", before, after)
 	}
 

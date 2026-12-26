@@ -92,7 +92,6 @@ func albumOf(fromID, groupedID int64, randomBase int64, files ...store.File) sto
 }
 
 func TestSendUserAlbumWritesEveryCopyWithOneGroupedID(t *testing.T) {
-	pgtest.SkipSQLite(t, "calls SQLite PENDING query ConsumeUploadGrants (MAIN-5333)")
 	t.Parallel()
 	f := newAlbumFixture(t)
 	ctx := context.Background()
@@ -130,7 +129,6 @@ func TestSendUserAlbumWritesEveryCopyWithOneGroupedID(t *testing.T) {
 }
 
 func TestSendUserAlbumOneBadItemConsumesNothing(t *testing.T) {
-	pgtest.SkipSQLite(t, "calls SQLite PENDING query ConsumeUploadGrants (MAIN-5333)")
 	t.Parallel()
 	f := newAlbumFixture(t)
 	ctx := context.Background()
@@ -168,7 +166,6 @@ func TestSendUserAlbumOneBadItemConsumesNothing(t *testing.T) {
 }
 
 func TestSendUserAlbumExpiredAndErasedGrantsRefused(t *testing.T) {
-	pgtest.SkipSQLite(t, "calls SQLite PENDING query ConsumeUploadGrants (MAIN-5333)")
 	t.Parallel()
 	f := newAlbumFixture(t)
 	ctx := context.Background()
@@ -198,7 +195,6 @@ func TestSendUserAlbumExpiredAndErasedGrantsRefused(t *testing.T) {
 }
 
 func TestSendUserAlbumConcurrentUseSendsOnce(t *testing.T) {
-	pgtest.SkipSQLite(t, "calls SQLite PENDING query ConsumeUploadGrants (MAIN-5333)")
 	t.Parallel()
 	f := newAlbumFixture(t)
 	ctx := context.Background()
@@ -231,7 +227,6 @@ func TestSendUserAlbumConcurrentUseSendsOnce(t *testing.T) {
 }
 
 func TestSendUserAlbumResendRules(t *testing.T) {
-	pgtest.SkipSQLite(t, "calls SQLite PENDING query ConsumeUploadGrants (MAIN-5333)")
 	t.Parallel()
 	f := newAlbumFixture(t)
 	ctx := context.Background()
@@ -286,7 +281,6 @@ func TestSendUserAlbumResendRules(t *testing.T) {
 }
 
 func TestExpiredRandomIDRetriesDoNotReturnMessageContents(t *testing.T) {
-	pgtest.SkipSQLite(t, "calls SQLite PENDING query ConsumeUploadGrants (MAIN-5333)")
 	t.Parallel()
 	f := newAlbumFixture(t)
 	ctx := context.Background()
@@ -376,7 +370,6 @@ func TestExpiredRandomIDRetriesDoNotReturnMessageContents(t *testing.T) {
 }
 
 func TestSendChatAlbumFansOutAndChecksEveryItemsRights(t *testing.T) {
-	pgtest.SkipSQLite(t, "calls SQLite PENDING query ConsumeUploadGrants (MAIN-5333)")
 	t.Parallel()
 	f := newAlbumFixture(t)
 	ctx := context.Background()
@@ -418,7 +411,6 @@ func TestSendChatAlbumFansOutAndChecksEveryItemsRights(t *testing.T) {
 }
 
 func TestPostChannelAlbumSharesGroupedIDAndReplays(t *testing.T) {
-	pgtest.SkipSQLite(t, "calls SQLite PENDING query ConsumeUploadGrants (MAIN-5333)")
 	t.Parallel()
 	f := newAlbumFixture(t)
 	ctx := context.Background()
@@ -449,7 +441,6 @@ func TestPostChannelAlbumSharesGroupedIDAndReplays(t *testing.T) {
 }
 
 func TestPostChannelAlbumReplyRespectsHistoryFloor(t *testing.T) {
-	pgtest.SkipSQLite(t, "calls SQLite PENDING query ConsumeUploadGrants (MAIN-5333)")
 	t.Parallel()
 	f := newAlbumFixture(t)
 	ctx := context.Background()
@@ -505,7 +496,6 @@ func TestPostChannelAlbumReplyRespectsHistoryFloor(t *testing.T) {
 // channel paths take no shared owner lock, so only the grant lock order keeps
 // them from deadlocking; the loser must answer ErrMediaInvalid.
 func TestPostChannelAlbumReversedGrantOrderAcrossChannels(t *testing.T) {
-	pgtest.SkipSQLite(t, "calls SQLite PENDING query ConsumeUploadGrants (MAIN-5333)")
 	t.Parallel()
 	f := newAlbumFixture(t)
 	ctx := context.Background()

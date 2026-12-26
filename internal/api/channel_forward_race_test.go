@@ -153,7 +153,7 @@ func TestForwardFromChannelKeepsBasicChatSubtypeRestrictions(t *testing.T) {
 	fixture := newChannelForwardFixture(t, "channel_forward_subtype")
 	file, err := fixture.store.AllocateAndCompleteFile(
 		ctx, fixture.creator.ID, 7, "video/mp4", "source.mp4", api.TestMaxUserStorageBytes,
-		[]string{"send_videos"}, func(store.File) error { return nil },
+		[]string{"send_videos"}, nil, func(store.File) error { return nil },
 	)
 	if err != nil {
 		t.Fatalf("allocate stored source file: %v", err)
@@ -194,7 +194,7 @@ func TestForwardFromChannelRejectsWholeBatchWhenFileRowIsMissing(t *testing.T) {
 	fixture := newChannelForwardFixture(t, "channel_forward_missing_file")
 	file, err := fixture.store.AllocateAndCompleteFile(
 		ctx, fixture.creator.ID, 7, "application/octet-stream", "missing.bin", api.TestMaxUserStorageBytes,
-		nil, func(store.File) error { return nil },
+		nil, nil, func(store.File) error { return nil },
 	)
 	if err != nil {
 		t.Fatalf("allocate stored source file: %v", err)

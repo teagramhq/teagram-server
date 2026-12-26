@@ -95,6 +95,18 @@ type Querier interface {
 	AllocatedFileIDCeiling(ctx context.Context) (int64, error)
 	ArchiveUserCreatedStickerSetItem(ctx context.Context, arg db.ArchiveUserCreatedStickerSetItemParams) (int64, error)
 	AuthKeyByID(ctx context.Context, arg db.AuthKeyByIDParams) (db.AuthKeyByIDRow, error)
+	AuthKeyOwner(ctx context.Context, id int64) (int64, error)
+	DeleteBlocksForBlocker(ctx context.Context, blockerID int64) error
+	DeleteContactsForOwner(ctx context.Context, ownerID int64) error
+	DeleteDialogsForOwner(ctx context.Context, ownerID int64) error
+	DeleteEncryptedEventsForOwner(ctx context.Context, ownerID int64) error
+	DeleteEncryptedSendAnswersForRecipient(ctx context.Context, recipientID int64) error
+	DocumentPreviewChunk(ctx context.Context, arg db.DocumentPreviewChunkParams) ([]byte, error)
+	ScrubMessagesForOwner(ctx context.Context, ownerID int64) error
+	DeletePrivacyRulesForOwner(ctx context.Context, ownerID int64) error
+	DeleteSRPChallengesForUser(ctx context.Context, userID int64) error
+	DeleteTemporaryAuthKeysForUser(ctx context.Context, userID int64) error
+	EraseSecretChatsForUser(ctx context.Context, userID int64) error
 	FrameAuthKeyByID(ctx context.Context, arg db.FrameAuthKeyByIDParams) (db.FrameAuthKeyByIDRow, error)
 	AuthKeysByUser(ctx context.Context, userID *int64) ([]db.AuthKey, error)
 	AuthorizationTTLDaysByUser(ctx context.Context, userID int64) (int32, error)
@@ -427,6 +439,7 @@ type Querier interface {
 	HistoryPageByDate(ctx context.Context, arg db.HistoryPageByDateParams) ([]db.Message, error)
 	HistoryPageByDateAround(ctx context.Context, arg db.HistoryPageByDateAroundParams) ([]db.HistoryPageByDateAroundRow, error)
 	HoldChannelUsername(ctx context.Context, arg db.HoldChannelUsernameParams) (string, error)
+	HoldUserHandle(ctx context.Context, arg db.HoldUserHandleParams) ([]string, error)
 	IncrementCodeAttempts(ctx context.Context, codeHash string) error
 	IncrementMessageDeleteCapacityRefusal(ctx context.Context, ownerID int64) (int64, error)
 	InitializeChannelPostExpiringSummaries(ctx context.Context, pChannelID int64) (bool, error)
@@ -506,6 +519,7 @@ type Querier interface {
 	IsBlocked(ctx context.Context, arg db.IsBlockedParams) (bool, error)
 	IsChannelMember(ctx context.Context, arg db.IsChannelMemberParams) (bool, error)
 	IsChatMember(ctx context.Context, arg db.IsChatMemberParams) (bool, error)
+	IsPublicChannelReader(ctx context.Context, arg db.IsPublicChannelReaderParams) (bool, error)
 	IsServerAdministrator(ctx context.Context, userID *int64) (bool, error)
 	ListContacts(ctx context.Context, ownerID int64) ([]db.ListContactsRow, error)
 	ListDialogFilterEntities(ctx context.Context, ownerID int64) ([]db.UserDialogFilterEntity, error)
@@ -515,6 +529,7 @@ type Querier interface {
 	ListRegistrationInvitees(ctx context.Context, inviterUserID int64) ([]db.ListRegistrationInviteesRow, error)
 	ListRegistrationInvites(ctx context.Context) ([]db.ListRegistrationInvitesRow, error)
 	ListUserRegistrationInvitesAt(ctx context.Context, arg db.ListUserRegistrationInvitesAtParams) ([]db.ListUserRegistrationInvitesAtRow, error)
+	MessageLocalIDsForOwner(ctx context.Context, ownerID int64) ([]int64, error)
 	LiveUserIDs(ctx context.Context, ids []int64) ([]int64, error)
 	LivePartKeys(ctx context.Context, keys []string) ([]string, error)
 	LiveProfilePhotosForDeletion(ctx context.Context, arg db.LiveProfilePhotosForDeletionParams) ([]int64, error)
@@ -522,7 +537,7 @@ type Querier interface {
 	LockAuthKeyForResetAuthorization(ctx context.Context, arg db.LockAuthKeyForResetAuthorizationParams) (int64, error)
 	LockChannel(ctx context.Context, id int64) (db.Channel, error)
 	LockChannelForReaction(ctx context.Context, channelID int64) (int64, error)
-	LockChatCreationUsers(ctx context.Context, ids []int64) ([]int64, error)
+	LockLiveUsers(ctx context.Context, ids []int64) ([]int64, error)
 	LockChannelInvites(ctx context.Context, channelID int64) ([]string, error)
 	LockChannelState(ctx context.Context, channelID int64) (db.ChannelState, error)
 	LockChannelStateForPostSummaryInitialization(ctx context.Context, channelID int64) (int64, error)
@@ -605,6 +620,7 @@ type Querier interface {
 	PollByChannelMessage(ctx context.Context, arg db.PollByChannelMessageParams) (db.Poll, error)
 	PollByCreatorRandomID(ctx context.Context, arg db.PollByCreatorRandomIDParams) (db.Poll, error)
 	PollByIDForUpdate(ctx context.Context, id int64) (db.Poll, error)
+	PollsByIDsForUpdate(ctx context.Context, ids []int64) ([]int64, error)
 	PollByMessage(ctx context.Context, arg db.PollByMessageParams) (db.Poll, error)
 	PollChannelMessageForViewer(ctx context.Context, arg db.PollChannelMessageForViewerParams) (db.PollChannelMessageForViewerRow, error)
 	PollIDsForMessageCopies(ctx context.Context, arg db.PollIDsForMessageCopiesParams) ([]int64, error)
@@ -613,11 +629,13 @@ type Querier interface {
 	PollMessageForOwner(ctx context.Context, arg db.PollMessageForOwnerParams) (db.PollMessageForOwnerRow, error)
 	PollOptionExists(ctx context.Context, arg db.PollOptionExistsParams) (bool, error)
 	PollOptionResults(ctx context.Context, arg db.PollOptionResultsParams) ([]db.PollOptionResultsRow, error)
+	PollOptionResultsByPolls(ctx context.Context, arg db.PollOptionResultsByPollsParams) ([]db.PollOptionResultsByPollsRow, error)
 	PollVoteByVoter(ctx context.Context, arg db.PollVoteByVoterParams) (db.PollVote, error)
 	PollVoteOptionsByVoter(ctx context.Context, arg db.PollVoteOptionsByVoterParams) ([][]byte, error)
 	PollVoterCount(ctx context.Context, pollID int64) (int64, error)
 	PollVoterCountForOption(ctx context.Context, arg db.PollVoterCountForOptionParams) (int64, error)
 	PollVotersPage(ctx context.Context, arg db.PollVotersPageParams) ([]db.PollVotersPageRow, error)
+	PollsByChannelMessages(ctx context.Context, arg db.PollsByChannelMessagesParams) ([]db.PollsByChannelMessagesRow, error)
 	ProfileFileForOwner(ctx context.Context, arg db.ProfileFileForOwnerParams) (db.ProfileFileForOwnerRow, error)
 	ProfilePhotoDeleteOperation(ctx context.Context, arg db.ProfilePhotoDeleteOperationParams) (int64, error)
 	ProfilePhotoDerivativeChunkForDownload(ctx context.Context, arg db.ProfilePhotoDerivativeChunkForDownloadParams) ([]byte, error)
@@ -626,6 +644,7 @@ type Querier interface {
 	ProfilePhotosByOwner(ctx context.Context, arg db.ProfilePhotosByOwnerParams) ([]db.ProfilePhotosByOwnerRow, error)
 	ProfileUploadReceipt(ctx context.Context, arg db.ProfileUploadReceiptParams) (db.ProfileUploadReceipt, error)
 	PromotePendingUser(ctx context.Context, arg db.PromotePendingUserParams) (int64, error)
+	PublicChannelForReader(ctx context.Context, arg db.PublicChannelForReaderParams) (db.PublicChannelForReaderRow, error)
 	PruneChatRemovalClientStateHistoryForAuthKey(ctx context.Context, arg db.PruneChatRemovalClientStateHistoryForAuthKeyParams) error
 	PruneNotifySettingsForOwner(ctx context.Context, ownerID int64) error
 	ReactionsByMessage(ctx context.Context, arg db.ReactionsByMessageParams) ([]db.MessageReaction, error)
@@ -647,6 +666,8 @@ type Querier interface {
 	RevokeAllChannelInvites(ctx context.Context, channelID int64) (int64, error)
 	RevokeBotToken(ctx context.Context, userID int64) (int64, error)
 	RevokeChannelInvite(ctx context.Context, arg db.RevokeChannelInviteParams) (int64, error)
+	RevokeErasedUserRegistrationInvites(ctx context.Context, inviterUserID int64) error
+	RevokeHandleRegistrationInvites(ctx context.Context, handle string) error
 	RevokeRegistrationInvite(ctx context.Context, id int64) (int64, error)
 	RevokeUserRegistrationInvite(ctx context.Context, arg db.RevokeUserRegistrationInviteParams) (int64, error)
 	RevokeUserRegistrationInvites(ctx context.Context, inviterUserID int64) (int64, error)
@@ -731,6 +752,7 @@ type Querier interface {
 	TerminalizeProfileUploadReceiptsForDeletion(ctx context.Context, arg db.TerminalizeProfileUploadReceiptsForDeletionParams) (int64, error)
 	TombstoneChannelMessage(ctx context.Context, arg db.TombstoneChannelMessageParams) (int64, error)
 	TombstoneDeletedChannelPosts(ctx context.Context, arg db.TombstoneDeletedChannelPostsParams) (int64, error)
+	TombstoneUser(ctx context.Context, arg db.TombstoneUserParams) (int64, error)
 	TouchAccountActivity(ctx context.Context, userID int64) (int64, error)
 	TouchAuthKey(ctx context.Context, arg db.TouchAuthKeyParams) error
 	TouchAuthKeyWithIP(ctx context.Context, arg db.TouchAuthKeyWithIPParams) error
@@ -816,4 +838,5 @@ type Querier interface {
 	UserStoredBytes(ctx context.Context, uploaderID int64) (int64, error)
 	UsernameHandleTaken(ctx context.Context, handle string) (bool, error)
 	UsersByID(ctx context.Context, ids []int64) ([]db.UsersByIDRow, error)
+	UsersByIDForViewer(ctx context.Context, arg db.UsersByIDForViewerParams) ([]db.UsersByIDForViewerRow, error)
 }

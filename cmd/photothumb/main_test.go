@@ -289,6 +289,36 @@ func TestWorkerOmitsMAt320Pixels(t *testing.T) {
 	}
 }
 
+func TestDocumentModeNeverReturnsItsInput(t *testing.T) {
+	// A flat grey square encoded at m's quality re-encodes to the same bytes.
+	grey := image.NewRGBA(image.Rect(0, 0, 64, 64))
+	for y := range 64 {
+		for x := range 64 {
+			grey.SetRGBA(x, y, color.RGBA{R: 128, G: 128, B: 128, A: 255})
+		}
+	}
+	var input bytes.Buffer
+	if err := jpeg.Encode(&input, grey, &jpeg.Options{Quality: thumbnailQuality}); err != nil {
+		t.Fatalf("encode input: %v", err)
+	}
+	var output bytes.Buffer
+	args := []string{strconv.Itoa(input.Len()), "64", "64", strconv.Itoa(testPixelCap)}
+	if err := workerMain(args, bytes.NewReader(input.Bytes()), &output, true); err != nil {
+		t.Fatalf("document worker failed: %v", err)
+	}
+	m, width, height, _ := parseWorkerFrame(t, output.Bytes())
+	if width != 64 || height != 64 {
+		t.Fatalf("m = %dx%d, want the input's 64x64", width, height)
+	}
+	if bytes.Equal(m, input.Bytes()) {
+		t.Fatal("m is byte-identical to the input")
+	}
+	config, err := jpeg.DecodeConfig(bytes.NewReader(m))
+	if err != nil || config.Width != 64 || config.Height != 64 {
+		t.Fatalf("decode m = %+v, %v", config, err)
+	}
+}
+
 func TestWorkerRejectsIncompleteOrMismatchedInputWithoutFrame(t *testing.T) {
 	input := testJPEG(t, 64, 64, false, false)
 	corrupt := corruptJPEGEntropy(t, input)

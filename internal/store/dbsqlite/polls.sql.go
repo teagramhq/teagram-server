@@ -239,8 +239,6 @@ const pollByIDForUpdate = `-- name: PollByIDForUpdate :one
 SELECT * FROM polls WHERE id = ?1;
 
 
-
-
 `
 
 func (q *Queries) PollByIDForUpdate(ctx context.Context, id int64) (Poll, error) {
@@ -462,6 +460,7 @@ WHERE o.poll_id = ?2
 GROUP BY o.poll_id, o.option, o.text, o.media_url, o.correct, o.position
 ORDER BY o.position;
 
+
 `
 
 type PollOptionResultsParams struct {
@@ -489,6 +488,70 @@ func (q *Queries) PollOptionResults(ctx context.Context, arg PollOptionResultsPa
 	for rows.Next() {
 		var i PollOptionResultsRow
 		if err := rows.Scan(
+			&i.Option,
+			&i.Text,
+			&i.MediaUrl,
+			&i.Correct,
+			&i.Position,
+			&i.VoterCount,
+			&i.Chosen,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const pollOptionResultsByPolls = `-- name: PollOptionResultsByPolls :many
+SELECT o.poll_id, o.option, o.text, o.media_url, o.correct, o.position,
+       CAST(count(v.voter_id) AS INTEGER) AS voter_count,
+       EXISTS (
+           SELECT 1 FROM poll_vote_options selected
+           WHERE selected.poll_id = o.poll_id
+             AND selected.option = o.option
+             AND selected.voter_id = CAST(?1 AS INTEGER)
+       ) AS chosen
+FROM poll_options o
+LEFT JOIN poll_vote_options v
+  ON v.poll_id = o.poll_id AND v.option = o.option
+WHERE o.poll_id IN (SELECT value FROM json_each(CAST(?2 AS TEXT)))
+GROUP BY o.poll_id, o.option, o.text, o.media_url, o.correct, o.position
+ORDER BY o.poll_id, o.position;
+
+`
+
+type PollOptionResultsByPollsParams struct {
+	ViewerID int64
+	PollIds  []int64
+}
+
+type PollOptionResultsByPollsRow struct {
+	PollID     int64
+	Option     []byte
+	Text       []byte
+	MediaUrl   *string
+	Correct    bool
+	Position   int16
+	VoterCount int64
+	Chosen     bool
+}
+
+// PollOptionResultsByPolls is PollOptionResults for several polls at once.
+func (q *Queries) PollOptionResultsByPolls(ctx context.Context, arg PollOptionResultsByPollsParams) ([]PollOptionResultsByPollsRow, error) {
+	rows, err := q.db.QueryContext(ctx, pollOptionResultsByPolls, arg.ViewerID, arg.PollIds)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []PollOptionResultsByPollsRow
+	for rows.Next() {
+		var i PollOptionResultsByPollsRow
+		if err := rows.Scan(
+			&i.PollID,
 			&i.Option,
 			&i.Text,
 			&i.MediaUrl,
@@ -595,4 +658,33 @@ func (q *Queries) PollVoterCountForOption(ctx context.Context, arg PollVoterCoun
 	var column_1 int64
 	err := row.Scan(&column_1)
 	return column_1, err
+}
+
+const pollsByIDsForUpdate = `-- name: PollsByIDsForUpdate :many
+SELECT id FROM polls WHERE id IN (SELECT value FROM json_each(CAST(?1 AS TEXT))) ORDER BY id;
+
+
+
+
+`
+
+// Rows lock in id order, the order every batch must share.
+func (q *Queries) PollsByIDsForUpdate(ctx context.Context, ids []int64) ([]int64, error) {
+	rows, err := q.db.QueryContext(ctx, pollsByIDsForUpdate, ids)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []int64
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		items = append(items, id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
 }

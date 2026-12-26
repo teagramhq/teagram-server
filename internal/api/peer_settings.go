@@ -45,6 +45,16 @@ func (h *handlers) handleGetPeerSettings(r *mtproto.Request) (bin.Encoder, error
 	if err != nil {
 		return nil, err
 	}
+	if peerType == store.PeerTypeChannel {
+		return rereadOnce(func() (bin.Encoder, error) {
+			return h.peerSettings(r, peerType, peerID)
+		})
+	}
+	return h.peerSettings(r, peerType, peerID)
+}
+
+// peerSettings answers messages.getPeerSettings for a resolved peer.
+func (h *handlers) peerSettings(r *mtproto.Request, peerType store.PeerType, peerID int64) (bin.Encoder, error) {
 	snapshot, found, err := h.store.PeerSettingsForViewer(r.Ctx, r.UserID, store.PeerDialogKey{
 		PeerType: peerType,
 		PeerID:   peerID,
@@ -54,6 +64,9 @@ func (h *handlers) handleGetPeerSettings(r *mtproto.Request) (bin.Encoder, error
 		return nil, errInternal
 	}
 	if !found {
+		if peerType == store.PeerTypeChannel {
+			return h.publicChannelPeerSettings(r, peerID)
+		}
 		return nil, errPeerIDInvalid
 	}
 
@@ -64,13 +77,15 @@ func (h *handlers) handleGetPeerSettings(r *mtproto.Request) (bin.Encoder, error
 	}
 	switch peerType {
 	case store.PeerTypeUser:
-		visibility, err := h.lastSeenVisibilityForUsers(r.Ctx, []store.User{snapshot.User}, r.UserID)
+		visibility, err := h.lastSeenVisibilityForUsers(r.Ctx, []store.User{snapshot.User.User}, r.UserID)
 		if err != nil {
 			h.log.Error("get peer settings: evaluate status privacy", "user_id", r.UserID, "peer_id", peerID, "err", err)
 			return nil, errInternal
 		}
 		result.Settings = userPeerSettingsBar(snapshot, r.UserID, peerID)
-		result.Users = append(result.Users, h.userToTL(snapshot.User, r.UserID, peerID == r.UserID, viewerContactEdge(snapshot, peerID), visibility[peerID]))
+		user := h.userToTL(snapshot.User.User, r.UserID, peerID == r.UserID, viewerContactEdge(snapshot, peerID), visibility[peerID])
+		setUserProfilePhoto(user, snapshot.User.ProfilePhotoID, h.dcID)
+		result.Users = append(result.Users, user)
 	case store.PeerTypeChat:
 		wireChat, err := h.chatToTL(r.Ctx, snapshot.Chat, int(snapshot.ChatParticipantCount), r.UserID)
 		if err != nil {

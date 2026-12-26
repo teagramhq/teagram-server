@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/binary"
 	"fmt"
+	"maps"
 	"slices"
 	"sort"
 	"time"
@@ -230,6 +231,10 @@ func channelMessageToTLWithStickerCatalog(m store.ChannelMessage, viewerID int64
 	case store.ChannelMessageActionSetMessagesTTL:
 		action = &tg.MessageActionSetMessagesTTL{Period: m.TTLPeriod}
 	case store.ChannelMessageActionEditPhoto:
+		if m.PictureWithheld {
+			action = &tg.MessageActionChatEditPhoto{Photo: &tg.PhotoEmpty{}}
+			break
+		}
 		if m.FileID == nil {
 			return nil, fmt.Errorf("channel photo service message %d has no file", m.LocalID)
 		}
@@ -329,9 +334,9 @@ func (h *handlers) channelMessageToTL(m store.ChannelMessage, viewerID int64, me
 	return channelMessageToTLWithStickerCatalog(m, viewerID, media, broadcast, h.stickerSets, dcIDs...)
 }
 
-// documentToTL names a stored file on the wire. It echoes only the supported
-// filename and animated marker; M5 does not decode document bodies, so it
-// cannot honestly claim an image size or duration it did not measure.
+// documentToTL names a stored file on the wire. It echoes the filename, the
+// animated marker and the image size, video and audio attributes the sender
+// declared; nothing here is measured off the bytes.
 //
 // FileReference is the 8-byte big-endian file id — a placeholder, the same
 // posture as the peer access_hash. It is echoed deterministically and ignored
@@ -347,11 +352,20 @@ func (h *handlers) documentToTL(f store.File) *tg.Document {
 		Size:          f.Size,
 		DCID:          h.dcID,
 	}
+	d.Attributes = append(d.Attributes, documentAttributesToTL(f.Attributes)...)
+	// The web client reads attributes in order and the video one sets the type
+	// to video, so the animated marker must follow it to make a GIF.
 	if slices.Contains(f.SubtypeRights, "send_gifs") {
 		d.Attributes = append(d.Attributes, &tg.DocumentAttributeAnimated{})
 	}
 	if f.FileName != "" {
 		d.Attributes = append(d.Attributes, &tg.DocumentAttributeFilename{FileName: f.FileName})
+	}
+	if preview := f.PhotoDerivatives; preview != nil && preview.MSize > 0 {
+		d.SetThumbs([]tg.PhotoSizeClass{
+			&tg.PhotoStrippedSize{Type: "i", Bytes: preview.Stripped},
+			&tg.PhotoSize{Type: "m", W: preview.MWidth, H: preview.MHeight, Size: preview.MSize},
+		})
 	}
 	return d
 }
@@ -589,7 +603,7 @@ func (h *handlers) renderUsersToTL(ctx context.Context, users []store.User, view
 		out[i] = h.userToTLWithAccessHash(user, markSelf && user.ID == viewerID, contactState, visibility[user.ID], accessHashes[i])
 	}
 	if profilePhotoIDs == nil {
-		if err := h.attachCurrentProfilePhotos(ctx, viewerID, users, out); err != nil {
+		if err := h.attachCurrentProfilePhotos(ctx, viewerID, out); err != nil {
 			return nil, err
 		}
 	} else {
@@ -1091,7 +1105,7 @@ func (h *handlers) loadUsersWithAuthorizedIDs(ctx context.Context, ids map[int64
 	for id := range ids {
 		list = append(list, id)
 	}
-	users, err := h.store.UsersByID(ctx, list)
+	users, err := h.store.UsersByIDForViewer(ctx, list, viewerID)
 	if err != nil {
 		return nil, err
 	}
@@ -1115,7 +1129,9 @@ func (h *handlers) loadUsersWithAuthorizedIDs(ctx context.Context, ids map[int64
 	return h.renderUsers(ctx, users, viewerID, entitled, authorizedIDs)
 }
 
-func (h *handlers) renderUsers(ctx context.Context, users map[int64]store.User, viewerID int64, entitled, authorizedIDs map[int64]bool) ([]tg.UserClass, error) {
+// renderUsers renders users, loaded for viewerID, each with the photo that came
+// with them.
+func (h *handlers) renderUsers(ctx context.Context, users map[int64]store.ViewerUser, viewerID int64, entitled, authorizedIDs map[int64]bool) ([]tg.UserClass, error) {
 	visibleIDs := make([]int64, 0, len(users))
 	for id := range users {
 		if id == viewerID || entitled[id] || authorizedIDs[id] {
@@ -1128,7 +1144,7 @@ func (h *handlers) renderUsers(ctx context.Context, users map[int64]store.User, 
 	}
 	visibleUsers := make([]store.User, 0, len(visibleIDs))
 	for _, id := range visibleIDs {
-		visibleUsers = append(visibleUsers, users[id])
+		visibleUsers = append(visibleUsers, users[id].User)
 	}
 	privacySubjects := lastSeenPrivacySubjects(visibleUsers, viewerID)
 	visibility := make(map[int64]store.LastSeenVisibility, len(privacySubjects))
@@ -1144,7 +1160,9 @@ func (h *handlers) renderUsers(ctx context.Context, users map[int64]store.User, 
 			out = append(out, &tg.UserEmpty{ID: id})
 			continue
 		}
-		out = append(out, h.userToTL(u, viewerID, id == viewerID, contactStates[id], visibility[id]))
+		user := h.userToTL(u.User, viewerID, id == viewerID, contactStates[id], visibility[id])
+		setUserProfilePhoto(user, u.ProfilePhotoID, h.dcID)
+		out = append(out, user)
 	}
 	return out, nil
 }
@@ -1367,7 +1385,6 @@ func (h *handlers) buildChannelUpdates(ctx context.Context, channelID, viewerID 
 		return channelBatch{}, err
 	}
 
-	// Load files only for live messages; tombstones carry identity only.
 	chMsgs := make([]store.ChannelMessage, 0, len(msgs))
 	for _, m := range msgs {
 		chMsgs = append(chMsgs, m)
@@ -1378,16 +1395,46 @@ func (h *handlers) buildChannelUpdates(ctx context.Context, channelID, viewerID 
 	for _, message := range chMsgs {
 		msgs[message.LocalID] = message
 	}
-	files, err := h.loadChannelFiles(ctx, chMsgs)
+
+	peers, err := h.addChannelEvents(ctx, &b, channelID, viewerID, events, visibleEvents, msgs, broadcast)
 	if err != nil {
 		return channelBatch{}, err
+	}
+	b.users, err = h.loadUsers(ctx, peers, viewerID)
+	if err != nil {
+		return channelBatch{}, err
+	}
+	b.chats, err = h.loadChannels(ctx, map[int64]bool{channelID: true}, viewerID)
+	if err != nil {
+		return channelBatch{}, err
+	}
+	return b, nil
+}
+
+// addChannelEvents renders the visible events of one window into b, the single
+// serialisation of channel events for members and non-members alike. events is
+// the whole window read, msgs the posts it names with their polls attached. It
+// returns the user ids the updates reference.
+func (h *handlers) addChannelEvents(
+	ctx context.Context,
+	b *channelBatch,
+	channelID, viewerID int64,
+	events, visibleEvents []store.ChannelEvent,
+	msgs map[int64]store.ChannelMessage,
+	broadcast bool,
+) (map[int64]bool, error) {
+	// Load files only for live messages; tombstones carry identity only.
+	chMsgs := slices.Collect(maps.Values(msgs))
+	files, err := h.loadChannelFiles(ctx, chMsgs)
+	if err != nil {
+		return nil, err
 	}
 
 	peers := map[int64]bool{}
 	for _, ev := range visibleEvents {
 		up, refs, upErr := h.channelEventToUpdate(ctx, channelID, viewerID, ev, msgs, files, broadcast)
 		if upErr != nil {
-			return channelBatch{}, upErr
+			return nil, upErr
 		}
 		if up == nil {
 			continue
@@ -1410,16 +1457,7 @@ func (h *handlers) buildChannelUpdates(ctx context.Context, channelID, viewerID 
 	if b.more && len(events) > 0 {
 		b.currentPts = events[len(events)-1].Pts
 	}
-
-	b.users, err = h.loadUsers(ctx, peers, viewerID)
-	if err != nil {
-		return channelBatch{}, err
-	}
-	b.chats, err = h.loadChannels(ctx, map[int64]bool{channelID: true}, viewerID)
-	if err != nil {
-		return channelBatch{}, err
-	}
-	return b, nil
+	return peers, nil
 }
 
 // channelEventToUpdate builds the wire update for one channel event, returning

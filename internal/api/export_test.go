@@ -1512,7 +1512,7 @@ func AssembleFileForTest(
 ) (store.File, error) {
 	h := testHandlers(s)
 	h.blobs, h.maxUserStorageBytes = blobs, maxUserStorageBytes
-	return h.assembleFile(context.Background(), userID, clientFileID, parts, name, mimeType, nil)
+	return h.assembleFile(context.Background(), userID, clientFileID, parts, name, mimeType, nil, nil)
 }
 
 // TestMaxUserStorageBytes is the account-lifetime stored-bytes cap media tests
@@ -2457,4 +2457,49 @@ func GetConfigSeqWithSystemLangCodeForTest(dcID int, host string, port int, now 
 		return &cfg
 	}
 	return getConfig, configTemplate
+}
+
+// UploadMediaForTest invokes messages.uploadMedia against blobs.
+func UploadMediaForTest(s *store.Store, userID int64, blobs blob.Store, req *tg.MessagesUploadMediaRequest) (bin.Encoder, error) {
+	var buf bin.Buffer
+	if err := req.Encode(&buf); err != nil {
+		return nil, err
+	}
+	h := testHandlers(s)
+	h.uploadGrantTTL = time.Hour
+	h.blobs, h.maxUserStorageBytes = blobs, TestMaxUserStorageBytes
+	return h.handleUploadMedia(&mtproto.Request{Ctx: context.Background(), UserID: userID, Buf: &buf})
+}
+
+// SaveGifForTest invokes messages.saveGif.
+func SaveGifForTest(s *store.Store, userID int64, req *tg.MessagesSaveGifRequest) (bin.Encoder, error) {
+	var buf bin.Buffer
+	if err := req.Encode(&buf); err != nil {
+		return nil, err
+	}
+	return testHandlers(s).handleSaveGif(&mtproto.Request{Ctx: context.Background(), UserID: userID, Buf: &buf})
+}
+
+// GetSavedGifsForTest invokes messages.getSavedGifs.
+func GetSavedGifsForTest(s *store.Store, userID int64) (bin.Encoder, error) {
+	var buf bin.Buffer
+	if err := (&tg.MessagesGetSavedGifsRequest{}).Encode(&buf); err != nil {
+		return nil, err
+	}
+	return testHandlers(s).handleGetSavedGifs(&mtproto.Request{Ctx: context.Background(), UserID: userID, Buf: &buf})
+}
+
+// UploadMediaForTestWithPhotoThumbs is UploadMediaForTest with an explicitly
+// supplied derivative supervisor.
+func UploadMediaForTestWithPhotoThumbs(
+	s *store.Store, userID int64, blobs blob.Store, photoThumbs *photothumb.Supervisor, req *tg.MessagesUploadMediaRequest,
+) (bin.Encoder, error) {
+	var buf bin.Buffer
+	if err := req.Encode(&buf); err != nil {
+		return nil, err
+	}
+	h := testHandlers(s)
+	h.blobs, h.photoThumbs = blobs, photoThumbs
+	h.maxUserStorageBytes, h.uploadGrantTTL = TestMaxUserStorageBytes, time.Hour
+	return h.handleUploadMedia(&mtproto.Request{Ctx: context.Background(), UserID: userID, Buf: &buf})
 }

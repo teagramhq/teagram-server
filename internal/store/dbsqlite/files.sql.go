@@ -11,6 +11,31 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
+const allocatedFileIDCeiling = `-- name: AllocatedFileIDCeiling :one
+SELECT COALESCE((SELECT seq FROM sqlite_sequence WHERE name = 'files'), 0);
+`
+
+// AllocatedFileIDCeiling is the highest id the files sequence has ever
+// handed out, read from the sequence itself rather than from the rows.
+//
+// The two differ once a row is deleted: max(id) falls below the erased ids
+// while the sequence does not, and the sequence is the bound a pass over the
+// blob store's disk needs. A committed row delete whose unlink was lost
+// leaves its blob at the top of the id space, and a bound that has shrunk
+// below it puts that blob above the snapshot, where nothing names it until a
+// later upload allocates past it. The sequence is an upper bound on every id
+// allocated before the read and never falls below an id whose row was once
+// committed, which is what the classification's snapshot argument requires.
+//
+// pg_sequence_last_value is NULL on a sequence that never advanced, and the
+// coalesce makes the empty table the same zero the row-based query returns.
+func (q *Queries) AllocatedFileIDCeiling(ctx context.Context) (int64, error) {
+	row := q.db.QueryRowContext(ctx, allocatedFileIDCeiling)
+	var column_1 int64
+	err := row.Scan(&column_1)
+	return column_1, err
+}
+
 const clearDeletedChannelFileRefs = `-- name: ClearDeletedChannelFileRefs :execrows
 UPDATE channel_messages SET file_id = NULL WHERE file_id = ?1 AND deleted = true;
 
@@ -107,6 +132,7 @@ func (q *Queries) CurrentChannelPeerPhotoForDownload(ctx context.Context, arg Cu
 		&i.Width,
 		&i.Height,
 		&i.ContentSha256,
+		&i.DocumentAttributes,
 	)
 	return i, err
 }
@@ -152,6 +178,7 @@ func (q *Queries) CurrentChannelPhotoForDownload(ctx context.Context, arg Curren
 		&i.Width,
 		&i.Height,
 		&i.ContentSha256,
+		&i.DocumentAttributes,
 	)
 	return i, err
 }
@@ -197,6 +224,7 @@ func (q *Queries) CurrentChatPeerPhotoForDownload(ctx context.Context, arg Curre
 		&i.Width,
 		&i.Height,
 		&i.ContentSha256,
+		&i.DocumentAttributes,
 	)
 	return i, err
 }
@@ -243,6 +271,7 @@ func (q *Queries) CurrentChatPhotoForDownload(ctx context.Context, arg CurrentCh
 		&i.Width,
 		&i.Height,
 		&i.ContentSha256,
+		&i.DocumentAttributes,
 	)
 	return i, err
 }
@@ -404,6 +433,35 @@ func (q *Queries) DeleteUnreferencedFile(ctx context.Context, arg DeleteUnrefere
 		return 0, err
 	}
 	return result.RowsAffected()
+}
+
+const documentPreviewChunk = `-- name: DocumentPreviewChunk :one
+SELECT CAST(substr(m_bytes, CAST(?1 AS INTEGER) + 1, CAST(?2 AS INTEGER)) AS BLOB) AS bytes
+FROM photo_derivatives
+WHERE file_id = CAST(?3 AS INTEGER)
+  AND m_size IS NOT NULL;
+
+
+
+
+
+`
+
+type DocumentPreviewChunkParams struct {
+	ByteOffset int32
+	Lim        int32
+	FileID     int64
+}
+
+// DocumentPreviewChunk reads one slice of a document's preview. It carries no
+// entitlement predicate on purpose: the caller runs FileForDownload for the
+// same request first, so a preview is readable exactly when its document is,
+// including the sticker-set rules.
+func (q *Queries) DocumentPreviewChunk(ctx context.Context, arg DocumentPreviewChunkParams) ([]byte, error) {
+	row := q.db.QueryRowContext(ctx, documentPreviewChunk, arg.ByteOffset, arg.Lim, arg.FileID)
+	var bytes []byte
+	err := row.Scan(&bytes)
+	return bytes, err
 }
 
 const existingFileIDs = `-- name: ExistingFileIDs :many
@@ -657,6 +715,15 @@ WHERE f.id = ?1 AND f.access_hash = ?2 AND f.stored = true
                     AND (cm.expires_at IS NULL OR cm.expires_at > sqlite_now_unix_micros())
                     AND (cp.banned_until IS NULL OR cp.banned_until <= sqlite_now_unix_micros())
               )
+              OR EXISTS (
+                  SELECT 1 FROM channel_messages cm
+                  JOIN channel_public_readers reader
+                    ON reader.channel_id = cm.channel_id AND reader.user_id = ?3
+                  WHERE cm.file_id = f.id
+                    AND cm.action_type = 0
+                    AND cm.deleted = 0
+                    AND (cm.expires_at IS NULL OR cm.expires_at > sqlite_now_unix_micros())
+              )
           )
       )
   );
@@ -715,6 +782,7 @@ func (q *Queries) FileForDownload(ctx context.Context, arg FileForDownloadParams
 		&i.Width,
 		&i.Height,
 		&i.ContentSha256,
+		&i.DocumentAttributes,
 	)
 	return i, err
 }
@@ -803,6 +871,7 @@ func (q *Queries) FilesByIDs(ctx context.Context, ids []int64) ([]File, error) {
 			&i.Width,
 			&i.Height,
 			&i.ContentSha256,
+			&i.DocumentAttributes,
 		); err != nil {
 			return nil, err
 		}
@@ -869,19 +938,20 @@ func (q *Queries) FreshPhotoFileForAttach(ctx context.Context, arg FreshPhotoFil
 }
 
 const insertFile = `-- name: InsertFile :one
-INSERT INTO files (uploader_id, access_hash, size, mime_type, file_name, subtype_rights)
-VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+INSERT INTO files (uploader_id, access_hash, size, mime_type, file_name, subtype_rights, document_attributes)
+VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
 RETURNING *;
 
 `
 
 type InsertFileParams struct {
-	UploaderID    int64
-	AccessHash    int64
-	Size          int64
-	MimeType      string
-	FileName      string
-	SubtypeRights []string
+	UploaderID         int64
+	AccessHash         int64
+	Size               int64
+	MimeType           string
+	FileName           string
+	SubtypeRights      []string
+	DocumentAttributes []byte
 }
 
 func (q *Queries) InsertFile(ctx context.Context, arg InsertFileParams) (File, error) {
@@ -892,6 +962,7 @@ func (q *Queries) InsertFile(ctx context.Context, arg InsertFileParams) (File, e
 		arg.MimeType,
 		arg.FileName,
 		arg.SubtypeRights,
+		arg.DocumentAttributes,
 	)
 	var i File
 	err := row.Scan(
@@ -908,6 +979,7 @@ func (q *Queries) InsertFile(ctx context.Context, arg InsertFileParams) (File, e
 		&i.Width,
 		&i.Height,
 		&i.ContentSha256,
+		&i.DocumentAttributes,
 	)
 	return i, err
 }
@@ -1167,6 +1239,40 @@ func (q *Queries) MarkFileStored(ctx context.Context, id int64) (int64, error) {
 	return result.RowsAffected()
 }
 
+const markPhotoFileStored = `-- name: MarkPhotoFileStored :execrows
+UPDATE files
+SET stored = true,
+    media_kind = 'photo',
+    width = ?2,
+    height = ?3,
+    content_sha256 = ?4,
+    subtype_rights = json_array('send_photos')
+WHERE id = ?1 AND stored = false;
+`
+
+type MarkPhotoFileStoredParams struct {
+	ID            int64
+	Width         *int32
+	Height        *int32
+	ContentSha256 []byte
+}
+
+// MarkPhotoFileStored makes the bytes and their validated photo metadata
+// visible together. The database check repeats the dimension boundary so no
+// other writer can publish an incomplete photo row.
+func (q *Queries) MarkPhotoFileStored(ctx context.Context, arg MarkPhotoFileStoredParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, markPhotoFileStored,
+		arg.ID,
+		arg.Width,
+		arg.Height,
+		arg.ContentSha256,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
 const maxFileID = `-- name: MaxFileID :one
 SELECT CAST(coalesce(max(id), 0) AS INTEGER) FROM files;
 
@@ -1363,6 +1469,15 @@ WHERE f.id = ?3
             AND (cp.banned_until IS NULL OR cp.banned_until <= sqlite_now_unix_micros())
       )
       OR EXISTS (
+          SELECT 1 FROM channel_messages cm
+          JOIN channel_public_readers reader
+            ON reader.channel_id = cm.channel_id AND reader.user_id = CAST(?5 AS INTEGER)
+          WHERE cm.file_id = f.id
+            AND cm.action_type = 0
+            AND cm.deleted = false
+            AND (cm.expires_at IS NULL OR cm.expires_at > sqlite_now_unix_micros())
+      )
+      OR EXISTS (
           SELECT 1 FROM chats c
           JOIN chat_participants cp ON cp.chat_id = c.id AND cp.user_id = CAST(?5 AS INTEGER)
           WHERE c.current_photo_file_id = f.id
@@ -1431,6 +1546,15 @@ WHERE f.id = ?1
             AND cm.local_id > cp.available_min_id
             AND (cm.expires_at IS NULL OR cm.expires_at > sqlite_now_unix_micros())
             AND (cp.banned_until IS NULL OR cp.banned_until <= sqlite_now_unix_micros())
+      )
+      OR EXISTS (
+          SELECT 1 FROM channel_messages cm
+          JOIN channel_public_readers reader
+            ON reader.channel_id = cm.channel_id AND reader.user_id = CAST(?3 AS INTEGER)
+          WHERE cm.file_id = f.id
+            AND cm.action_type = 0
+            AND cm.deleted = false
+            AND (cm.expires_at IS NULL OR cm.expires_at > sqlite_now_unix_micros())
       )
       OR EXISTS (
           SELECT 1 FROM chats c

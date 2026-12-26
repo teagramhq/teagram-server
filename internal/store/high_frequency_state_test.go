@@ -1333,6 +1333,17 @@ func TestHighFrequencyStatusOverlayCoversUserHydrationPaths(t *testing.T) {
 			}
 			return user, nil
 		}},
+		{name: "UsersByIDForViewer", sqliteSupported: true, read: func() (User, error) {
+			users, err := s.UsersByIDForViewer(ctx, []int64{target.ID}, owner.ID)
+			if err != nil {
+				return User{}, err
+			}
+			user, ok := users[target.ID]
+			if !ok {
+				return User{}, fmt.Errorf("user %d was not found", target.ID)
+			}
+			return user.User, nil
+		}},
 		{name: "UserByPhone", sqliteSupported: true, read: func() (User, error) {
 			user, ok, err := s.UserByPhone(ctx, target.Phone)
 			if err != nil {
@@ -1379,7 +1390,7 @@ func TestHighFrequencyStatusOverlayCoversUserHydrationPaths(t *testing.T) {
 			if !ok {
 				return User{}, fmt.Errorf("peer %d was not found", target.ID)
 			}
-			return snapshot.User, nil
+			return snapshot.User.User, nil
 		}},
 		{name: "PeerDialogsSnapshot", read: func() (User, error) {
 			snapshot, err := s.PeerDialogsSnapshot(ctx, owner.ID, []PeerDialogKey{{PeerType: PeerTypeUser, PeerID: target.ID}})
@@ -1423,7 +1434,7 @@ func TestHighFrequencyStatusOverlayCoversUserHydrationPaths(t *testing.T) {
 			if !ok {
 				return User{}, fmt.Errorf("user %d was not hydrated", target.ID)
 			}
-			return user, nil
+			return user.User, nil
 		}},
 		{name: "ChatInfoForMemberSnapshot", read: func() (User, error) {
 			snapshot, err := s.ChatInfoForMemberSnapshot(ctx, owner.ID, []int64{chat.ID})
@@ -1535,7 +1546,7 @@ func TestHighFrequencyHydrationReadsRetryOverlappingFlushes(t *testing.T) {
 		}},
 		{name: "chat history", read: func() (User, error) {
 			snapshot, err := s.ChatHistoryForMemberSnapshot(ctx, owner.ID, chat.ID, 0, 0, 0, 20)
-			return snapshot.Users[target.ID], err
+			return snapshot.Users[target.ID].User, err
 		}},
 		{name: "chat info", read: func() (User, error) {
 			snapshot, err := s.ChatInfoForMemberSnapshot(ctx, owner.ID, []int64{chat.ID})
@@ -1607,6 +1618,14 @@ type flushAfterUsersByIDQuerier struct {
 
 func (querier *flushAfterUsersByIDQuerier) UsersByID(ctx context.Context, ids []int64) ([]db.UsersByIDRow, error) {
 	rows, err := querier.Querier.UsersByID(ctx, ids)
+	if err == nil {
+		querier.afterRead()
+	}
+	return rows, err
+}
+
+func (querier *flushAfterUsersByIDQuerier) UsersByIDForViewer(ctx context.Context, arg db.UsersByIDForViewerParams) ([]db.UsersByIDForViewerRow, error) {
+	rows, err := querier.Querier.UsersByIDForViewer(ctx, arg)
 	if err == nil {
 		querier.afterRead()
 	}

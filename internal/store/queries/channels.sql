@@ -162,6 +162,23 @@ SELECT * FROM channel_participants
 WHERE channel_id = $1 AND user_id = $2
   AND EXISTS (SELECT 1 FROM users WHERE users.id = channel_participants.user_id AND deleted_at IS NULL);
 
+-- IsPublicChannelReader reports whether this account may read the channel
+-- without having joined it.
+-- name: IsPublicChannelReader :one
+SELECT EXISTS (
+    SELECT 1 FROM channel_public_readers
+    WHERE channel_id = sqlc.arg(channel_id)::bigint AND user_id = sqlc.arg(user_id)::bigint
+)::boolean AS may_read;
+
+-- PublicChannelForReader opens a non-member read: no row means the account may
+-- not read the channel. The pts and participant count come with that decision.
+-- name: PublicChannelForReader :one
+SELECT state.pts, counts.participant_count
+FROM channel_public_readers reader
+JOIN channel_state state ON state.channel_id = reader.channel_id
+JOIN channel_participant_counts counts ON counts.channel_id = reader.channel_id
+WHERE reader.channel_id = sqlc.arg(channel_id)::bigint AND reader.user_id = sqlc.arg(user_id)::bigint;
+
 -- ChannelParticipantForForward linearizes channel-source authorization against
 -- bans, leaves, and role changes before any source post or file is locked.
 -- name: ChannelParticipantForForward :one

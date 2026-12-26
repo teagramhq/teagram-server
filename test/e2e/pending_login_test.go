@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"path/filepath"
+	"syscall"
 	"testing"
 	"time"
 
@@ -139,7 +141,7 @@ func TestPendingLoginCrossReplicaLeaseAndExpiry(t *testing.T) {
 
 	clientB = newClient(portB, sess)
 	var proof *tg.InputCheckPasswordSRP
-	if err := clientB.Run(ctx, func(ctx context.Context) error {
+	if err := runToServerClose(ctx, clientB.Run, func(ctx context.Context) error {
 		if err := stageUsernameLogin(ctx, clientB.API(), username, codes); err != nil {
 			return err
 		}
@@ -181,7 +183,7 @@ func TestPendingLoginCrossReplicaLeaseAndExpiry(t *testing.T) {
 	}
 
 	clientB = newClient(portB, sess)
-	if err := clientB.Run(ctx, func(ctx context.Context) error {
+	if err := runToServerClose(ctx, clientB.Run, func(ctx context.Context) error {
 		if err := stageUsernameLogin(ctx, clientB.API(), username, codes); err != nil {
 			return err
 		}
@@ -202,6 +204,76 @@ func TestPendingLoginCrossReplicaLeaseAndExpiry(t *testing.T) {
 	if err != nil || !ok || cleared.UserID != 0 || cleared.PendingUserID != 0 || !cleared.PendingStartedAt.IsZero() {
 		t.Fatalf("expired getPassword state = %+v, ok=%v err=%v; want unbound and cleared", cleared, ok, err)
 	}
+}
+
+// runToServerClose is run for a callback whose last request makes the server
+// close the connection. When that close races the callback's return, gotd can
+// report it from Run.
+func runToServerClose(ctx context.Context, run func(context.Context, func(context.Context) error) error, f func(context.Context) error) error {
+	succeeded := false
+	err := run(ctx, func(ctx context.Context) error {
+		err := f(ctx)
+		succeeded = err == nil
+		return err
+	})
+	if succeeded && isServerClose(err) {
+		return nil
+	}
+	return err
+}
+
+// isServerClose reports whether err is the server closing the connection and
+// nothing else. gotd joins lost authorization and cleanup failures to the error
+// Run returns, so a joined error never counts.
+func isServerClose(err error) bool {
+	var joined interface{ Unwrap() []error }
+	if errors.As(err, &joined) {
+		return false
+	}
+	return errors.Is(err, io.EOF) || errors.Is(err, syscall.ECONNRESET)
+}
+
+func TestRunToServerClose(t *testing.T) {
+	t.Parallel()
+	callbackErr := errors.New("callback failed")
+	cleanupErr := errors.New("cleanup failed")
+	eof := fmt.Errorf("read: %w", io.EOF)
+	reset := fmt.Errorf("read: %w", syscall.ECONNRESET)
+	joined := errors.Join(cleanupErr, eof)
+	for _, tc := range []struct {
+		name     string
+		callback error
+		run      error
+		want     error
+	}{
+		{name: "EOF after success", run: eof},
+		{name: "reset after success", run: reset},
+		{name: "other error after success", run: cleanupErr, want: cleanupErr},
+		{name: "joined error after success", run: joined, want: cleanupErr},
+		{name: "close after failure", callback: callbackErr, run: eof, want: callbackErr},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			run := func(ctx context.Context, f func(context.Context) error) error {
+				if err := f(ctx); err != nil {
+					return err
+				}
+				return tc.run
+			}
+			err := runToServerClose(context.Background(), run, func(context.Context) error { return tc.callback })
+			if !errors.Is(err, tc.want) {
+				t.Fatalf("runToServerClose = %v, want %v", err, tc.want)
+			}
+		})
+	}
+	t.Run("close before the callback", func(t *testing.T) {
+		t.Parallel()
+		run := func(context.Context, func(context.Context) error) error { return eof }
+		err := runToServerClose(context.Background(), run, func(context.Context) error { return nil })
+		if !errors.Is(err, io.EOF) {
+			t.Fatalf("runToServerClose = %v, want EOF", err)
+		}
+	})
 }
 
 func stageUsernameLogin(ctx context.Context, api *tg.Client, username string, codes *codeSink) error {

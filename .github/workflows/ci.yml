@@ -1946,6 +1946,7 @@ jobs:
       KUBECTL_VERSION: v1.37.1
       KUBECONFORM_VERSION: v0.8.0
       KUBERNETES_VERSION: 1.37.1
+      KUBECONFORM_SCHEMA_LOCATION: ".github/kubeconform-schemas/{{ .NormalizedKubernetesVersion }}-standalone{{ .StrictSuffix }}/{{ .ResourceKind }}{{ .KindSuffix }}.json"
       K8S_MIGRATION_BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before }}
 
     steps:
@@ -1974,6 +1975,9 @@ jobs:
           tar --extract --gzip --file "$tools_dir/$kubeconform_archive" --directory "$tools_dir" kubeconform
           chmod 0755 "$tools_dir/kubeconform"
           echo "$tools_dir" >> "$GITHUB_PATH"
+
+      - name: Test that kubeconform needs a committed schema
+        run: bash .github/scripts/test-kubeconform-schemas.sh
 
       - name: Test QA bot rollout guard with pinned kubectl
         run: python3 -B deploy/k8s/test_qa_bot_rollout.py
@@ -2037,16 +2041,19 @@ jobs:
             if [[ "$overlay" == prod || "$overlay" == backup-bootstrap ]]; then
               yq -e 'select(.kind == "CronJob" and .metadata.name == "postgres-backup") | .spec.suspend == false' "$rendered" >/dev/null
             fi
-            kubeconform -strict -summary -kubernetes-version "$KUBERNETES_VERSION" "$rendered"
+            kubeconform -strict -summary -schema-location "$KUBECONFORM_SCHEMA_LOCATION" \
+              -kubernetes-version "$KUBERNETES_VERSION" "$rendered"
             kubectl apply --dry-run=client --validate=false --filename "$rendered"
           done
           for manifest in agent-access.yaml agent-pod-delete-policy.yaml web-deployer-access.yaml web-deployer-policy.yaml; do
-            kubeconform -strict -summary -kubernetes-version "$KUBERNETES_VERSION" \
+            kubeconform -strict -summary -schema-location "$KUBECONFORM_SCHEMA_LOCATION" \
+              -kubernetes-version "$KUBERNETES_VERSION" \
               "deploy/k8s/$manifest"
             kubectl apply --dry-run=client --validate=false \
               --filename "deploy/k8s/$manifest"
           done
-          kubeconform -strict -summary -kubernetes-version "$KUBERNETES_VERSION" \
+          kubeconform -strict -summary -schema-location "$KUBECONFORM_SCHEMA_LOCATION" \
+            -kubernetes-version "$KUBERNETES_VERSION" \
             deploy/k8s/initialize-channel-post-expiring-summaries-job.yaml
           kubectl apply --filename deploy/k8s/base/namespace.yaml >/dev/null
           kubectl create --dry-run=server \

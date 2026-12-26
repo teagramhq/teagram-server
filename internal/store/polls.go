@@ -868,7 +868,7 @@ func (s *Store) ClosePollWithUpdates(ctx context.Context, callerID int64, ref Po
 			for _, messageCopy := range copies {
 				postingRefs = append(postingRefs, messageCopyRef{ownerID: messageCopy.OwnerID, localID: messageCopy.LocalID})
 			}
-			if err = lockMessageCopiesForSearchPostings(ctx, qtx, postingRefs); err != nil {
+			if err = s.lockMessageCopiesForSearchPostings(ctx, qtx, postingRefs); err != nil {
 				return false, nil, err
 			}
 			for _, messageCopy := range copies {
@@ -1391,6 +1391,12 @@ func pollView(ctx context.Context, q Querier, row db.Poll, viewerID int64) (Poll
 	if err != nil {
 		return Poll{}, fmt.Errorf("poll option results: %w", err)
 	}
+	return newPollView(row, viewerID, closed, hasVoted, voterCount, options), nil
+}
+
+// newPollView is what viewerID is shown of one poll. The quiz answer and its
+// solution appear only once the poll is closed or the viewer has voted.
+func newPollView(row db.Poll, viewerID int64, closed, hasVoted bool, voterCount int64, options []db.PollOptionResultsRow) Poll {
 	reveal := closed || hasVoted
 	poll := Poll{
 		ID:                  row.ID,
@@ -1425,7 +1431,7 @@ func pollView(ctx context.Context, q Querier, row db.Poll, viewerID int64) (Poll
 			Chosen:     option.Chosen,
 		})
 	}
-	return poll, nil
+	return poll
 }
 
 func randomPollID() (int64, error) {

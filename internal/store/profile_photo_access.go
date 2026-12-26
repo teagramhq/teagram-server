@@ -44,7 +44,7 @@ func (s *Store) ProfilePhotoForDownload(ctx context.Context, ownerID, fileID, vi
 	case err != nil:
 		return File{}, fmt.Errorf("profile photo for download: %w", err)
 	}
-	return fileFromRow(row), nil
+	return fileFromRow(row)
 }
 
 // CurrentProfilePhotoForDownload resolves the selected avatar for the ordinary
@@ -61,7 +61,7 @@ func (s *Store) CurrentProfilePhotoForDownload(ctx context.Context, ownerID, fil
 	case err != nil:
 		return File{}, fmt.Errorf("current profile photo for download: %w", err)
 	}
-	return fileFromRow(row), nil
+	return fileFromRow(row)
 }
 
 // CurrentProfilePhotoIDsForViewer returns the visible selected avatar IDs for

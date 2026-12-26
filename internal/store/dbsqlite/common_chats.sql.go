@@ -11,30 +11,24 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
-const commonChatsForUsers = `
-
-
-
-
-
--- name: CommonChatsForUsers :many
+const commonChatsForUsers = `-- name: CommonChatsForUsers :many
 WITH common_chats AS (
     SELECT c.id,
-           CAST(2 AS INTEGER) AS peer_type,
+           2 AS peer_type,
            c.title,
            c.creator_id,
            c.version,
            c.date,
            c.default_banned_rights,
-           CAST(count(all_members.user_id) AS INTEGER) AS participant_count,
-           CAST(NULL AS TEXT) AS username,
-           CAST(0 AS INTEGER) AS member_role
+           count(all_members.user_id) AS participant_count,
+           NULL AS username,
+           0 AS member_role
     FROM chats AS c
     JOIN chat_participants AS viewer
-      ON viewer.chat_id = c.id AND viewer.user_id = CAST(?1 AS INTEGER)
+      ON viewer.chat_id = c.id AND viewer.user_id = ?1
     JOIN users AS viewer_user ON viewer_user.id = viewer.user_id AND viewer_user.deleted_at IS NULL
     JOIN chat_participants AS target
-      ON target.chat_id = c.id AND target.user_id = CAST(?2 AS INTEGER)
+      ON target.chat_id = c.id AND target.user_id = ?2
     JOIN users AS target_user ON target_user.id = target.user_id AND target_user.deleted_at IS NULL
     JOIN chat_participants AS all_members ON all_members.chat_id = c.id
     GROUP BY c.id
@@ -42,24 +36,24 @@ WITH common_chats AS (
     UNION ALL
 
     SELECT c.id,
-           CAST(3 AS INTEGER) AS peer_type,
+           3 AS peer_type,
            c.title,
            c.creator_id,
            c.version,
            c.date,
            c.default_banned_rights,
-           CAST(0 AS INTEGER) AS participant_count,
+           0 AS participant_count,
            c.username,
            viewer.role AS member_role
     FROM channels AS c
     JOIN channel_participants AS viewer
       ON viewer.channel_id = c.id
-     AND viewer.user_id = CAST(?1 AS INTEGER)
+     AND viewer.user_id = ?1
      AND (viewer.banned_until IS NULL OR viewer.banned_until <= sqlite_now_unix_micros())
     JOIN users AS viewer_user ON viewer_user.id = viewer.user_id AND viewer_user.deleted_at IS NULL
     JOIN channel_participants AS target
       ON target.channel_id = c.id
-     AND target.user_id = CAST(?2 AS INTEGER)
+     AND target.user_id = ?2
      AND (target.banned_until IS NULL OR target.banned_until <= sqlite_now_unix_micros())
     JOIN users AS target_user ON target_user.id = target.user_id AND target_user.deleted_at IS NULL
     WHERE c.megagroup = true
@@ -69,28 +63,28 @@ WITH common_chats AS (
 ), candidate_page AS (
     SELECT id
     FROM counted
-    WHERE CAST(?3 AS INTEGER) <= 0 OR id < CAST(?3 AS INTEGER)
+    WHERE ?3 <= 0 OR id < ?3
     ORDER BY id DESC, peer_type DESC
-    LIMIT CAST(?4 AS INTEGER)
+    LIMIT ?4
 ), page AS (
     SELECT counted.*
     FROM counted
-    WHERE (CAST(?3 AS INTEGER) <= 0 OR id < CAST(?3 AS INTEGER))
+    WHERE (?3 <= 0 OR id < ?3)
       AND id >= (SELECT MIN(id) FROM candidate_page)
 ), results AS (
     SELECT page.*, false AS is_empty FROM page
     UNION ALL
-    SELECT CAST(0 AS INTEGER) AS id,
-           CAST(0 AS INTEGER) AS peer_type,
-           CAST('' AS TEXT) AS title,
-           CAST(0 AS INTEGER) AS creator_id,
-           CAST(0 AS INTEGER) AS version,
-           CAST('epoch' AS INTEGER) AS date,
+    SELECT 0 AS id,
+           0 AS peer_type,
+           '' AS title,
+           0 AS creator_id,
+           0 AS version,
+           0 AS date,
            NULL AS default_banned_rights,
-           CAST(0 AS INTEGER) AS participant_count,
-           CAST(NULL AS TEXT) AS username,
-           CAST(0 AS INTEGER) AS member_role,
-           CAST(COALESCE(MAX(total_count), 0) AS INTEGER) AS total_count,
+           0 AS participant_count,
+           NULL AS username,
+           0 AS member_role,
+           COALESCE(MAX(total_count), 0) AS total_count,
            true AS is_empty
     FROM counted
     WHERE NOT EXISTS (SELECT 1 FROM page)

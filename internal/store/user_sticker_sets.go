@@ -938,7 +938,7 @@ func (s *Store) UserStickerSetThumbnailForDownload(ctx context.Context, setID, a
 	if err != nil {
 		return File{}, fmt.Errorf("resolve sticker set thumbnail download: %w", err)
 	}
-	return fileFromRow(row), nil
+	return fileFromRow(row)
 }
 
 func validStoredStickerItem(item UserStickerSetItem) bool {

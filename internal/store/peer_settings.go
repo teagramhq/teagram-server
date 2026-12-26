@@ -15,7 +15,7 @@ import (
 // ownerID; group metadata is returned only when ownerID is a current member.
 // No edge is ever read from the peer's side.
 type PeerSettingsSnapshot struct {
-	User                 User
+	User                 ViewerUser
 	HasDialog            bool
 	Contact              bool
 	Blocked              bool
@@ -59,14 +59,18 @@ func (s *Store) PeerSettingsForViewer(ctx context.Context, ownerID int64, peer P
 
 	switch peer.PeerType {
 	case PeerTypeUser:
-		row, err := qtx.UserByID(ctx, peer.PeerID)
-		if errors.Is(err, pgx.ErrNoRows) {
-			return finish(false)
-		}
+		// The photo comes with the user: this answer has no room in its
+		// statement budget for a separate lookup.
+		rows, err := qtx.UsersByIDForViewer(ctx, db.UsersByIDForViewerParams{
+			Ids: []int64{peer.PeerID}, ViewerID: ownerID,
+		})
 		if err != nil {
 			return PeerSettingsSnapshot{}, false, fmt.Errorf("select peer settings user: %w", err)
 		}
-		snapshot.User = s.userFromDB(row, statusSnapshot)
+		if len(rows) == 0 {
+			return finish(false)
+		}
+		snapshot.User = s.viewerUserFromDB(rows[0], statusSnapshot)
 
 		snapshot.HasDialog, err = qtx.PeerDialogExists(ctx, db.PeerDialogExistsParams{
 			OwnerID: ownerID, PeerType: int16(PeerTypeUser), PeerID: peer.PeerID,

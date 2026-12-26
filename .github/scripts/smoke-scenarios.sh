@@ -18,9 +18,11 @@ SMOKE_SCENARIOS=(
   profile-photo-upload
   profile-bio
   upload-media
+  sent-document
   uploads-disabled
   upload-app-config-byte-limit
   saved-gifs
+  video-preview
   saved-gifs-client-request-fixtures
   album-media
   shared-media-search
@@ -51,6 +53,7 @@ SMOKE_SCENARIOS=(
   channel
   channel-edit-photo
   channel-delete
+  public-channel-read
   channel-membership-revocation
   mtproto-service-messages
   channel-polls

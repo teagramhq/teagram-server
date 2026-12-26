@@ -36,7 +36,7 @@ func validClientFixtureMetadata(fixture clientRequestFixture) bool {
 	case 228:
 		return fixture.Client == "Teagram Desktop 7.0.9" || fixture.Client == "Teagram Desktop dev b70b98b" || fixture.Client == "gotd v0.162.0" || fixture.Client == "gotd/td v0.162.0"
 	case 229:
-		return fixture.Client == "gotd/td v0.162.0"
+		return fixture.Client == "gotd/td v0.162.0" || fixture.Client == "Teagram Web 1c6fcb83"
 	case 233:
 		return fixture.Client == "gotd v0.166.1"
 	default:
@@ -556,6 +556,7 @@ func TestSmokeClientRequestFixturesHaveRecordedShapes(t *testing.T) {
 		"messages_sendMedia.4",
 		"messages_sendMedia.sticker.1",
 		"messages_sendMedia.gif.1",
+		"messages_sendMedia.video.1",
 		"stickers_createStickerSet.1",
 		"messages_getCustomEmojiDocuments.1",
 		"messages_report.userStickerSet.1",
@@ -586,6 +587,7 @@ func TestSmokeClientRequestFixturesHaveRecordedShapes(t *testing.T) {
 		"upload_saveFilePart.1",
 		"upload_saveFilePart.8",
 		"layer-229/ephemeral_getWelcomeMessages.1",
+		"layer-229/updates_getChannelDifference.1",
 	} {
 		t.Run(name, func(t *testing.T) {
 			_, err := readClientRequestFixture(name)
@@ -2216,6 +2218,8 @@ func testSmokeClientRequestFixtures(t *testing.T) {
 		}); err != nil {
 			t.Fatalf("replay catalogue sticker sendMedia fixture: %v", err)
 		}
+		// Last, so its channel cannot shift the dialogs the replays above count.
+		replayPublicChannelDifference(t, f, creator, checker)
 		return
 	}
 	t.Fatal("poll answer web-page fixture response omitted updateNewMessage")
@@ -2389,6 +2393,68 @@ func replayCapturedPollVoteAndClose(t *testing.T, creator, member *smokeClient, 
 	if !ok || closed.ID != memberPollMessage.ID || closedPoll.Poll.ID != pollID || !closedPoll.Poll.Closed ||
 		len(closedPoll.Results.Results) != 2 || closedPoll.Results.Results[0].Voters != 1 {
 		t.Fatalf("second-account closed poll = %+v, want closed poll %d with one first-option vote", closed, pollID)
+	}
+}
+
+// replayPublicChannelDifference polls a public channel the reader never joined
+// with the web client's request, as it does while the channel is open.
+func replayPublicChannelDifference(t *testing.T, f *smokeFixture, creator, reader *smokeClient) {
+	t.Helper()
+	channelID := createBroadcastChannel(t, f.ctx, creator.cmds, "Fixture public channel")
+	if err := creator.call(f.ctx, func(ctx context.Context, api *tg.Client) error {
+		_, err := api.ChannelsUpdateUsername(ctx, &tg.ChannelsUpdateUsernameRequest{
+			Channel: inputChannel(creator.id, channelID), Username: "fixturepublic",
+		})
+		return err
+	}); err != nil {
+		t.Fatalf("publish fixture channel: %v", err)
+	}
+	var pts int
+	if err := reader.call(f.ctx, func(ctx context.Context, api *tg.Client) error {
+		result, err := api.MessagesGetHistory(ctx, &tg.MessagesGetHistoryRequest{
+			Peer: peerChannel(reader.id, channelID), Limit: 20,
+		})
+		if err != nil {
+			return err
+		}
+		history, ok := result.(*tg.MessagesChannelMessages)
+		if !ok {
+			return fmt.Errorf("history = %T, want *tg.MessagesChannelMessages", result)
+		}
+		pts = history.Pts
+		return nil
+	}); err != nil {
+		t.Fatalf("read fixture channel before joining: %v", err)
+	}
+	const text = "posted while previewing"
+	if err := creator.call(f.ctx, func(ctx context.Context, api *tg.Client) error {
+		_, err := api.MessagesSendMessage(ctx, &tg.MessagesSendMessageRequest{
+			Peer: peerChannel(creator.id, channelID), Message: text, RandomID: 1048950,
+		})
+		return err
+	}); err != nil {
+		t.Fatalf("post to fixture channel: %v", err)
+	}
+	if err := fixtureClientCall(t, reader, "layer-229/updates_getChannelDifference.1", func(ctx context.Context, api *tg.Client) error {
+		result, err := api.UpdatesGetChannelDifference(ctx, &tg.UpdatesGetChannelDifferenceRequest{
+			Channel: inputChannel(reader.id, channelID), Filter: &tg.ChannelMessagesFilterEmpty{}, Pts: pts, Limit: 1000,
+		})
+		if err != nil {
+			return err
+		}
+		difference, ok := result.(*tg.UpdatesChannelDifference)
+		if !ok || len(difference.NewMessages) != 1 {
+			return fmt.Errorf("difference = %#v, want one new post", result)
+		}
+		if message, ok := difference.NewMessages[0].(*tg.Message); !ok || message.Message != text {
+			return fmt.Errorf("difference post = %#v, want %q", difference.NewMessages[0], text)
+		}
+		if difference.Pts != pts+1 || !difference.Final {
+			return fmt.Errorf("difference pts = %d final = %t, want %d and final", difference.Pts, difference.Final, pts+1)
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("replay public channel difference fixture: %v", err)
 	}
 }
 

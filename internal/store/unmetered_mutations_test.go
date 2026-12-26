@@ -108,7 +108,6 @@ func TestUpdateNotifySettingsUnmeteredPersistsAfterMeteredLimit(t *testing.T) {
 }
 
 func TestCreateUserStickerSetReportsUnmeteredPersistsAfterMeteredLimit(t *testing.T) {
-	pgtest.SkipSQLite(t, "calls SQLite PENDING query StickerFilesForOwner")
 	t.Parallel()
 	ctx := context.Background()
 	s := open(t)

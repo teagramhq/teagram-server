@@ -517,7 +517,7 @@ func (q *Queries) RevokeUserRegistrationInvites(ctx context.Context, inviterUser
 const userInviteAccountAge = `-- name: UserInviteAccountAge :one
 SELECT created_at, CAST(sqlite_now_unix_micros() AS INTEGER) AS now
 FROM users
-WHERE id = ?1;
+WHERE id = ?1 AND deleted_at IS NULL;
 
 
 

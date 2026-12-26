@@ -30,6 +30,12 @@ SELECT permanent_auth_key_id
 FROM temporary_auth_keys
 WHERE id = sqlc.arg(id);
 
+-- The account a permanent key is bound or password-pending for, 0 if none.
+-- name: AuthKeyOwner :one
+SELECT COALESCE(user_id, pending_user_id, 0)::bigint AS owner_id
+FROM auth_keys
+WHERE id = sqlc.arg(id);
+
 -- name: BindTemporaryAuthKey :execrows
 -- One conditional write: an unbound, unexpired temporary key takes the permanent
 -- key and never outlives its stored expiry.

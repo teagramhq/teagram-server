@@ -66,7 +66,6 @@ func (g *stickerSetReadGate) readCount() int {
 
 func openStickerSetReadGateStore(t *testing.T, blobs *stickerSetReadGate, dsns ...string) *store.Store {
 	t.Helper()
-	pgtest.SkipSQLite(t, "uses SQLite PENDING query StickerFilesForOwner and PostgreSQL sticker-set fixtures")
 	var dsn string
 	if len(dsns) > 0 {
 		dsn = dsns[0]
@@ -139,7 +138,7 @@ func TestCreateUserStickerSetStoresFingerprintFromBlob(t *testing.T) {
 		t.Fatalf("create sticker set: %v", err)
 	}
 	var got []byte
-	if err := store.StorePool(s).QueryRow(ctx, `
+	if err := store.StoreDBTXForTest(s).QueryRow(ctx, `
 		SELECT content_sha256 FROM user_created_sticker_set_items WHERE set_id = $1 AND file_id = $2
 	`, set.ID, file.ID).Scan(&got); err != nil {
 		t.Fatalf("read stored content fingerprint: %v", err)
@@ -154,7 +153,6 @@ func TestCreateUserStickerSetStoresFingerprintFromBlob(t *testing.T) {
 }
 
 func TestStickerSetTakedownInvalidDocumentRetainsHashAndBlocksReupload(t *testing.T) {
-	pgtest.SkipSQLite(t, "uses SQLite PENDING query StickerFilesForOwner")
 	t.Parallel()
 	ctx := context.Background()
 	blobs := &stickerSetReadGate{Store: testBlobs(t)}
@@ -167,7 +165,7 @@ func TestStickerSetTakedownInvalidDocumentRetainsHashAndBlocksReupload(t *testin
 	if err != nil {
 		t.Fatalf("create sticker set: %v", err)
 	}
-	if _, err := store.StorePool(s).Exec(ctx, `UPDATE files SET size = size + 1 WHERE id = $1`, file.ID); err != nil {
+	if _, err := store.StoreDBTXForTest(s).Exec(ctx, `UPDATE files SET size = size + 1 WHERE id = $1`, file.ID); err != nil {
 		t.Fatalf("corrupt stored file size: %v", err)
 	}
 
@@ -182,7 +180,7 @@ func TestStickerSetTakedownInvalidDocumentRetainsHashAndBlocksReupload(t *testin
 
 	var isLive bool
 	var contentSHA256 []byte
-	if err := store.StorePool(s).QueryRow(ctx, `
+	if err := store.StoreDBTXForTest(s).QueryRow(ctx, `
 		SELECT s.is_live, i.content_sha256
 		FROM user_created_sticker_sets s
 		JOIN user_created_sticker_set_items i ON i.set_id = s.id
@@ -202,7 +200,6 @@ func TestStickerSetTakedownInvalidDocumentRetainsHashAndBlocksReupload(t *testin
 }
 
 func TestStickerSetAddBlocksReuploadedTakenDownContent(t *testing.T) {
-	pgtest.SkipSQLite(t, "uses SQLite PENDING query StickerFilesForOwner")
 	t.Parallel()
 	ctx := context.Background()
 	s := open(t)
@@ -238,7 +235,6 @@ func TestStickerSetAddBlocksReuploadedTakenDownContent(t *testing.T) {
 }
 
 func TestStickerSetTakedownOnlyFingerprintsActiveItems(t *testing.T) {
-	pgtest.SkipSQLite(t, "uses SQLite PENDING query StickerFilesForOwner")
 	t.Parallel()
 	ctx := context.Background()
 	s := open(t)
@@ -279,7 +275,6 @@ func TestStickerSetTakedownOnlyFingerprintsActiveItems(t *testing.T) {
 }
 
 func TestOwnerDeletedStickerContentIsNotTakedownBlockedOrRestorable(t *testing.T) {
-	pgtest.SkipSQLite(t, "uses SQLite PENDING query StickerFilesForOwner")
 	t.Parallel()
 	ctx := context.Background()
 	s := open(t)
@@ -311,7 +306,7 @@ func TestOwnerDeletedStickerContentIsNotTakedownBlockedOrRestorable(t *testing.T
 		t.Errorf("restore owner-deleted set = %v, want ErrStickerSetStateConflict", restoreErr)
 	}
 	var isLive bool
-	if err := store.StorePool(s).QueryRow(ctx, `SELECT is_live FROM user_created_sticker_sets WHERE id = $1`, deletedSet.ID).Scan(&isLive); err != nil {
+	if err := store.StoreDBTXForTest(s).QueryRow(ctx, `SELECT is_live FROM user_created_sticker_sets WHERE id = $1`, deletedSet.ID).Scan(&isLive); err != nil {
 		t.Fatalf("read owner-deleted set state: %v", err)
 	}
 	if isLive {
@@ -401,7 +396,7 @@ func TestStickerSetTakedownRevalidatesAfterBlobRead(t *testing.T) {
 	if err != nil {
 		t.Fatalf("create sticker set: %v", err)
 	}
-	if _, err := store.StorePool(s).Exec(ctx, `
+	if _, err := store.StoreDBTXForTest(s).Exec(ctx, `
 		UPDATE user_created_sticker_set_items
 		SET content_sha256 = NULL
 		WHERE set_id = $1 AND file_id = $2
@@ -427,7 +422,7 @@ func TestStickerSetTakedownRevalidatesAfterBlobRead(t *testing.T) {
 
 	mutationDone := make(chan error, 1)
 	go func() {
-		_, mutationErr := store.StorePool(s).Exec(ctx, `
+		_, mutationErr := store.StoreDBTXForTest(s).Exec(ctx, `
 			UPDATE user_created_sticker_sets SET item_count = 2 WHERE id = $1
 		`, set.ID)
 		mutationDone <- mutationErr
@@ -453,7 +448,7 @@ func TestStickerSetTakedownRevalidatesAfterBlobRead(t *testing.T) {
 
 	var isLive bool
 	var contentSHA256 []byte
-	if err := store.StorePool(s).QueryRow(ctx, `
+	if err := store.StoreDBTXForTest(s).QueryRow(ctx, `
 		SELECT s.is_live, i.content_sha256
 		FROM user_created_sticker_sets s
 		JOIN user_created_sticker_set_items i ON i.set_id = s.id
@@ -465,7 +460,7 @@ func TestStickerSetTakedownRevalidatesAfterBlobRead(t *testing.T) {
 		t.Fatalf("set after stale takedown is_live=%t content_sha256=%x, want live with no published fingerprint", isLive, contentSHA256)
 	}
 	var events int
-	if err := store.StorePool(s).QueryRow(ctx, `SELECT count(*) FROM admin_sticker_set_events WHERE set_id = $1`, set.ID).Scan(&events); err != nil {
+	if err := store.StoreDBTXForTest(s).QueryRow(ctx, `SELECT count(*) FROM admin_sticker_set_events WHERE set_id = $1`, set.ID).Scan(&events); err != nil {
 		t.Fatalf("count takedown audit events: %v", err)
 	}
 	if events != 0 {
@@ -474,6 +469,7 @@ func TestStickerSetTakedownRevalidatesAfterBlobRead(t *testing.T) {
 }
 
 func TestStickerSetCreatesShareInterlockWhileTakedownWaitsAndBlocksLaterDuplicate(t *testing.T) {
+	pgtest.SkipSQLite(t, "gates sticker set creation with a PostgreSQL trigger and advisory locks")
 	t.Parallel()
 	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
 	defer cancel()

@@ -305,7 +305,7 @@ func testSmokeAdminStickerTakedown(t *testing.T) {
 		t.Fatalf("seed user sticker set: %v", err)
 	}
 	stickerBytes := []byte("stored sticker bytes used for takedown checks")
-	stickerFile, err := f.store.AllocateAndCompleteFile(f.ctx, owner.ID, int64(len(stickerBytes)), "application/octet-stream", "sticker.tgs", 1<<30, []string{}, func(file store.File) error {
+	stickerFile, err := f.store.AllocateAndCompleteFile(f.ctx, owner.ID, int64(len(stickerBytes)), "application/octet-stream", "sticker.tgs", 1<<30, []string{}, nil, func(file store.File) error {
 		written, err := f.blobs.Put(f.ctx, blob.Key(file.ID), bytes.NewReader(stickerBytes))
 		if err != nil {
 			return err

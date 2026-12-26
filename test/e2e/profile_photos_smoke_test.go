@@ -211,6 +211,53 @@ func testSmokeProfilePhotoUpload(t *testing.T) {
 		t.Fatalf("users.getUsers photo = %T/%+v, want selected photo %d", updatedUserPhoto, updatedUserPhoto, first.ID)
 	}
 
+	// The chat list and the history name the owner with the same photo.
+	var listed, history []tg.UserClass
+	if err := viewer.call(f.ctx, func(ctx context.Context, client *tg.Client) error {
+		if _, err := client.MessagesSendMessage(ctx, &tg.MessagesSendMessageRequest{
+			Peer: peerUser(viewer.id, owner.id), Message: "hello", RandomID: 1062001,
+		}); err != nil {
+			return err
+		}
+		dialogs, err := client.MessagesGetDialogs(ctx, &tg.MessagesGetDialogsRequest{OffsetPeer: &tg.InputPeerEmpty{}, Limit: 10})
+		if err != nil {
+			return err
+		}
+		messages, err := client.MessagesGetHistory(ctx, &tg.MessagesGetHistoryRequest{Peer: peerUser(viewer.id, owner.id), Limit: 10})
+		if err != nil {
+			return err
+		}
+		listedPage, ok := dialogs.(interface{ GetUsers() []tg.UserClass })
+		if !ok {
+			return fmt.Errorf("messages.getDialogs = %T, want users", dialogs)
+		}
+		historyPage, ok := messages.(interface{ GetUsers() []tg.UserClass })
+		if !ok {
+			return fmt.Errorf("messages.getHistory = %T, want users", messages)
+		}
+		listed, history = listedPage.GetUsers(), historyPage.GetUsers()
+		return nil
+	}); err != nil {
+		t.Fatalf("read the chat with the owner: %v", err)
+	}
+	for name, answer := range map[string][]tg.UserClass{"chat list": listed, "history": history} {
+		var named int64
+		for _, class := range answer {
+			user, ok := class.(*tg.User)
+			if !ok || user.ID != owner.id {
+				continue
+			}
+			if photo, has := user.GetPhoto(); has {
+				if profile, ok := photo.(*tg.UserProfilePhoto); ok {
+					named = profile.PhotoID
+				}
+			}
+		}
+		if named != first.ID {
+			t.Errorf("%s owner photo = %d, want %d", name, named, first.ID)
+		}
+	}
+
 	if err := viewer.call(f.ctx, func(ctx context.Context, client *tg.Client) error {
 		_, err := client.UploadGetFile(ctx, &tg.UploadGetFileRequest{
 			Location: &tg.InputPeerPhotoFileLocation{Peer: peerUser(viewer.id, owner.id), PhotoID: second.ID, Big: true},

@@ -304,6 +304,48 @@ func (q *Queries) InsertUserPhoto(ctx context.Context, arg InsertUserPhotoParams
 	return i, err
 }
 
+const liveProfilePhotosForDeletion = `-- name: LiveProfilePhotosForDeletion :many
+WITH requested AS MATERIALIZED (
+    SELECT CAST(value AS INTEGER) AS file_id,
+           MIN(CAST(key AS INTEGER)) AS request_order
+    FROM json_each(?2)
+    GROUP BY CAST(value AS INTEGER)
+)
+SELECT up.file_id
+FROM requested
+JOIN user_photos AS up ON up.file_id = requested.file_id
+WHERE up.user_id = ?1
+ORDER BY requested.request_order;
+`
+
+type LiveProfilePhotosForDeletionParams struct {
+	UserID  int64
+	FileIds []int64
+}
+
+// LiveProfilePhotosForDeletion resolves only the caller's current gallery rows.
+// The profile-domain advisory lock held by the caller makes this read stable
+// against upload, selection and other deletion requests until commit.
+func (q *Queries) LiveProfilePhotosForDeletion(ctx context.Context, arg LiveProfilePhotosForDeletionParams) ([]int64, error) {
+	rows, err := q.db.QueryContext(ctx, liveProfilePhotosForDeletion, arg.UserID, arg.FileIds)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []int64
+	for rows.Next() {
+		var file_id int64
+		if err := rows.Scan(&file_id); err != nil {
+			return nil, err
+		}
+		items = append(items, file_id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const lockProfilePhotoState = `-- name: LockProfilePhotoState :one
 SELECT user_id, current_file_id, mutation_revision
 FROM profile_photo_state
@@ -498,6 +540,140 @@ func (q *Queries) ProfilePhotoDeleteOperation(ctx context.Context, arg ProfilePh
 	return column_1, err
 }
 
+const profilePhotosByOwner = `-- name: ProfilePhotosByOwner :many
+WITH visible AS MATERIALIZED (
+    SELECT f.id, f.uploader_id, f.access_hash, f.size, f.mime_type, f.file_name,
+           f.stored, f.date, f.subtype_rights, f.media_kind, f.width, f.height,
+           d.file_id AS derivative_file_id,
+           d.m_width, d.m_height, d.m_size, d.stripped
+    FROM user_photos AS up
+    JOIN users AS u ON u.id = up.user_id
+    JOIN files AS f ON f.id = up.file_id AND f.uploader_id = up.user_id
+    LEFT JOIN photo_derivatives AS d ON d.file_id = f.id
+    WHERE up.user_id = ?1
+      AND u.deleted_at IS NULL
+      AND f.stored = true
+      AND f.media_kind = 'photo'
+      AND NOT EXISTS (
+          SELECT 1 FROM blocked_users AS bu
+          WHERE bu.blocker_id = up.user_id
+            AND bu.blocked_id = ?2
+      )
+), page AS (
+    SELECT *
+    FROM visible
+    WHERE (?3 = -1 AND id = ?4)
+       OR (?3 >= 0 AND (?4 <= 0 OR id < ?4))
+    ORDER BY id DESC
+    LIMIT ?5
+    OFFSET MAX(?3, 0)
+), visible_count AS (
+    SELECT count(*) AS total FROM visible
+)
+SELECT COALESCE(page.id, 0) > 0 AS has_photo,
+       COALESCE(page.id, 0) AS id,
+       COALESCE(page.uploader_id, 0) AS uploader_id,
+       COALESCE(page.access_hash, 0) AS access_hash,
+       COALESCE(page.size, 0) AS size,
+       COALESCE(page.mime_type, '') AS mime_type,
+       COALESCE(page.file_name, '') AS file_name,
+       COALESCE(page.stored, false) AS stored,
+       COALESCE(page.date, 0) AS date,
+       page.subtype_rights,
+       COALESCE(page.media_kind, '') AS media_kind,
+       page.width, page.height,
+       page.derivative_file_id, page.m_width, page.m_height, page.m_size,
+       page.stripped, visible_count.total
+FROM visible_count
+LEFT JOIN page ON true
+ORDER BY page.id DESC;
+`
+
+type ProfilePhotosByOwnerParams struct {
+	OwnerID    int64
+	ViewerID   int64
+	PageOffset int64
+	MaxID      int64
+	PageLimit  int64
+}
+
+type ProfilePhotosByOwnerRow struct {
+	HasPhoto         bool
+	ID               int64
+	UploaderID       int64
+	AccessHash       int64
+	Size             int64
+	MimeType         string
+	FileName         string
+	Stored           bool
+	Date             pgtype.Timestamptz
+	SubtypeRights    []string
+	MediaKind        string
+	Width            *int32
+	Height           *int32
+	DerivativeFileID *int64
+	MWidth           *int32
+	MHeight          *int32
+	MSize            *int32
+	Stripped         []byte
+	Total            int64
+}
+
+// ProfilePhotosByOwner pages the owner's published gallery. A viewer who can
+// resolve the owner through a valid InputUser may list stored gallery entries
+// unless the owner blocked that viewer. This directed block edge matches the
+// download gate; the reverse edge does not hide the owner's photos.
+// offset=-1 is Telegram's file-reference refresh form: max_id names the exact
+// photo to return. Ordinary max_id pages use ids strictly below the cursor.
+// visible_count always returns one row, including when the page is empty, so an
+// out-of-range cursor still reports the visible gallery size. The left-join
+// sentinel has has_photo=false and carries no file identity.
+func (q *Queries) ProfilePhotosByOwner(ctx context.Context, arg ProfilePhotosByOwnerParams) ([]ProfilePhotosByOwnerRow, error) {
+	rows, err := q.db.QueryContext(ctx, profilePhotosByOwner,
+		arg.OwnerID,
+		arg.ViewerID,
+		arg.PageOffset,
+		arg.MaxID,
+		arg.PageLimit,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ProfilePhotosByOwnerRow
+	for rows.Next() {
+		var i ProfilePhotosByOwnerRow
+		if err := rows.Scan(
+			&i.HasPhoto,
+			&i.ID,
+			&i.UploaderID,
+			&i.AccessHash,
+			&i.Size,
+			&i.MimeType,
+			&i.FileName,
+			&i.Stored,
+			&i.Date,
+			&i.SubtypeRights,
+			&i.MediaKind,
+			&i.Width,
+			&i.Height,
+			&i.DerivativeFileID,
+			&i.MWidth,
+			&i.MHeight,
+			&i.MSize,
+			&i.Stripped,
+			&i.Total,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const profileUploadReceipt = `
 
 
@@ -562,6 +738,36 @@ func (q *Queries) ProfileUploadReceipt(ctx context.Context, arg ProfileUploadRec
 		&i.CreatedAt,
 		&i.UpdatedAt,
 	)
+	return i, err
+}
+
+const removeProfilePhotoStateEntries = `-- name: RemoveProfilePhotoStateEntries :one
+UPDATE profile_photo_state
+SET current_file_id = CASE
+        WHEN current_file_id IN (
+            SELECT CAST(requested.value AS INTEGER)
+            FROM json_each(?2) AS requested
+        ) THEN NULL
+        ELSE current_file_id
+    END,
+    mutation_revision = mutation_revision + json_array_length(?2)
+WHERE user_id = ?1
+RETURNING user_id, current_file_id, mutation_revision;
+`
+
+type RemoveProfilePhotoStateEntriesParams struct {
+	UserID  int64
+	FileIds []int64
+}
+
+// RemoveProfilePhotoStateEntries clears the current pointer only when it is in
+// this deletion set and advances the per-owner revision once per removed entry.
+// It runs after receipt locks and the state row lock, before gallery rows are
+// deleted so the composite RESTRICT foreign key stays satisfied.
+func (q *Queries) RemoveProfilePhotoStateEntries(ctx context.Context, arg RemoveProfilePhotoStateEntriesParams) (ProfilePhotoState, error) {
+	row := q.WriteQueryRowContext(ctx, removeProfilePhotoStateEntries, arg.UserID, arg.FileIds)
+	var i ProfilePhotoState
+	err := row.Scan(&i.UserID, &i.CurrentFileID, &i.MutationRevision)
 	return i, err
 }
 

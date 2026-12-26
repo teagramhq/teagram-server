@@ -17,7 +17,7 @@ type ChatHistorySnapshot struct {
 	Chat          Chat
 	Messages      []Message
 	Participants  []Participant
-	Users         map[int64]User
+	Users         map[int64]ViewerUser
 	EntitledUsers map[int64]bool
 }
 
@@ -39,7 +39,7 @@ func (s *Store) ChatHistoryForMemberSnapshot(ctx context.Context, viewerID, chat
 	for {
 		generation := s.userStatusGeneration()
 		snapshot := ChatHistorySnapshot{
-			Users:         map[int64]User{},
+			Users:         map[int64]ViewerUser{},
 			EntitledUsers: map[int64]bool{},
 		}
 		tx, err := s.beginTx(ctx, pgx.TxOptions{
@@ -108,7 +108,7 @@ func (s *Store) ChatHistoryForMemberSnapshot(ctx context.Context, viewerID, chat
 		}
 		slices.Sort(userIDs)
 
-		userRows, err := qtx.UsersByID(ctx, userIDs)
+		userRows, err := qtx.UsersByIDForViewer(ctx, db.UsersByIDForViewerParams{Ids: userIDs, ViewerID: viewerID})
 		if err != nil {
 			return ChatHistorySnapshot{}, fmt.Errorf("select chat history users: %w", err)
 		}
@@ -129,7 +129,7 @@ func (s *Store) ChatHistoryForMemberSnapshot(ctx context.Context, viewerID, chat
 			continue
 		}
 		for _, row := range userRows {
-			snapshot.Users[row.ID] = s.userFromDB(db.UserByIDRow(row), statusSnapshot)
+			snapshot.Users[row.ID] = s.viewerUserFromDB(row, statusSnapshot)
 		}
 		entitledRows, err := qtx.EntitledUserIDs(ctx, db.EntitledUserIDsParams{
 			ViewerID: viewerID,

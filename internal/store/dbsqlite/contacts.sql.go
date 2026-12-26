@@ -7,6 +7,8 @@ package dbsqlite
 
 import (
 	"context"
+
+	"github.com/jackc/pgx/v5/pgtype"
 )
 
 const contactExists = `-- name: ContactExists :one
@@ -65,6 +67,110 @@ func (q *Queries) ContactStates(ctx context.Context, arg ContactStatesParams) ([
 	for rows.Next() {
 		var i ContactStatesRow
 		if err := rows.Scan(&i.ContactID, &i.Mutual); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const contactsWithUsers = `-- name: ContactsWithUsers :many
+WITH owned_contacts AS MATERIALIZED (
+    SELECT contact_id
+    FROM user_contacts
+    WHERE owner_id = ?1
+),
+
+
+mutual_contacts AS MATERIALIZED (
+    SELECT reverse.owner_id AS contact_id
+    FROM owned_contacts AS owned
+    CROSS JOIN user_contacts AS reverse ON reverse.owner_id = owned.contact_id
+    WHERE reverse.contact_id = ?1
+),
+visible_photos AS MATERIALIZED (
+    SELECT s.user_id, s.current_file_id
+    FROM owned_contacts AS owned
+    CROSS JOIN profile_photo_state AS s ON s.user_id = owned.contact_id
+    CROSS JOIN users AS owner ON owner.id = s.user_id
+    CROSS JOIN user_photos AS up ON up.user_id = s.user_id AND up.file_id = s.current_file_id
+    CROSS JOIN files AS f ON f.id = up.file_id AND f.uploader_id = up.user_id
+    WHERE s.current_file_id IS NOT NULL
+      AND owner.deleted_at IS NULL
+      AND f.stored = true
+      AND f.media_kind = 'photo'
+      AND NOT EXISTS (
+          SELECT 1 FROM blocked_users AS bu
+          WHERE bu.blocker_id = up.user_id
+            AND bu.blocked_id = ?1
+      )
+)
+SELECT uc.contact_id,
+       mutual_contacts.contact_id IS NOT NULL AS mutual,
+       (SELECT COUNT(*) FROM owned_contacts) AS total,
+       u.first_name,
+       u.last_name,
+       u.is_online,
+       u.last_seen_at,
+       u.deleted_at,
+       un.handle AS username,
+       u.kind,
+       COALESCE(u.emoji_status_document_id, 0) AS emoji_status_document_id,
+       visible_photos.current_file_id AS photo_file_id
+FROM owned_contacts AS uc
+JOIN users AS u ON u.id = uc.contact_id
+LEFT JOIN mutual_contacts ON mutual_contacts.contact_id = uc.contact_id
+LEFT JOIN usernames AS un ON un.owner_type = 'user' AND un.owner_id = u.id
+LEFT JOIN visible_photos ON visible_photos.user_id = u.id;
+`
+
+type ContactsWithUsersRow struct {
+	ContactID             int64
+	Mutual                bool
+	Total                 int64
+	FirstName             string
+	LastName              string
+	IsOnline              bool
+	LastSeenAt            pgtype.Timestamptz
+	DeletedAt             pgtype.Timestamptz
+	Username              *string
+	Kind                  string
+	EmojiStatusDocumentID *int64
+	PhotoFileID           *int64
+}
+
+// Load the full contact page, user records, and visible current photos
+// together. The materialized contact list also feeds the result directly, so
+// the owner's edges are not scanned twice. Mutual state stays bounded to the
+// viewer's contact IDs; photos retain the live-owner, gallery, storage,
+// media-kind, and block checks. Store restores contact-ID order without sorting
+// the wide row.
+func (q *Queries) ContactsWithUsers(ctx context.Context, ownerID int64) ([]ContactsWithUsersRow, error) {
+	rows, err := q.db.QueryContext(ctx, contactsWithUsers, ownerID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ContactsWithUsersRow
+	for rows.Next() {
+		var i ContactsWithUsersRow
+		if err := rows.Scan(
+			&i.ContactID,
+			&i.Mutual,
+			&i.Total,
+			&i.FirstName,
+			&i.LastName,
+			&i.IsOnline,
+			&i.LastSeenAt,
+			&i.DeletedAt,
+			&i.Username,
+			&i.Kind,
+			&i.EmojiStatusDocumentID,
+			&i.PhotoFileID,
+		); err != nil {
 			return nil, err
 		}
 		items = append(items, i)

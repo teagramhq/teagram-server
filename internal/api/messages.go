@@ -854,10 +854,16 @@ func (h *handlers) handleGetHistory(r *mtproto.Request) (bin.Encoder, error) {
 	// own read path and its own reply type; store.History reads the caller's own
 	// message rows and has nothing to return for a channel peer.
 	if peerType == store.PeerTypeChannel {
-		if _, err = h.requireChannelMember(r.Ctx, toID, r.UserID); err != nil {
-			return nil, err
-		}
-		return h.channelHistory(r, toID, &req, limit)
+		return rereadOnce(func() (bin.Encoder, error) {
+			public, err := h.channelReadAccess(r.Ctx, toID, r.UserID)
+			if err != nil {
+				return nil, err
+			}
+			if public {
+				return h.publicChannelHistory(r, toID, &req, limit)
+			}
+			return h.channelHistory(r, toID, &req, limit)
+		})
 	}
 	if peerType == store.PeerTypeChat {
 		snapshot, serr := h.store.ChatHistoryForMemberSnapshot(r.Ctx, r.UserID, toID, req.OffsetID, req.OffsetDate, req.AddOffset, limit)
@@ -1040,6 +1046,9 @@ func renderMessagesReadUsers(ctx context.Context, snapshot store.MessagesReadSna
 			continue
 		}
 		users = append(users, h.userToTL(user, viewerID, id == viewerID, snapshot.Contacts[id], visibility[id]))
+	}
+	if err := h.attachUserListPhotos(ctx, viewerID, users); err != nil {
+		return nil, err
 	}
 	return users, nil
 }
@@ -1292,6 +1301,10 @@ func (h *handlers) handleEditMessageAfterReplyOnConn(c *mtproto.Conn, r *mtproto
 			h.clearSenderAfterStoreFailure(attempt, r, err)
 		}
 		return nil, nil, nil, errInputRequestInvalid
+	}
+	// Only a basic-group edit is restricted, so there is no sender state to clear.
+	if errors.Is(err, store.ErrChatWriteForbidden) {
+		return nil, nil, nil, errChatWriteForbidden
 	}
 	if err != nil {
 		if peerType == store.PeerTypeUser {
@@ -1764,12 +1777,17 @@ func (h *handlers) handleForwardMessagesAfterReplyOnConn(c *mtproto.Conn, r *mtp
 		if m.StickerDocumentID != nil {
 			stickerDocumentID = *m.StickerDocumentID
 		}
+		groupedID := int64(0)
+		if m.GroupedID != nil {
+			groupedID = *m.GroupedID
+		}
 		sources = append(sources, store.ForwardSource{
 			FromID:            m.FromID,
 			Date:              m.Date,
 			Text:              m.Text,
 			FileID:            m.FileID,
 			StickerDocumentID: stickerDocumentID,
+			GroupedID:         groupedID,
 		})
 	}
 

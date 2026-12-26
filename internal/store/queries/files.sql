@@ -1,6 +1,6 @@
 -- name: InsertFile :one
-INSERT INTO files (uploader_id, access_hash, size, mime_type, file_name, subtype_rights)
-VALUES ($1, $2, $3, $4, $5, $6)
+INSERT INTO files (uploader_id, access_hash, size, mime_type, file_name, subtype_rights, document_attributes)
+VALUES ($1, $2, $3, $4, $5, $6, $7)
 RETURNING *;
 
 -- name: MarkFileStored :execrows
@@ -203,6 +203,15 @@ WHERE f.id = $1 AND f.access_hash = $2 AND f.stored = true
                     AND (cm.expires_at IS NULL OR cm.expires_at > statement_timestamp())
                     AND (cp.banned_until IS NULL OR cp.banned_until <= now())
               )
+              OR EXISTS (
+                  SELECT 1 FROM channel_messages cm
+                  JOIN channel_public_readers reader
+                    ON reader.channel_id = cm.channel_id AND reader.user_id = $3
+                  WHERE cm.file_id = f.id
+                    AND cm.action_type = 0
+                    AND cm.deleted = false
+                    AND (cm.expires_at IS NULL OR cm.expires_at > statement_timestamp())
+              )
           )
       )
   );
@@ -302,6 +311,16 @@ SELECT file_id, m_width, m_height, m_size, stripped
 FROM photo_derivatives
 WHERE file_id = ANY(sqlc.arg(ids)::bigint[]);
 
+-- DocumentPreviewChunk reads one slice of a document's preview. It carries no
+-- entitlement predicate on purpose: the caller runs FileForDownload for the
+-- same request first, so a preview is readable exactly when its document is,
+-- including the sticker-set rules.
+-- name: DocumentPreviewChunk :one
+SELECT substring(m_bytes FROM sqlc.arg(byte_offset)::integer + 1 FOR sqlc.arg(lim)::integer)::bytea AS bytes
+FROM photo_derivatives
+WHERE file_id = sqlc.arg(file_id)::bigint
+  AND m_size IS NOT NULL;
+
 -- CurrentChatPhotoForDownload is the live basic-group photo entitlement for
 -- InputPhotoFileLocation, which carries the file id and access hash but no peer.
 -- Membership and current selection are checked in this one statement so the
@@ -387,6 +406,15 @@ WHERE f.id = sqlc.arg(id)
             AND (cp.banned_until IS NULL OR cp.banned_until <= now())
       )
       OR EXISTS (
+          SELECT 1 FROM channel_messages cm
+          JOIN channel_public_readers reader
+            ON reader.channel_id = cm.channel_id AND reader.user_id = sqlc.arg(owner_id)::bigint
+          WHERE cm.file_id = f.id
+            AND cm.action_type = 0
+            AND cm.deleted = false
+            AND (cm.expires_at IS NULL OR cm.expires_at > statement_timestamp())
+      )
+      OR EXISTS (
           SELECT 1 FROM chats c
           JOIN chat_participants cp ON cp.chat_id = c.id AND cp.user_id = sqlc.arg(owner_id)::bigint
           WHERE c.current_photo_file_id = f.id
@@ -433,6 +461,15 @@ WHERE f.id = sqlc.arg(id)
             AND cm.local_id > cp.available_min_id
             AND (cm.expires_at IS NULL OR cm.expires_at > statement_timestamp())
             AND (cp.banned_until IS NULL OR cp.banned_until <= now())
+      )
+      OR EXISTS (
+          SELECT 1 FROM channel_messages cm
+          JOIN channel_public_readers reader
+            ON reader.channel_id = cm.channel_id AND reader.user_id = sqlc.arg(owner_id)::bigint
+          WHERE cm.file_id = f.id
+            AND cm.action_type = 0
+            AND cm.deleted = false
+            AND (cm.expires_at IS NULL OR cm.expires_at > statement_timestamp())
       )
       OR EXISTS (
           SELECT 1 FROM chats c

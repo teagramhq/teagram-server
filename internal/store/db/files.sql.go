@@ -70,7 +70,7 @@ func (q *Queries) ClearDeletedChannelFileRefs(ctx context.Context, fileID *int64
 }
 
 const currentChannelPeerPhotoForDownload = `-- name: CurrentChannelPeerPhotoForDownload :one
-SELECT f.id, f.uploader_id, f.access_hash, f.size, f.mime_type, f.file_name, f.stored, f.date, f.subtype_rights, f.media_kind, f.width, f.height, f.content_sha256
+SELECT f.id, f.uploader_id, f.access_hash, f.size, f.mime_type, f.file_name, f.stored, f.date, f.subtype_rights, f.media_kind, f.width, f.height, f.content_sha256, f.document_attributes
 FROM channels c
 JOIN channel_participants cp ON cp.channel_id = c.id AND cp.user_id = $1::bigint
 JOIN users AS viewer ON viewer.id = cp.user_id AND viewer.deleted_at IS NULL
@@ -106,12 +106,13 @@ func (q *Queries) CurrentChannelPeerPhotoForDownload(ctx context.Context, arg Cu
 		&i.Width,
 		&i.Height,
 		&i.ContentSha256,
+		&i.DocumentAttributes,
 	)
 	return i, err
 }
 
 const currentChannelPhotoForDownload = `-- name: CurrentChannelPhotoForDownload :one
-SELECT f.id, f.uploader_id, f.access_hash, f.size, f.mime_type, f.file_name, f.stored, f.date, f.subtype_rights, f.media_kind, f.width, f.height, f.content_sha256
+SELECT f.id, f.uploader_id, f.access_hash, f.size, f.mime_type, f.file_name, f.stored, f.date, f.subtype_rights, f.media_kind, f.width, f.height, f.content_sha256, f.document_attributes
 FROM channels c
 JOIN channel_participants cp ON cp.channel_id = c.id AND cp.user_id = $1::bigint
 JOIN users AS viewer ON viewer.id = cp.user_id AND viewer.deleted_at IS NULL
@@ -150,12 +151,13 @@ func (q *Queries) CurrentChannelPhotoForDownload(ctx context.Context, arg Curren
 		&i.Width,
 		&i.Height,
 		&i.ContentSha256,
+		&i.DocumentAttributes,
 	)
 	return i, err
 }
 
 const currentChatPeerPhotoForDownload = `-- name: CurrentChatPeerPhotoForDownload :one
-SELECT f.id, f.uploader_id, f.access_hash, f.size, f.mime_type, f.file_name, f.stored, f.date, f.subtype_rights, f.media_kind, f.width, f.height, f.content_sha256
+SELECT f.id, f.uploader_id, f.access_hash, f.size, f.mime_type, f.file_name, f.stored, f.date, f.subtype_rights, f.media_kind, f.width, f.height, f.content_sha256, f.document_attributes
 FROM chats c
 JOIN chat_participants cp ON cp.chat_id = c.id AND cp.user_id = $1::bigint
 JOIN files f ON f.id = c.current_photo_file_id AND f.uploader_id = c.current_photo_uploader_id
@@ -191,12 +193,13 @@ func (q *Queries) CurrentChatPeerPhotoForDownload(ctx context.Context, arg Curre
 		&i.Width,
 		&i.Height,
 		&i.ContentSha256,
+		&i.DocumentAttributes,
 	)
 	return i, err
 }
 
 const currentChatPhotoForDownload = `-- name: CurrentChatPhotoForDownload :one
-SELECT f.id, f.uploader_id, f.access_hash, f.size, f.mime_type, f.file_name, f.stored, f.date, f.subtype_rights, f.media_kind, f.width, f.height, f.content_sha256
+SELECT f.id, f.uploader_id, f.access_hash, f.size, f.mime_type, f.file_name, f.stored, f.date, f.subtype_rights, f.media_kind, f.width, f.height, f.content_sha256, f.document_attributes
 FROM chats c
 JOIN chat_participants cp ON cp.chat_id = c.id AND cp.user_id = $1::bigint
 JOIN files f ON f.id = c.current_photo_file_id AND f.uploader_id = c.current_photo_uploader_id
@@ -233,6 +236,7 @@ func (q *Queries) CurrentChatPhotoForDownload(ctx context.Context, arg CurrentCh
 		&i.Width,
 		&i.Height,
 		&i.ContentSha256,
+		&i.DocumentAttributes,
 	)
 	return i, err
 }
@@ -383,6 +387,30 @@ func (q *Queries) DeleteUnreferencedFile(ctx context.Context, arg DeleteUnrefere
 	return result.RowsAffected(), nil
 }
 
+const documentPreviewChunk = `-- name: DocumentPreviewChunk :one
+SELECT substring(m_bytes FROM $1::integer + 1 FOR $2::integer)::bytea AS bytes
+FROM photo_derivatives
+WHERE file_id = $3::bigint
+  AND m_size IS NOT NULL
+`
+
+type DocumentPreviewChunkParams struct {
+	ByteOffset int32
+	Lim        int32
+	FileID     int64
+}
+
+// DocumentPreviewChunk reads one slice of a document's preview. It carries no
+// entitlement predicate on purpose: the caller runs FileForDownload for the
+// same request first, so a preview is readable exactly when its document is,
+// including the sticker-set rules.
+func (q *Queries) DocumentPreviewChunk(ctx context.Context, arg DocumentPreviewChunkParams) ([]byte, error) {
+	row := q.db.QueryRow(ctx, documentPreviewChunk, arg.ByteOffset, arg.Lim, arg.FileID)
+	var bytes []byte
+	err := row.Scan(&bytes)
+	return bytes, err
+}
+
 const existingFileIDs = `-- name: ExistingFileIDs :many
 SELECT id FROM files WHERE id = ANY($1::bigint[])
 `
@@ -444,7 +472,7 @@ WITH visible_poll_channels AS MATERIALIZED (
     WHERE cp.user_id = $3
       AND (cp.banned_until IS NULL OR cp.banned_until <= now())
 )
-SELECT f.id, f.uploader_id, f.access_hash, f.size, f.mime_type, f.file_name, f.stored, f.date, f.subtype_rights, f.media_kind, f.width, f.height, f.content_sha256 FROM files f
+SELECT f.id, f.uploader_id, f.access_hash, f.size, f.mime_type, f.file_name, f.stored, f.date, f.subtype_rights, f.media_kind, f.width, f.height, f.content_sha256, f.document_attributes FROM files f
 WHERE f.id = $1 AND f.access_hash = $2 AND f.stored = true
   AND (
       EXISTS (
@@ -573,6 +601,15 @@ WHERE f.id = $1 AND f.access_hash = $2 AND f.stored = true
                     AND (cm.expires_at IS NULL OR cm.expires_at > statement_timestamp())
                     AND (cp.banned_until IS NULL OR cp.banned_until <= now())
               )
+              OR EXISTS (
+                  SELECT 1 FROM channel_messages cm
+                  JOIN channel_public_readers reader
+                    ON reader.channel_id = cm.channel_id AND reader.user_id = $3
+                  WHERE cm.file_id = f.id
+                    AND cm.action_type = 0
+                    AND cm.deleted = false
+                    AND (cm.expires_at IS NULL OR cm.expires_at > statement_timestamp())
+              )
           )
       )
   )
@@ -631,6 +668,7 @@ func (q *Queries) FileForDownload(ctx context.Context, arg FileForDownloadParams
 		&i.Width,
 		&i.Height,
 		&i.ContentSha256,
+		&i.DocumentAttributes,
 	)
 	return i, err
 }
@@ -684,7 +722,7 @@ func (q *Queries) FileUploadGrantCount(ctx context.Context, arg FileUploadGrantC
 }
 
 const filesByIDs = `-- name: FilesByIDs :many
-SELECT id, uploader_id, access_hash, size, mime_type, file_name, stored, date, subtype_rights, media_kind, width, height, content_sha256 FROM files WHERE id = ANY($1::bigint[]) AND stored = true
+SELECT id, uploader_id, access_hash, size, mime_type, file_name, stored, date, subtype_rights, media_kind, width, height, content_sha256, document_attributes FROM files WHERE id = ANY($1::bigint[]) AND stored = true
 `
 
 func (q *Queries) FilesByIDs(ctx context.Context, ids []int64) ([]File, error) {
@@ -710,6 +748,7 @@ func (q *Queries) FilesByIDs(ctx context.Context, ids []int64) ([]File, error) {
 			&i.Width,
 			&i.Height,
 			&i.ContentSha256,
+			&i.DocumentAttributes,
 		); err != nil {
 			return nil, err
 		}
@@ -772,18 +811,19 @@ func (q *Queries) FreshPhotoFileForAttach(ctx context.Context, arg FreshPhotoFil
 }
 
 const insertFile = `-- name: InsertFile :one
-INSERT INTO files (uploader_id, access_hash, size, mime_type, file_name, subtype_rights)
-VALUES ($1, $2, $3, $4, $5, $6)
-RETURNING id, uploader_id, access_hash, size, mime_type, file_name, stored, date, subtype_rights, media_kind, width, height, content_sha256
+INSERT INTO files (uploader_id, access_hash, size, mime_type, file_name, subtype_rights, document_attributes)
+VALUES ($1, $2, $3, $4, $5, $6, $7)
+RETURNING id, uploader_id, access_hash, size, mime_type, file_name, stored, date, subtype_rights, media_kind, width, height, content_sha256, document_attributes
 `
 
 type InsertFileParams struct {
-	UploaderID    int64
-	AccessHash    int64
-	Size          int64
-	MimeType      string
-	FileName      string
-	SubtypeRights []string
+	UploaderID         int64
+	AccessHash         int64
+	Size               int64
+	MimeType           string
+	FileName           string
+	SubtypeRights      []string
+	DocumentAttributes []byte
 }
 
 func (q *Queries) InsertFile(ctx context.Context, arg InsertFileParams) (File, error) {
@@ -794,6 +834,7 @@ func (q *Queries) InsertFile(ctx context.Context, arg InsertFileParams) (File, e
 		arg.MimeType,
 		arg.FileName,
 		arg.SubtypeRights,
+		arg.DocumentAttributes,
 	)
 	var i File
 	err := row.Scan(
@@ -810,6 +851,7 @@ func (q *Queries) InsertFile(ctx context.Context, arg InsertFileParams) (File, e
 		&i.Width,
 		&i.Height,
 		&i.ContentSha256,
+		&i.DocumentAttributes,
 	)
 	return i, err
 }
@@ -1205,6 +1247,15 @@ WHERE f.id = $3
             AND (cp.banned_until IS NULL OR cp.banned_until <= now())
       )
       OR EXISTS (
+          SELECT 1 FROM channel_messages cm
+          JOIN channel_public_readers reader
+            ON reader.channel_id = cm.channel_id AND reader.user_id = $5::bigint
+          WHERE cm.file_id = f.id
+            AND cm.action_type = 0
+            AND cm.deleted = false
+            AND (cm.expires_at IS NULL OR cm.expires_at > statement_timestamp())
+      )
+      OR EXISTS (
           SELECT 1 FROM chats c
           JOIN chat_participants cp ON cp.chat_id = c.id AND cp.user_id = $5::bigint
           WHERE c.current_photo_file_id = f.id
@@ -1272,6 +1323,15 @@ WHERE f.id = $1
             AND cm.local_id > cp.available_min_id
             AND (cm.expires_at IS NULL OR cm.expires_at > statement_timestamp())
             AND (cp.banned_until IS NULL OR cp.banned_until <= now())
+      )
+      OR EXISTS (
+          SELECT 1 FROM channel_messages cm
+          JOIN channel_public_readers reader
+            ON reader.channel_id = cm.channel_id AND reader.user_id = $3::bigint
+          WHERE cm.file_id = f.id
+            AND cm.action_type = 0
+            AND cm.deleted = false
+            AND (cm.expires_at IS NULL OR cm.expires_at > statement_timestamp())
       )
       OR EXISTS (
           SELECT 1 FROM chats c

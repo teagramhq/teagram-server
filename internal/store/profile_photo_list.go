@@ -37,20 +37,8 @@ func (s *Store) ProfilePhotosForOwner(ctx context.Context, ownerID, viewerID int
 }
 
 func profilePhotoFileFromRow(row db.ProfilePhotosByOwnerRow) File {
-	file := fileFromRow(db.File{
-		ID:            row.ID,
-		UploaderID:    row.UploaderID,
-		AccessHash:    row.AccessHash,
-		Size:          row.Size,
-		MimeType:      row.MimeType,
-		FileName:      row.FileName,
-		Stored:        row.Stored,
-		Date:          row.Date,
-		SubtypeRights: row.SubtypeRights,
-		MediaKind:     row.MediaKind,
-		Width:         row.Width,
-		Height:        row.Height,
-	})
+	file := fileFromColumns(row.ID, row.UploaderID, row.AccessHash, row.Size, row.MimeType, row.FileName,
+		row.MediaKind, row.Width, row.Height, row.SubtypeRights, row.Stored, row.Date, nil)
 	if row.DerivativeFileID != nil {
 		file.PhotoDerivatives = photoDerivativesFromRow(row.MWidth, row.MHeight, row.MSize, row.Stripped)
 	}

@@ -2088,6 +2088,30 @@ func (q *Queries) IsChannelMember(ctx context.Context, arg IsChannelMemberParams
 	return exists, err
 }
 
+const isPublicChannelReader = `-- name: IsPublicChannelReader :one
+SELECT CAST(EXISTS (
+    SELECT 1 FROM channel_public_readers
+    WHERE channel_id = CAST(?1 AS INTEGER) AND user_id = CAST(?2 AS INTEGER)
+) AS INTEGER) AS may_read;
+
+
+
+`
+
+type IsPublicChannelReaderParams struct {
+	ChannelID int64
+	UserID    int64
+}
+
+// IsPublicChannelReader reports whether this account may read the channel
+// without having joined it.
+func (q *Queries) IsPublicChannelReader(ctx context.Context, arg IsPublicChannelReaderParams) (bool, error) {
+	row := q.db.QueryRowContext(ctx, isPublicChannelReader, arg.ChannelID, arg.UserID)
+	var may_read bool
+	err := row.Scan(&may_read)
+	return may_read, err
+}
+
 const lockChannel = `-- name: LockChannel :one
 SELECT * FROM channels WHERE id = ?1;
 
@@ -2193,6 +2217,36 @@ func (q *Queries) NextChannelDeletionJob(ctx context.Context) (NextChannelDeleti
 	row := q.db.QueryRowContext(ctx, nextChannelDeletionJob)
 	var i NextChannelDeletionJobRow
 	err := row.Scan(&i.ChannelID, &i.PostCursor)
+	return i, err
+}
+
+const publicChannelForReader = `-- name: PublicChannelForReader :one
+SELECT state.pts, counts.participant_count
+FROM channel_public_readers reader
+JOIN channel_state state ON state.channel_id = reader.channel_id
+JOIN channel_participant_counts counts ON counts.channel_id = reader.channel_id
+WHERE reader.channel_id = CAST(?1 AS INTEGER) AND reader.user_id = CAST(?2 AS INTEGER);
+
+
+
+`
+
+type PublicChannelForReaderParams struct {
+	ChannelID int64
+	UserID    int64
+}
+
+type PublicChannelForReaderRow struct {
+	Pts              int64
+	ParticipantCount int64
+}
+
+// PublicChannelForReader opens a non-member read: no row means the account may
+// not read the channel. The pts and participant count come with that decision.
+func (q *Queries) PublicChannelForReader(ctx context.Context, arg PublicChannelForReaderParams) (PublicChannelForReaderRow, error) {
+	row := q.db.QueryRowContext(ctx, publicChannelForReader, arg.ChannelID, arg.UserID)
+	var i PublicChannelForReaderRow
+	err := row.Scan(&i.Pts, &i.ParticipantCount)
 	return i, err
 }
 

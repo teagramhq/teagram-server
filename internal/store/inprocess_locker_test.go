@@ -338,7 +338,7 @@ func TestSQLiteFreshUploadAllocationClaimsBeforeWriterAdmission(t *testing.T) {
 	}
 
 	assemblyErr := errors.New("stop after allocation")
-	if _, err := store.allocateAndCompleteFile(ctx, owner.ID, 10, "text/plain", "message.txt", 1<<30, nil, false,
+	if _, err := store.allocateAndCompleteFile(ctx, owner.ID, 10, "text/plain", "message.txt", 1<<30, nil, nil, false,
 		func(File) (PhotoAssembly, error) { return PhotoAssembly{}, assemblyErr }, nil, 0); !errors.Is(err, assemblyErr) {
 		t.Fatalf("stop message file assembly: %v", err)
 	}

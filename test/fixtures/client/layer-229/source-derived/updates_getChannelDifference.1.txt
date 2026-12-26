@@ -1,0 +1,11 @@
+# source: teagram-web 1c6fcb83 src/lib/appManagers/apiUpdatesManager.ts, getChannelDifference
+body: { updates.getChannelDifference#3173d78
+  flags: 0 [INT],
+  channel: { inputChannel#f35aec28
+    channel_id: <N> [LONG],
+    access_hash: <N> [LONG],
+  },
+  filter: { channelMessagesFilterEmpty#94d42ee7 },
+  pts: <N> [INT],
+  limit: 1000 [INT],
+},

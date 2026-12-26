@@ -167,7 +167,8 @@ func (s *Store) PasswordForAuthenticationByUser(ctx context.Context, userID int6
 
 // InsertPasswordIfAbsent stores p only when the user has no 2FA password. The
 // verifier is encrypted before storage. inserted is false when another request
-// already established the password.
+// already established the password. It returns ErrUserDeleted for an erased
+// account.
 func (s *Store) InsertPasswordIfAbsent(ctx context.Context, p UserPassword) (inserted bool, err error) {
 	enc, err := s.cipher.Seal(p.Verifier)
 	if err != nil {
@@ -178,14 +179,18 @@ func (s *Store) InsertPasswordIfAbsent(ctx context.Context, p UserPassword) (ins
 		e := p.RecoveryEmail
 		email = &e
 	}
-	rows, err := s.q.InsertPasswordIfAbsent(ctx, db.InsertPasswordIfAbsentParams{
-		UserID:        p.UserID,
-		Salt1:         p.Salt1,
-		Salt2:         p.Salt2,
-		Verifier:      enc,
-		Hint:          p.Hint,
-		RecoveryEmail: email,
-		HasRecovery:   p.HasRecovery,
+	var rows int64
+	err = s.whileUserLive(ctx, p.UserID, func(q Querier) (err error) {
+		rows, err = q.InsertPasswordIfAbsent(ctx, db.InsertPasswordIfAbsentParams{
+			UserID:        p.UserID,
+			Salt1:         p.Salt1,
+			Salt2:         p.Salt2,
+			Verifier:      enc,
+			Hint:          p.Hint,
+			RecoveryEmail: email,
+			HasRecovery:   p.HasRecovery,
+		})
+		return err
 	})
 	if err != nil {
 		return false, fmt.Errorf("insert password if absent: %w", err)
@@ -196,6 +201,7 @@ func (s *Store) InsertPasswordIfAbsent(ctx context.Context, p UserPassword) (ins
 // UpsertPassword inserts or replaces the 2FA password for p.UserID. The verifier
 // is encrypted before storage. Callers must establish permission to create or
 // replace the password before using it; first setup uses InsertPasswordIfAbsent.
+// It returns ErrUserDeleted for an erased account.
 func (s *Store) UpsertPassword(ctx context.Context, p UserPassword) error {
 	enc, err := s.cipher.Seal(p.Verifier)
 	if err != nil {
@@ -206,14 +212,16 @@ func (s *Store) UpsertPassword(ctx context.Context, p UserPassword) error {
 		e := p.RecoveryEmail
 		email = &e
 	}
-	err = s.q.UpsertPassword(ctx, db.UpsertPasswordParams{
-		UserID:        p.UserID,
-		Salt1:         p.Salt1,
-		Salt2:         p.Salt2,
-		Verifier:      enc,
-		Hint:          p.Hint,
-		RecoveryEmail: email,
-		HasRecovery:   p.HasRecovery,
+	err = s.whileUserLive(ctx, p.UserID, func(q Querier) error {
+		return q.UpsertPassword(ctx, db.UpsertPasswordParams{
+			UserID:        p.UserID,
+			Salt1:         p.Salt1,
+			Salt2:         p.Salt2,
+			Verifier:      enc,
+			Hint:          p.Hint,
+			RecoveryEmail: email,
+			HasRecovery:   p.HasRecovery,
+		})
 	})
 	if err != nil {
 		return fmt.Errorf("upsert password: %w", err)

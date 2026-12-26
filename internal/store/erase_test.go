@@ -109,11 +109,9 @@ func TestErasureSweepErasesUnreferencedFile(t *testing.T) {
 }
 
 func TestErasureRetainsStickerSetFileAfterSetIsNotLive(t *testing.T) {
-	pgtest.SkipSQLite(t, "uses PostgreSQL erasure race fixtures, raw reference writers, or unported queries")
 	t.Parallel()
 	ctx := context.Background()
-	dsn := pgtest.DSN(t)
-	s := openStore(t, dsn)
+	s := open(t)
 	owner := mustUser(t, s, "+15559200021")
 	file := storedFileWithBytes(t, s, owner.ID)
 	_, fingerprint, err := s.ReadStickerFileForSetWithFingerprint(ctx, file)
@@ -129,15 +127,7 @@ func TestErasureRetainsStickerSetFileAfterSetIsNotLive(t *testing.T) {
 	if err != nil {
 		t.Fatalf("create sticker set: %v", err)
 	}
-	conn, err := pgx.Connect(ctx, dsn)
-	if err != nil {
-		t.Fatalf("connect set fixture: %v", err)
-	}
-	t.Cleanup(func() {
-		if err := conn.Close(ctx); err != nil {
-			t.Errorf("close set fixture: %v", err)
-		}
-	})
+	conn := store.StoreDBTXForTest(s)
 	var storedDigest []byte
 	if err := conn.QueryRow(ctx, `SELECT content_sha256 FROM user_created_sticker_set_items WHERE set_id = $1 AND file_id = $2`, set.ID, file.ID).Scan(&storedDigest); err != nil {
 		t.Fatalf("read sticker content fingerprint: %v", err)

@@ -142,6 +142,7 @@ func (q *Queries) SavedGIFs(ctx context.Context, arg SavedGIFsParams) ([]File, e
 			&i.Width,
 			&i.Height,
 			&i.ContentSha256,
+			&i.DocumentAttributes,
 		); err != nil {
 			return nil, err
 		}

@@ -961,7 +961,8 @@ func (s *Store) SearchFilteredMessages(
 // or not an outgoing message the caller authored, or either account is deleted.
 //
 // A chat edit updates the copies of live members and returns the chat id.
-// The caller must still be a live member of that chat.
+// The caller must still be a live member of that chat, and ErrChatWriteForbidden
+// refuses a member whom the chat's default restrictions stop from sending it.
 func (s *Store) EditMessage(ctx context.Context, ownerID, localID int64, text string) (int64, int, error) {
 	return s.EditMessageWithEntities(ctx, ownerID, localID, text, nil)
 }
@@ -990,7 +991,7 @@ func (s *Store) EditMessageWithEntities(ctx context.Context, ownerID, localID in
 	}
 	peerID = pre.PeerID
 	if PeerType(pre.PeerType) == PeerTypeChat {
-		if newPts, err = editChatMessage(ctx, tx, qtx, pre, text, entityData, entities); err != nil {
+		if newPts, err = s.editChatMessage(ctx, tx, qtx, pre, text, entityData, entities); err != nil {
 			return 0, 0, err
 		}
 		if err = tx.Commit(ctx); err != nil {
@@ -1029,7 +1030,7 @@ func (s *Store) EditMessageWithEntities(ctx context.Context, ownerID, localID in
 	if mirrored {
 		refs = append(refs, messageCopyRef{ownerID: peerID, localID: msg.PeerLocalID})
 	}
-	if err = lockMessageCopiesForSearchPostings(ctx, qtx, refs); err != nil {
+	if err = s.lockMessageCopiesForSearchPostings(ctx, qtx, refs); err != nil {
 		return 0, 0, err
 	}
 	if err = qtx.SetEditedTextWithEntities(ctx, db.SetEditedTextWithEntitiesParams{OwnerID: ownerID, LocalID: localID, Message: text, Entities: entityData}); err != nil {
@@ -1163,7 +1164,12 @@ type messageDeleteDialog struct {
 // set in the helper's stable bucket order. The initializer uses the same
 // message-row-before-bucket order for each chunk, so a writer never holds a
 // bucket while waiting for a row the initializer has locked.
-func lockMessageCopiesForSearchPostings(ctx context.Context, qtx Querier, refs []messageCopyRef) error {
+func (s *Store) lockMessageCopiesForSearchPostings(ctx context.Context, qtx Querier, refs []messageCopyRef) error {
+	// SQLite has one writer and no row or bucket locks, and its ID pairing
+	// scans one array per element of the other.
+	if s.isSQLite() {
+		return nil
+	}
 	if len(refs) == 0 {
 		return nil
 	}
@@ -1246,8 +1252,8 @@ func lockMessageSearchPostingBucketsForOwners(ctx context.Context, qtx Querier, 
 }
 
 // lockPollsForDeletedMessageCopies locks every canonical poll referenced by
-// the message rows a delete batch will update. The IDs are sorted before taking
-// row locks so concurrent batches with different message orders share one lock
+// the message rows a delete batch will update. One query locks them in id order
+// so concurrent batches with different message orders share one lock
 // order, and callers must already hold the complete owner-lock set.
 func (s *Store) lockPollsForDeletedMessageCopies(ctx context.Context, qtx Querier, refs []messageCopyRef) error {
 	if len(refs) == 0 {
@@ -1276,16 +1282,14 @@ func (s *Store) lockPollsForDeletedMessageCopies(ctx context.Context, qtx Querie
 		}
 		pollIDs = append(pollIDs, ids...)
 	}
+	if len(pollIDs) == 0 {
+		return nil
+	}
 	slices.Sort(pollIDs)
-	pollIDs = slices.Compact(pollIDs)
-	for _, pollID := range pollIDs {
-		if _, err := qtx.PollByIDForUpdate(ctx, pollID); errors.Is(err, pgx.ErrNoRows) {
-			// A concurrent final-copy cleanup may have removed the poll after the
-			// reference query. The corresponding trigger then has no row to lock.
-			continue
-		} else if err != nil {
-			return fmt.Errorf("lock poll %d for delete batch: %w", pollID, err)
-		}
+	// A poll a concurrent final-copy cleanup removed after the reference query
+	// returns no row, and the corresponding trigger then has none to lock.
+	if _, err := qtx.PollsByIDsForUpdate(ctx, slices.Compact(pollIDs)); err != nil {
+		return fmt.Errorf("lock polls for delete batch: %w", err)
 	}
 	return nil
 }
@@ -1302,7 +1306,7 @@ func (s *Store) lockPollsForDeletedMessageCopies(ctx context.Context, qtx Querie
 // as the chats row lock here. Leaving the chats row out is what lets
 // DeleteMessages accept a batch spanning several chats without breaking the
 // one-chats-row-per-transaction rule.
-func editChatMessage(ctx context.Context, tx Tx, qtx Querier, pre db.Message, text, entityData string, entities []PollDescriptionEntity) (int, error) {
+func (s *Store) editChatMessage(ctx context.Context, tx Tx, qtx Querier, pre db.Message, text, entityData string, entities []PollDescriptionEntity) (int, error) {
 	copies, err := chatCopies(ctx, qtx, pre)
 	if err != nil {
 		return 0, err
@@ -1349,7 +1353,12 @@ func editChatMessage(ctx context.Context, tx Tx, qtx Querier, pre db.Message, te
 			refs = append(refs, messageCopyRef{ownerID: c.OwnerID, localID: c.LocalID})
 		}
 	}
-	if err = lockMessageCopiesForSearchPostings(ctx, qtx, refs); err != nil {
+	if err = s.lockMessageCopiesForSearchPostings(ctx, qtx, refs); err != nil {
+		return 0, err
+	}
+	// Read after every lock this edit takes, so an edit that had to wait follows
+	// the restrictions saved in the meantime.
+	if err = checkChatEditRestriction(ctx, qtx, msg); err != nil {
 		return 0, err
 	}
 
@@ -1484,7 +1493,7 @@ func (s *Store) DeleteHistoryBatch(
 	if err = s.lockPollsForDeletedMessageCopies(ctx, qtx, pollRefs); err != nil {
 		return DeleteHistoryResult{}, err
 	}
-	if err = lockMessageCopiesForSearchPostings(ctx, qtx, pollRefs); err != nil {
+	if err = s.lockMessageCopiesForSearchPostings(ctx, qtx, pollRefs); err != nil {
 		return DeleteHistoryResult{}, err
 	}
 
@@ -1830,7 +1839,7 @@ func (s *Store) deleteMessagesWithReceipt(
 	if err = s.lockPollsForDeletedMessageCopies(ctx, qtx, pollRefs); err != nil {
 		return nil, err
 	}
-	if err = lockMessageCopiesForSearchPostings(ctx, qtx, pollRefs); err != nil {
+	if err = s.lockMessageCopiesForSearchPostings(ctx, qtx, pollRefs); err != nil {
 		return nil, err
 	}
 
@@ -2090,6 +2099,8 @@ type ForwardSource struct {
 	FileID int64
 	// StickerDocumentID is a separate built-in catalogue identity; 0 = no sticker.
 	StickerDocumentID int64
+	// GroupedID is the source's album id; 0 = not part of an album.
+	GroupedID int64
 }
 
 // ForwardedMessage is one forwarded message returned by ForwardMessages, carrying
@@ -2103,7 +2114,9 @@ type ForwardedMessage struct {
 
 // ForwardMessages forwards one or more messages owned by userID to a destination.
 // The destination is a 1:1 peer (peerType=PeerTypeUser) or a chat (peerType=PeerTypeChat).
-// Each forwarded message is a new message row with FwdFrom populated.
+// The sender as its own 1:1 peer is Saved Messages: each source stores one copy.
+// Each forwarded message is a new message row with FwdFrom populated. Sources
+// that share an album stay an album under a grouped id of their own.
 // Returns the per-owner pts for each affected user and a slice of sent IDs.
 //
 // Ownership: the caller must own every user/chat source (be its sender or a
@@ -2127,11 +2140,6 @@ func (s *Store) ForwardMessages(ctx context.Context, fromID int64, destPeerType 
 		if src.StickerDocumentID != 0 && src.FileID != 0 {
 			return nil, nil, ErrMessageInvalid
 		}
-	}
-
-	if destPeerType == PeerTypeUser && destPeerID == fromID {
-		// Forwarding to self is not supported; the wire does not define it.
-		return nil, nil, ErrMessageInvalid
 	}
 
 	tx, err := s.begin(ctx)
@@ -2191,6 +2199,26 @@ func (s *Store) ForwardMessages(ctx context.Context, fromID int64, destPeerType 
 		}
 	}
 	if err = lockChannelForwardSources(ctx, qtx, fromID, sources); err != nil {
+		return nil, nil, err
+	}
+	// Rows already held under this batch's random_ids, read under the sender's
+	// owner lock and before the albums, which count only new items.
+	held := make(map[int64]db.Message)
+	for _, randomID := range randomIDs {
+		if randomID == 0 {
+			continue
+		}
+		row, e := messageRowByRandomID(ctx, qtx, fromID, randomID)
+		switch {
+		case e == nil:
+			held[randomID] = row
+		case !errors.Is(e, pgx.ErrNoRows):
+			return nil, nil, fmt.Errorf("random_id lookup: %w", e)
+		}
+	}
+	// After the channel snapshot, which is what names a channel source's album.
+	albumIDs, err := forwardAlbumIDs(sources, randomIDs, held)
+	if err != nil {
 		return nil, nil, err
 	}
 	stickerDocumentIDs := make([]int64, 0, len(sources))
@@ -2259,25 +2287,19 @@ func (s *Store) ForwardMessages(ctx context.Context, fromID int64, destPeerType 
 
 		// Dedup: check if this random_id was already used for a forward to this
 		// destination by this sender.
-		if randomID != 0 {
-			existing, e := messageRowByRandomID(ctx, qtx, fromID, randomID)
-			switch {
-			case e == nil:
-				if stickerDocumentID != nil && (existing.StickerDocumentID == nil || *existing.StickerDocumentID != *stickerDocumentID) {
-					return nil, nil, ErrMediaInvalid
-				}
-				// Already forwarded — return the existing message at the pts it
-				// occupies, never the sender's current one, for the reason
-				// SendMessage's dedup branch records.
-				pts, e2 := newMessagePts(ctx, qtx, fromID, existing.LocalID)
-				if e2 != nil {
-					return nil, nil, e2
-				}
-				sentMsgs = append(sentMsgs, ForwardedMessage{Message: messageFromRow(existing), Pts: pts, Duplicate: true})
-				continue
-			case !errors.Is(e, pgx.ErrNoRows):
-				return nil, nil, fmt.Errorf("random_id lookup: %w", e)
+		if existing, ok := held[randomID]; ok {
+			if stickerDocumentID != nil && (existing.StickerDocumentID == nil || *existing.StickerDocumentID != *stickerDocumentID) {
+				return nil, nil, ErrMediaInvalid
 			}
+			// Already forwarded — return the existing message at the pts it
+			// occupies, never the sender's current one, for the reason
+			// SendMessage's dedup branch records.
+			pts, e := newMessagePts(ctx, qtx, fromID, existing.LocalID)
+			if e != nil {
+				return nil, nil, e
+			}
+			sentMsgs = append(sentMsgs, ForwardedMessage{Message: messageFromRow(existing), Pts: pts, Duplicate: true})
+			continue
 		}
 		if destPeerType == PeerTypeUser && !blockChecked {
 			if withhold, err = withholdDirectSend(ctx, qtx, fromID, destPeerID); err != nil {
@@ -2312,15 +2334,22 @@ func (s *Store) ForwardMessages(ctx context.Context, fromID int64, destPeerType 
 			fwdChannelPost = &src.ChannelPost
 			fwdPostAuthor = src.PostAuthor
 		}
+		var groupedID *int64
+		if id, ok := albumIDs[src.GroupedID]; ok {
+			groupedID = &id
+		}
 
 		if destPeerType == PeerTypeUser {
-			// 1:1 forward: insert sender + recipient rows.
+			// 1:1 forward: insert sender + recipient rows. Saved Messages and
+			// a withheld forward have the sender row alone.
+			toSelf := destPeerID == fromID
+			mirror := !toSelf && !withhold
 			sb, err := bumpState(ctx, qtx, fromID)
 			if err != nil {
 				return nil, nil, fmt.Errorf("bump sender: %w", err)
 			}
 			var rb db.BumpStateRow
-			if !withhold {
+			if mirror {
 				if rb, err = bumpState(ctx, qtx, destPeerID); err != nil {
 					return nil, nil, fmt.Errorf("bump dest: %w", err)
 				}
@@ -2332,7 +2361,7 @@ func (s *Store) ForwardMessages(ctx context.Context, fromID int64, destPeerType 
 				PeerLocalID: rb.LocalID, FanoutID: 0, ActionType: 0, ActionUserID: 0,
 				FileID: src.FileID, StickerDocumentID: stickerDocumentID, ReplyToMsgID: nil,
 				FwdFromID: &fwdFromID, FwdDate: fwdDate, FwdChannelID: fwdChannelID, FwdChannelPost: fwdChannelPost,
-				FwdPostAuthor: fwdPostAuthor,
+				FwdPostAuthor: fwdPostAuthor, GroupedID: groupedID,
 			}); err != nil {
 				return nil, nil, fmt.Errorf("insert sender forward: %w", err)
 			}
@@ -2343,14 +2372,14 @@ func (s *Store) ForwardMessages(ctx context.Context, fromID int64, destPeerType 
 				return nil, nil, fmt.Errorf("sender dialog: %w", err)
 			}
 			perOwner[fromID] = int(sb.Pts)
-			if !withhold {
+			if mirror {
 				if err = qtx.InsertMessage(ctx, db.InsertMessageParams{
 					OwnerID: destPeerID, LocalID: rb.LocalID, PeerType: int16(destPeerType), PeerID: fromID,
 					FromID: fromID, Message: src.Text, Out: false, RandomID: 0,
 					PeerLocalID: sb.LocalID, FanoutID: 0, ActionType: 0, ActionUserID: 0,
 					FileID: src.FileID, StickerDocumentID: stickerDocumentID, ReplyToMsgID: nil,
 					FwdFromID: &fwdFromID, FwdDate: fwdDate, FwdChannelID: fwdChannelID, FwdChannelPost: fwdChannelPost,
-					FwdPostAuthor: fwdPostAuthor,
+					FwdPostAuthor: fwdPostAuthor, GroupedID: groupedID,
 				}); err != nil {
 					return nil, nil, fmt.Errorf("insert dest forward: %w", err)
 				}
@@ -2368,13 +2397,16 @@ func (s *Store) ForwardMessages(ctx context.Context, fromID int64, destPeerType 
 			if err != nil {
 				return nil, nil, fmt.Errorf("reload sender forward: %w", err)
 			}
-			recipientPts := 0
-			if !withhold {
-				recipientPts = int(rb.Pts)
+			recipientPts := int(rb.Pts) // 0 without a recipient row
+			if toSelf {
+				recipientPts = int(sb.Pts)
 			}
 			sentMsgs = append(sentMsgs, ForwardedMessage{
 				Message: messageFromRow(stored), Pts: int(sb.Pts), RecipientPts: recipientPts,
 			})
+			if randomID != 0 {
+				held[randomID] = stored
+			}
 		} else {
 			// Chat forward: fan out to all members.
 			fanoutID, err := qtx.NextFanoutID(ctx)
@@ -2403,7 +2435,7 @@ func (s *Store) ForwardMessages(ctx context.Context, fromID int64, destPeerType 
 					PeerLocalID: 0, FanoutID: fanoutID, ActionType: 0, ActionUserID: 0,
 					FileID: src.FileID, StickerDocumentID: stickerDocumentID, ReplyToMsgID: nil,
 					FwdFromID: &fwdFromID, FwdDate: fwdDate, FwdChannelID: fwdChannelID, FwdChannelPost: fwdChannelPost,
-					FwdPostAuthor: fwdPostAuthor,
+					FwdPostAuthor: fwdPostAuthor, GroupedID: groupedID,
 				}); err != nil {
 					return nil, nil, fmt.Errorf("insert forward %d: %w", uid, err)
 				}
@@ -2422,6 +2454,9 @@ func (s *Store) ForwardMessages(ctx context.Context, fromID int64, destPeerType 
 					return nil, nil, fmt.Errorf("reload sender forward: %w", err)
 				}
 				sentMsgs = append(sentMsgs, ForwardedMessage{Message: messageFromRow(stored), Pts: int(senderPts)})
+				if randomID != 0 {
+					held[randomID] = stored
+				}
 			}
 		}
 	}
@@ -2430,6 +2465,37 @@ func (s *Store) ForwardMessages(ctx context.Context, fromID int64, destPeerType 
 		return nil, nil, fmt.Errorf("commit: %w", err)
 	}
 	return perOwner, sentMsgs, nil
+}
+
+// forwardAlbumIDs draws a fresh grouped id for each album the batch inserts at
+// least two items of, keyed by the source's grouped id. A lone item forwards as
+// a plain message. An item whose random_id is held, or repeats an earlier one in
+// the batch, inserts nothing and does not count.
+func forwardAlbumIDs(sources []ForwardSource, randomIDs []int64, held map[int64]db.Message) (map[int64]int64, error) {
+	items := make(map[int64]int)
+	ids := make(map[int64]int64)
+	seen := make(map[int64]bool)
+	for i, src := range sources {
+		randomID := randomIDs[i]
+		if _, ok := held[randomID]; ok || seen[randomID] {
+			continue
+		}
+		if randomID != 0 {
+			seen[randomID] = true
+		}
+		if src.GroupedID == 0 {
+			continue
+		}
+		items[src.GroupedID]++
+		if items[src.GroupedID] == 2 {
+			id, err := NewGroupedID()
+			if err != nil {
+				return nil, err
+			}
+			ids[src.GroupedID] = id
+		}
+	}
+	return ids, nil
 }
 
 // lockChannelForwardSources authorizes and snapshots channel sources while
@@ -2515,6 +2581,10 @@ func lockChannelForwardSources(ctx context.Context, qtx Querier, fromID int64, s
 		sources[i].StickerDocumentID = 0
 		if row.StickerDocumentID != nil {
 			sources[i].StickerDocumentID = *row.StickerDocumentID
+		}
+		sources[i].GroupedID = 0
+		if row.GroupedID != nil {
+			sources[i].GroupedID = *row.GroupedID
 		}
 	}
 	return nil

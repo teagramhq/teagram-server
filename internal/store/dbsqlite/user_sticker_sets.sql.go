@@ -757,6 +757,202 @@ func (q *Queries) ShiftUserCreatedStickerSetItemPositions(ctx context.Context, a
 	return result.RowsAffected()
 }
 
+const stickerFilesForOwner = `-- name: StickerFilesForOwner :many
+WITH requested AS MATERIALIZED (
+    
+    
+    SELECT position,
+           max(CASE WHEN field = 1 THEN value END) AS file_id,
+           max(CASE WHEN field = 2 THEN value END) AS access_hash
+    FROM (
+        SELECT key AS position, 1 AS field, CAST(value AS INTEGER) AS value
+        FROM json_each(?1)
+        UNION ALL
+        SELECT key AS position, 2 AS field, CAST(value AS INTEGER) AS value
+        FROM json_each(?3)
+    )
+    GROUP BY position
+)
+SELECT files.id, files.uploader_id, files.access_hash, files.size, files.mime_type,
+       files.file_name, files.stored, files.date, files.subtype_rights,
+       files.media_kind, files.width, files.height
+FROM requested
+CROSS JOIN files ON files.id = requested.file_id
+          AND files.uploader_id = ?2
+          AND files.access_hash = requested.access_hash
+          AND files.stored = true
+          AND files.media_kind = 'document'
+WHERE NOT EXISTS (
+    SELECT 1
+    FROM user_created_sticker_set_items
+    WHERE user_created_sticker_set_items.file_id = files.id
+)
+AND NOT EXISTS (
+    SELECT 1
+    FROM user_created_sticker_sets
+    WHERE user_created_sticker_sets.thumb_file_id = files.id
+)
+ORDER BY requested.position;
+`
+
+type StickerFilesForOwnerParams struct {
+	FileIds      []int64
+	UploaderID   int64
+	AccessHashes []int64
+}
+
+type StickerFilesForOwnerRow struct {
+	ID            int64
+	UploaderID    int64
+	AccessHash    int64
+	Size          int64
+	MimeType      string
+	FileName      string
+	Stored        bool
+	Date          pgtype.Timestamptz
+	SubtypeRights []string
+	MediaKind     string
+	Width         *int32
+	Height        *int32
+}
+
+// Sticker inputs are resolved together through caller-owned, stored document
+// rows and exact access hashes. Files already assigned to any set are refused
+// before the API reads any blob bytes.
+func (q *Queries) StickerFilesForOwner(ctx context.Context, arg StickerFilesForOwnerParams) ([]StickerFilesForOwnerRow, error) {
+	rows, err := q.db.QueryContext(ctx, stickerFilesForOwner, arg.FileIds, arg.UploaderID, arg.AccessHashes)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []StickerFilesForOwnerRow
+	for rows.Next() {
+		var i StickerFilesForOwnerRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.UploaderID,
+			&i.AccessHash,
+			&i.Size,
+			&i.MimeType,
+			&i.FileName,
+			&i.Stored,
+			&i.Date,
+			&i.SubtypeRights,
+			&i.MediaKind,
+			&i.Width,
+			&i.Height,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const stickerFilesForUserSet = `-- name: StickerFilesForUserSet :many
+WITH requested AS MATERIALIZED (
+    
+    
+    SELECT position,
+           max(CASE WHEN field = 1 THEN value END) AS file_id,
+           max(CASE WHEN field = 2 THEN value END) AS access_hash
+    FROM (
+        SELECT key AS position, 1 AS field, CAST(value AS INTEGER) AS value
+        FROM json_each(?1)
+        UNION ALL
+        SELECT key AS position, 2 AS field, CAST(value AS INTEGER) AS value
+        FROM json_each(?3)
+    )
+    GROUP BY position
+)
+SELECT files.id, files.uploader_id, files.access_hash, files.size, files.mime_type,
+       files.file_name, files.stored, files.date, files.subtype_rights,
+       files.media_kind, files.width, files.height
+FROM requested
+CROSS JOIN files ON files.id = requested.file_id
+          AND files.uploader_id = ?2
+          AND files.access_hash = requested.access_hash
+          AND files.stored = true
+          AND files.media_kind = 'document'
+WHERE NOT EXISTS (
+    SELECT 1
+    FROM user_created_sticker_set_items AS i
+    WHERE i.file_id = files.id
+      AND (i.set_id <> ?4 OR i.is_active = true)
+)
+AND NOT EXISTS (
+    SELECT 1
+    FROM user_created_sticker_sets AS s
+    WHERE s.thumb_file_id = files.id
+)
+ORDER BY requested.position;
+`
+
+type StickerFilesForUserSetParams struct {
+	FileIds      []int64
+	UploaderID   int64
+	AccessHashes []int64
+	SetID        int64
+}
+
+type StickerFilesForUserSetRow struct {
+	ID            int64
+	UploaderID    int64
+	AccessHash    int64
+	Size          int64
+	MimeType      string
+	FileName      string
+	Stored        bool
+	Date          pgtype.Timestamptz
+	SubtypeRights []string
+	MediaKind     string
+	Width         *int32
+	Height        *int32
+}
+
+// Add may reactivate a previously removed item from the same set, but a live
+// item, another set's historical item, or any set thumbnail still owns the file.
+func (q *Queries) StickerFilesForUserSet(ctx context.Context, arg StickerFilesForUserSetParams) ([]StickerFilesForUserSetRow, error) {
+	rows, err := q.db.QueryContext(ctx, stickerFilesForUserSet,
+		arg.FileIds,
+		arg.UploaderID,
+		arg.AccessHashes,
+		arg.SetID,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []StickerFilesForUserSetRow
+	for rows.Next() {
+		var i StickerFilesForUserSetRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.UploaderID,
+			&i.AccessHash,
+			&i.Size,
+			&i.MimeType,
+			&i.FileName,
+			&i.Stored,
+			&i.Date,
+			&i.SubtypeRights,
+			&i.MediaKind,
+			&i.Width,
+			&i.Height,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const takedownUserStickerSetFiles = `-- name: TakedownUserStickerSetFiles :many
 SELECT f.id AS file_id, f.access_hash, f.size, f.stored
 FROM user_created_sticker_set_items i
@@ -1623,6 +1819,7 @@ func (q *Queries) UserCreatedStickerSetThumbnailForDownload(ctx context.Context,
 		&i.Width,
 		&i.Height,
 		&i.ContentSha256,
+		&i.DocumentAttributes,
 	)
 	return i, err
 }
@@ -1672,6 +1869,132 @@ func (q *Queries) UserCreatedStickerSetsByInstalledIDs(ctx context.Context, doll
 			&i.ThumbDurationNs,
 			&i.ThumbVersion,
 			&i.ThumbDocumentID,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const userCreatedStickerSetsBySearchCandidates = `-- name: UserCreatedStickerSetsBySearchCandidates :many
+WITH requested AS MATERIALIZED (
+    
+    
+    SELECT position,
+           max(CASE WHEN field = 1 THEN value END) AS id,
+           max(CASE WHEN field = 2 THEN value END) AS access_hash
+    FROM (
+        SELECT key AS position, 1 AS field, CAST(value AS INTEGER) AS value
+        FROM json_each(?1)
+        UNION ALL
+        SELECT key AS position, 2 AS field, CAST(value AS INTEGER) AS value
+        FROM json_each(?2)
+    )
+    GROUP BY position
+)
+SELECT s.id, s.access_hash, s.creator_id, s.title, s.short_name, s.software,
+       s.kind, s.text_color, s.item_count, s.set_hash, s.is_live, s.created_at,
+       s.thumb_file_id, s.thumb_format, s.thumb_size, s.thumb_width,
+       s.thumb_height, s.thumb_duration_ns, s.thumb_version, s.thumb_document_id,
+       i.position, i.file_id, f.access_hash AS item_access_hash, f.size, f.date,
+       i.emoji, i.keywords, i.format, i.width, i.height, i.duration_ns,
+       COALESCE(i.mask_coords, '') AS mask_coords
+FROM requested AS c
+CROSS JOIN user_created_sticker_sets AS s
+  ON s.id = c.id AND s.access_hash = c.access_hash AND s.is_live = true
+CROSS JOIN user_created_sticker_set_items AS i ON i.set_id = s.id AND i.is_active = 1
+CROSS JOIN files AS f ON f.id = i.file_id AND f.stored = true
+ORDER BY s.id, i.position;
+`
+
+type UserCreatedStickerSetsBySearchCandidatesParams struct {
+	SetIds       []int64
+	AccessHashes []int64
+}
+
+type UserCreatedStickerSetsBySearchCandidatesRow struct {
+	ID              int64
+	AccessHash      int64
+	CreatorID       int64
+	Title           string
+	ShortName       string
+	Software        string
+	Kind            string
+	TextColor       bool
+	ItemCount       int32
+	SetHash         int32
+	IsLive          bool
+	CreatedAt       pgtype.Timestamptz
+	ThumbFileID     *int64
+	ThumbFormat     *string
+	ThumbSize       *int64
+	ThumbWidth      *int32
+	ThumbHeight     *int32
+	ThumbDurationNs int64
+	ThumbVersion    int32
+	ThumbDocumentID int64
+	Position        int32
+	FileID          int64
+	ItemAccessHash  int64
+	Size            int64
+	Date            pgtype.Timestamptz
+	Emoji           string
+	Keywords        string
+	Format          string
+	Width           int32
+	Height          int32
+	DurationNs      int64
+	MaskCoords      string
+}
+
+// Bulk resolution preserves the exact candidate access hash and live-set
+// checks, then loads all stored item metadata in one bounded query.
+func (q *Queries) UserCreatedStickerSetsBySearchCandidates(ctx context.Context, arg UserCreatedStickerSetsBySearchCandidatesParams) ([]UserCreatedStickerSetsBySearchCandidatesRow, error) {
+	rows, err := q.db.QueryContext(ctx, userCreatedStickerSetsBySearchCandidates, arg.SetIds, arg.AccessHashes)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []UserCreatedStickerSetsBySearchCandidatesRow
+	for rows.Next() {
+		var i UserCreatedStickerSetsBySearchCandidatesRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.AccessHash,
+			&i.CreatorID,
+			&i.Title,
+			&i.ShortName,
+			&i.Software,
+			&i.Kind,
+			&i.TextColor,
+			&i.ItemCount,
+			&i.SetHash,
+			&i.IsLive,
+			&i.CreatedAt,
+			&i.ThumbFileID,
+			&i.ThumbFormat,
+			&i.ThumbSize,
+			&i.ThumbWidth,
+			&i.ThumbHeight,
+			&i.ThumbDurationNs,
+			&i.ThumbVersion,
+			&i.ThumbDocumentID,
+			&i.Position,
+			&i.FileID,
+			&i.ItemAccessHash,
+			&i.Size,
+			&i.Date,
+			&i.Emoji,
+			&i.Keywords,
+			&i.Format,
+			&i.Width,
+			&i.Height,
+			&i.DurationNs,
+			&i.MaskCoords,
 		); err != nil {
 			return nil, err
 		}
@@ -1891,6 +2214,34 @@ func (q *Queries) UserStickerSetMessageReferencedFileIDs(ctx context.Context, ar
 			return nil, err
 		}
 		items = append(items, requested_file_id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const userStickerSetOccupiedShortNames = `-- name: UserStickerSetOccupiedShortNames :many
+SELECT lower(short_name) AS short_name
+FROM user_created_sticker_sets
+WHERE lower(short_name) IN (
+    SELECT value FROM json_each(?1)
+);
+`
+
+func (q *Queries) UserStickerSetOccupiedShortNames(ctx context.Context, dollar_1 []string) ([]string, error) {
+	rows, err := q.db.QueryContext(ctx, userStickerSetOccupiedShortNames, dollar_1)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []string
+	for rows.Next() {
+		var short_name string
+		if err := rows.Scan(&short_name); err != nil {
+			return nil, err
+		}
+		items = append(items, short_name)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err

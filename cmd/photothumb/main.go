@@ -1,8 +1,11 @@
 // Command photothumb turns a parent-validated JPEG into bounded Telegram photo
 // derivatives. Invoke it as `photothumb worker <bytes> <width> <height> 2560000`
-// only after the original Put and structural validation succeed. The caller
-// writes exactly <bytes> original bytes to stdin, then closes it; EOF is the
-// validated-input completion handshake and decoding starts only after it.
+// for a photo, only after the original Put and structural validation succeed.
+// `photothumb document ...` takes the same arguments for a document's client
+// thumbnail and always produces m, at most 320 px and never enlarged, whose
+// bytes differ from the input. The caller writes exactly <bytes> original bytes
+// to stdin, then closes it; EOF is the validated-input completion handshake and
+// decoding starts only after it.
 //
 // Stdout is one bounded PTD1 version 1 frame: magic, version, flags, big-endian
 // m width, m height and length, m bytes, then big-endian stripped length and
@@ -49,10 +52,10 @@ func main() {
 	if err := setWorkerLimits(); err != nil {
 		fail(err)
 	}
-	if len(os.Args) < 2 || os.Args[1] != "worker" {
-		fail(errors.New("usage: photothumb worker <input-bytes> <width> <height> <pixel-cap>"))
+	if len(os.Args) < 2 || os.Args[1] != "worker" && os.Args[1] != "document" {
+		fail(errors.New("usage: photothumb worker|document <input-bytes> <width> <height> <pixel-cap>"))
 	}
-	if err := workerMain(os.Args[2:], os.Stdin, os.Stdout); err != nil {
+	if err := workerMain(os.Args[2:], os.Stdin, os.Stdout, os.Args[1] == "document"); err != nil {
 		fail(err)
 	}
 }
@@ -73,7 +76,7 @@ func fail(err error) {
 	os.Exit(2)
 }
 
-func workerMain(args []string, input io.Reader, output io.Writer) error {
+func workerMain(args []string, input io.Reader, output io.Writer, document bool) error {
 	if len(args) != 4 {
 		return errors.New("worker expects input-bytes, width, height and pixel-cap")
 	}
@@ -120,7 +123,11 @@ func workerMain(args []string, input io.Reader, output io.Writer) error {
 		return errors.New("decoded JPEG bounds differ from validated dimensions")
 	}
 
-	frame, err := makeDerivatives(decoded, width, height)
+	var reencodeOf []byte
+	if document {
+		reencodeOf = original
+	}
+	frame, err := makeDerivatives(decoded, width, height, reencodeOf)
 	if err != nil {
 		return err
 	}
@@ -166,26 +173,38 @@ func readExactInput(input io.Reader, size int) ([]byte, error) {
 	return original, nil
 }
 
-func makeDerivatives(decoded image.Image, width, height int) ([]byte, error) {
+// makeDerivatives builds the frame. A non-nil reencodeOf marks a document
+// thumbnail: m is then produced at every size and never equals those bytes.
+func makeDerivatives(decoded image.Image, width, height int, reencodeOf []byte) ([]byte, error) {
 	var mBytes []byte
 	mWidth, mHeight := 0, 0
 	retried := false
-	if max(width, height) > thumbnailLongSide {
-		mWidth, mHeight = scaledDimensions(width, height, thumbnailLongSide)
+	if reencodeOf != nil || max(width, height) > thumbnailLongSide {
+		mWidth, mHeight = scaledDimensions(width, height, min(max(width, height), thumbnailLongSide))
 		thumbnail := resizeArea(decoded, mWidth, mHeight)
-		encoded, err := encodeJPEG(thumbnail, thumbnailQuality)
+		quality := thumbnailQuality
+		encoded, err := encodeJPEG(thumbnail, quality)
 		if err != nil {
 			return nil, fmt.Errorf("encode m at quality %d: %w", thumbnailQuality, err)
 		}
 		if len(encoded) > maxThumbnailBytes {
 			retried = true
-			encoded, err = encodeJPEG(thumbnail, thumbnailRetryQuality)
+			quality = thumbnailRetryQuality
+			encoded, err = encodeJPEG(thumbnail, quality)
 			if err != nil {
 				return nil, fmt.Errorf("retry m at quality %d: %w", thumbnailRetryQuality, err)
 			}
 		}
 		if len(encoded) > maxThumbnailBytes {
 			return nil, errors.New("m remains oversized after the bounded quality retry")
+		}
+		// An input this encoder wrote can survive re-encoding unchanged. The next
+		// quality down has other quantization tables, so its bytes differ.
+		if bytes.Equal(encoded, reencodeOf) {
+			encoded, err = encodeJPEG(thumbnail, quality-1)
+			if err != nil {
+				return nil, fmt.Errorf("re-encode unchanged m: %w", err)
+			}
 		}
 		if err := validateThumbnail(encoded, mWidth, mHeight); err != nil {
 			return nil, fmt.Errorf("validate m: %w", err)

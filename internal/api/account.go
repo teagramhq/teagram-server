@@ -360,7 +360,7 @@ func (h *handlers) handleUpdateUsername(r *mtproto.Request) (bin.Encoder, error)
 		return nil, errInternal
 	}
 	wireUser := h.userToTL(updatedUser, r.UserID, true, store.Contact{}, store.LastSeenVisibility{})
-	if err := h.attachCurrentProfilePhotos(r.Ctx, r.UserID, []store.User{updatedUser}, []*tg.User{wireUser}); err != nil {
+	if err := h.attachCurrentProfilePhotos(r.Ctx, r.UserID, []*tg.User{wireUser}); err != nil {
 		h.log.Error("update username: load profile photo", "user_id", r.UserID, "err", err)
 		return nil, errInternal
 	}
@@ -524,7 +524,7 @@ func (h *handlers) handleUpdateProfile(r *mtproto.Request) (bin.Encoder, error) 
 		return nil, errInternal
 	}
 	wireUser := h.userToTL(updatedUser, r.UserID, true, store.Contact{}, store.LastSeenVisibility{})
-	if err := h.attachCurrentProfilePhotos(r.Ctx, r.UserID, []store.User{updatedUser}, []*tg.User{wireUser}); err != nil {
+	if err := h.attachCurrentProfilePhotos(r.Ctx, r.UserID, []*tg.User{wireUser}); err != nil {
 		h.log.Error("update profile: load profile photo", "user_id", r.UserID, "err", err)
 		return nil, errInternal
 	}

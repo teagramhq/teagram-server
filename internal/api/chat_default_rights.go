@@ -1,6 +1,10 @@
 package api
 
-import "github.com/gotd/td/tg"
+import (
+	"math"
+
+	"github.com/gotd/td/tg"
+)
 
 // chatDefaultRightNames is the subset of ChatBannedRights already represented
 // by chats.default_banned_rights. Unknown and reserved TL flag bits are rejected
@@ -27,8 +31,11 @@ var chatDefaultRightNames = map[int]string{
 	25: "send_plain",
 }
 
+// Default permissions cannot expire. Clients write "no end" as 0 or as the
+// largest date, so neither is stored and every other date is refused.
 func chatDefaultBannedRightsFromTL(rights tg.ChatBannedRights) ([]string, error) {
-	if rights.ViewMessages || rights.UntilDate != 0 || rights.EditRank || rights.SendReactions || rights.ManageLinkedPeers {
+	noEnd := rights.UntilDate == 0 || rights.UntilDate == math.MaxInt32
+	if !noEnd || rights.ViewMessages || rights.EditRank || rights.SendReactions || rights.ManageLinkedPeers {
 		return nil, errBannedRightsInvalid
 	}
 

@@ -1684,7 +1684,7 @@ func (q *Queries) UserCreatedStickerSetSearchCandidatesByEncodedSubstring(ctx co
 }
 
 const userCreatedStickerSetThumbnailForDownload = `-- name: UserCreatedStickerSetThumbnailForDownload :one
-SELECT f.id, f.uploader_id, f.access_hash, f.size, f.mime_type, f.file_name, f.stored, f.date, f.subtype_rights, f.media_kind, f.width, f.height, f.content_sha256
+SELECT f.id, f.uploader_id, f.access_hash, f.size, f.mime_type, f.file_name, f.stored, f.date, f.subtype_rights, f.media_kind, f.width, f.height, f.content_sha256, f.document_attributes
 FROM user_created_sticker_sets s
 JOIN files f ON f.id = s.thumb_file_id
 WHERE s.id = $1 AND s.access_hash = $2
@@ -1715,6 +1715,7 @@ func (q *Queries) UserCreatedStickerSetThumbnailForDownload(ctx context.Context,
 		&i.Width,
 		&i.Height,
 		&i.ContentSha256,
+		&i.DocumentAttributes,
 	)
 	return i, err
 }

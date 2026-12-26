@@ -159,6 +159,10 @@ func TestSmoke(t *testing.T) {
 		t.Parallel()
 		testSmokeUploadMedia(t)
 	})
+	t.Run("sent-document", func(t *testing.T) {
+		t.Parallel()
+		testSmokeSentDocument(t)
+	})
 	t.Run("uploads-disabled", func(t *testing.T) {
 		t.Parallel()
 		testSmokeUploadsDisabled(t)
@@ -170,6 +174,9 @@ func TestSmoke(t *testing.T) {
 	t.Run("saved-gifs", func(t *testing.T) {
 		t.Parallel()
 		testSmokeSavedGIFs(t)
+	})
+	t.Run("video-preview", func(t *testing.T) {
+		testSmokeVideoPreview(t)
 	})
 	t.Run("saved-gifs-client-request-fixtures", func(t *testing.T) {
 		t.Parallel()
@@ -264,6 +271,10 @@ func TestSmoke(t *testing.T) {
 	t.Run("channel-delete", func(t *testing.T) {
 		t.Parallel()
 		testSmokeChannelDelete(t)
+	})
+	t.Run("public-channel-read", func(t *testing.T) {
+		t.Parallel()
+		testSmokePublicChannelRead(t)
 	})
 	t.Run("channel-membership-revocation", func(t *testing.T) {
 		t.Parallel()
