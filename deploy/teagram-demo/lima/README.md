@@ -19,7 +19,7 @@ charlie demo files are unchanged; this directory is a separate Compose file.
 | `check.sh` | Read-only preflight. Pulls nothing, starts and stops nothing, writes nothing. Ends with `would_apply` or `would_reject`. |
 | `test-lima-compose.sh` | Renders the stack against fixture values and asserts the acceptance criteria. CI runs it through `test-demo-compose.sh`. |
 | `test-startup-memory.sh` | By default, starts the pinned full stack with production-shaped secrets, blob authority, key volume, and runtime directories, verifies client-address trust through edge and directly against teagramd, checks every container's `nofile` limit, and records cgroup memory and OOM state. `--reseed` measures a repeated demo seed; `--idle-soak` seeds once and waits exactly one hour before the final sample. CI omits cloudflared because its tunnel cannot be connected with test credentials. |
-| `seed-memory-watch.sh` | Samples PostgreSQL cgroup counters during demo-seed and stops the seed immediately on a backend OOM kill or PostgreSQL exit. |
+| `seed-memory-watch.sh` | Samples PostgreSQL cgroup counters during demo-seed, stops the seed immediately on a backend OOM kill or PostgreSQL exit, and fails a seed phase that leaves PostgreSQL less than 14,000,000 bytes of headroom. |
 | `verify-runtime.sh` | Read-only checkpoint check that requires the configured tunnel connector to pass `/ready` by default, applies one 180-second deadline to readiness and Docker inspections, verifies the durable project OOM record from OpenRC startup, then checks each container's `nofile` limit, OOM state, any `oom_kill`, memory headroom, and host `MemAvailable`. Scenario and Compose project names can be supplied for CI. Use `--allow-held-aside` only for a pre-cutover checkpoint with an explicit empty token. |
 | `record-oom-events.sh` | Starts the Docker event recorder before Compose and waits for its unique internal-network sentinel event before allowing startup. |
 | `record-oom-events.py` | Converts the startup cursor to Unix seconds, waits for its sentinel event on the Docker stream, then writes a token-scoped `READY` record and durably appends project OOM observations. |
@@ -290,6 +290,13 @@ reseeds the running stack. Each reseed run records and gates two checkpoints:
 afterward. Both use the same unreclaimable-memory headroom calculation and
 fail on any `oom_kill` or less than 2 MiB of headroom. The table records both
 checkpoints measured at PR head `fcea355e`.
+
+Each seed phase is also gated while it runs. The report's `seed-postgres-headroom`
+line gives the phase's highest sampled unreclaimable memory, and the phase fails
+with `FAIL PostgreSQL memory headroom` below 14,000,000 bytes of headroom or on a
+new `oom_kill`. teagramd connects with `default_query_exec_mode=cache_describe`
+because cached server-side plans on its three pooled connections filled the cap
+during the reseed; do not drop that parameter without new seed measurements.
 
 The one-hour idle-soak path also gates the `seed-server` and `restored-server`
 checkpoints after the initial seed, before it begins the hour-long wait. It then

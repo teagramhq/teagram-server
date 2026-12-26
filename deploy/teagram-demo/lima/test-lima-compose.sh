@@ -497,6 +497,10 @@ expect 'criterion 1: no Squid egress service' \
   '(.services | has("turnstile-egress") | not)'
 expect 'criterion 1: no build key anywhere' \
   '[.services[] | select(has("build"))] | length == 0'
+expect 'teagramd keeps no server-side prepared statements in the capped postgres' \
+  '.services.teagramd.environment.TG_POSTGRES_DSN | endswith("?sslmode=disable&default_query_exec_mode=cache_describe")'
+expect 'migrate keeps the DSN without pgx parameters' \
+  '.services.migrate.command | last | endswith("?sslmode=disable")'
 expect 'criterion 1: every image is pinned by sha256 digest' \
   '[.services[] | .image | select(test("@sha256:[0-9a-f]{64}$") | not)] | length == 0'
 expect 'criterion 1: v1 fragment links use the demo hostname' \
@@ -778,6 +782,7 @@ if (
     or '"$oom_kill_start"' not in seed_runner.group("body")
     or 'report_postgres_seed_log_events "$pg_id" "$seed_started_at"' not in seed_runner.group("body")
     or 'report_postgres_seed_container_state "$pg_id" "$phase"' not in seed_runner.group("body")
+    or 'report_postgres_seed_headroom "$cgroup" "$phase" "$oom_kill_start"' not in seed_runner.group("body")
     or cleanup is None
 ):
     raise SystemExit("Lima seed watcher must surface stop errors and confirm the container stopped")
@@ -1070,6 +1075,7 @@ run_seed_runner_oom_report_case() {
   printf '0\n' > "$fixture/memory.current"
   printf 'anon 0\nfile 0\nkernel 0\nshmem 0\n' > "$fixture/memory.stat"
   : > "$fixture/cgroup.procs"
+  printf '71303168\n' > "$fixture/memory.max"
   cat > "$fixture/postgres.log" <<'LOG'
 2026-12-03 08:00:28.966 LOG: client backend (PID 244) was terminated by signal 9: Killed
 2026-12-03 08:00:28.966 LOG: terminating any other active server processes
@@ -1145,6 +1151,8 @@ grep -Fq 'seed-postgres-container-state status=running exit=0 OOMKilled=false' "
   || { printf 'failed seed report omitted Docker container OOMKilled state\n' >&2; exit 1; }
 grep -Fq 'seed-postgres-backend-sigkill pid=244' "$REPORT_FILE" \
   || { printf 'failed seed report omitted the backend SIGKILL pid\n' >&2; exit 1; }
+grep -Eq '^FAIL PostgreSQL memory headroom phase=initial .*oom_kill=1$' "$REPORT_FILE" \
+  || { printf 'failed seed report did not name the memory failure\n' >&2; exit 1; }
 wait "$SEED_PID"
 SH
   chmod 755 "$harness"
@@ -1158,6 +1166,86 @@ SH
 }
 
 run_seed_runner_oom_report_case
+
+# Runs one seed phase against a fixed cgroup. anon sets the unreclaimable bytes;
+# a nonzero oom_kill is raised by the seed just before it fails.
+run_seed_headroom_case() {
+  local description=$1 anon=$2 oom_kill=$3 expected=$4 pattern=$5 name=$6
+  local fixture=$TMP_DIR/seed-headroom-$name report=$TMP_DIR/seed-headroom-$name.txt
+  local harness=$TMP_DIR/seed-headroom-$name-test.sh output=$TMP_DIR/seed-headroom-$name.out
+  mkdir -p "$fixture"
+  printf 'low 0\nhigh 0\nmax 0\noom 0\noom_kill 0\n' > "$fixture/memory.events"
+  printf '0\n' > "$fixture/memory.current"
+  printf 'anon %s\nfile 0\nkernel 0\nshmem 0\n' "$anon" > "$fixture/memory.stat"
+  printf '71303168\n' > "$fixture/memory.max"
+  : > "$fixture/cgroup.procs"
+  cat > "$harness" <<'SH'
+#!/usr/bin/env bash
+set -Eeuo pipefail
+fixture=$1
+source_file=$2
+REPORT_FILE=$3
+oom_kill=$4
+PROJECT=seed-headroom-test
+SEED_PID=
+source "$source_file"
+
+postgres_cgroup_dir() { printf '%s\n' "$fixture"; }
+
+compose() {
+  case ${1:-} in
+    ps) printf 'postgres-container\n' ;;
+    --profile)
+      ((oom_kill == 0)) && return 0
+      printf 'low 0\nhigh 0\nmax 1\noom 1\noom_kill %s\n' "$oom_kill" > "$fixture/memory.events.tmp"
+      mv "$fixture/memory.events.tmp" "$fixture/memory.events"
+      return 1
+      ;;
+    *) printf 'unexpected compose command: %s\n' "$*" >&2; return 2 ;;
+  esac
+}
+
+docker() {
+  case ${1:-} in
+    inspect)
+      case ${3:-} in
+        '{{.State.Status}} {{.State.OOMKilled}} {{.State.ExitCode}}') printf 'running false 0\n' ;;
+        '{{.State.Status}} {{.State.ExitCode}} {{.State.OOMKilled}}') printf 'running 0 false\n' ;;
+        *) return 1 ;;
+      esac
+      ;;
+    logs | ps | kill) ;;
+    *) printf 'unexpected docker command: %s\n' "$*" >&2; return 2 ;;
+  esac
+}
+
+sleep() { command sleep 0.01; }
+SH
+  sed -n '/^run_demo_seed() {$/,/^}$/p' "$SCRIPT_DIR/test-startup-memory.sh" >> "$harness"
+  cat >> "$harness" <<'SH'
+
+: > "$REPORT_FILE"
+run_demo_seed reseed
+SH
+  local status=0
+  bash "$harness" "$fixture" "$SCRIPT_DIR/seed-memory-watch.sh" "$report" "$oom_kill" \
+    > "$output" 2>&1 || status=$?
+  if [[ $status == "$expected" ]] && grep -Eq "$pattern" "$report"; then
+    ok "$description"
+  else
+    not_ok "$description"
+    cat "$output" >&2
+    [[ ! -f $report ]] || cat "$report" >&2
+  fi
+}
+
+# 71303168 - 14000000 = 57303168 unreclaimable bytes is the most a phase may use.
+run_seed_headroom_case 'Lima seed phase passes with 14 MB of PostgreSQL headroom' \
+  57303168 0 0 '^seed-postgres-headroom phase=reseed .* headroom=14000000 ' at-minimum
+run_seed_headroom_case 'Lima seed phase fails by name below 14 MB of PostgreSQL headroom' \
+  57303169 0 1 '^FAIL PostgreSQL memory headroom phase=reseed headroom=13999999 ' below-minimum
+run_seed_headroom_case 'Lima seed phase names a backend OOM kill that only failed a query' \
+  1000000 1 1 '^FAIL PostgreSQL memory headroom phase=reseed .* oom_kill=1$' oom-kill
 
 run_seed_postgres_stop_case() {
   local fixture=$TMP_DIR/seed-watch-postgres-stop report=$TMP_DIR/seed-watch-postgres-stop.txt
@@ -2775,8 +2863,8 @@ for unsupported_option in -w -E; do
 done
 
 # Drift guard: images shared with the charlie file are the same digests, and
-# teagramd's environment matches apart from lima's caps, direct egress and
-# single-server settings.
+# teagramd's environment matches apart from lima's caps, direct egress,
+# single-server settings and statement cache mode.
 ROOT_JSON=$TMP_DIR/root.json
 compose -f "$ROOT_COMPOSE" --project-name teagram-demo --profile demo config --format json > "$ROOT_JSON"
 for service in postgres migrate edge; do
@@ -2788,7 +2876,7 @@ for service in postgres migrate edge; do
   fi
 done
 if diff <(jq -S '.services.teagramd.environment | del(.GOMEMLIMIT, .TG_PG_MAX_CONNS, .HTTP_PROXY, .HTTPS_PROXY, .NO_PROXY, .TG_RSA_KEY_FINGERPRINT, .TG_WEBSOCKET_LISTEN_ADDR, .TG_WEBSOCKET_ALLOWED_ORIGINS, .TG_WEBSOCKET_BROWSER_ONLY, .TG_PUBLIC_WEBSOCKET_LISTEN_ADDR, .TG_PUBLIC_WEBSOCKET_ADVERTISE_ADDR, .TG_PUBLIC_REGISTRATION, .TG_PUBLIC_WEBSOCKET_ALLOWED_ORIGINS, .TG_PUBLIC_WEBSOCKET_BROWSER_ONLY, .TG_CLIENT_ADDR_TRUST, .TG_CLIENT_ADDR_PROXY_CIDRS, .TG_CLIENT_ADDR_CF_PROXY_CIDRS)' "$ROOT_JSON") \
-  <(jq -S '.services.teagramd.environment | del(.GOMEMLIMIT, .TG_PG_MAX_CONNS, .HTTP_PROXY, .HTTPS_PROXY, .NO_PROXY, .TG_RSA_KEY_FINGERPRINT, .TG_WEBSOCKET_LISTEN_ADDR, .TG_WEBSOCKET_ALLOWED_ORIGINS, .TG_WEBSOCKET_BROWSER_ONLY, .TG_PUBLIC_WEBSOCKET_LISTEN_ADDR, .TG_PUBLIC_WEBSOCKET_ADVERTISE_ADDR, .TG_PUBLIC_REGISTRATION, .TG_PUBLIC_WEBSOCKET_ALLOWED_ORIGINS, .TG_PUBLIC_WEBSOCKET_BROWSER_ONLY, .TG_CLIENT_ADDR_TRUST, .TG_CLIENT_ADDR_PROXY_CIDRS, .TG_CLIENT_ADDR_CF_PROXY_CIDRS)' "$LIMA_JSON") >/dev/null; then
+  <(jq -S '.services.teagramd.environment | del(.GOMEMLIMIT, .TG_PG_MAX_CONNS, .HTTP_PROXY, .HTTPS_PROXY, .NO_PROXY, .TG_RSA_KEY_FINGERPRINT, .TG_WEBSOCKET_LISTEN_ADDR, .TG_WEBSOCKET_ALLOWED_ORIGINS, .TG_WEBSOCKET_BROWSER_ONLY, .TG_PUBLIC_WEBSOCKET_LISTEN_ADDR, .TG_PUBLIC_WEBSOCKET_ADVERTISE_ADDR, .TG_PUBLIC_REGISTRATION, .TG_PUBLIC_WEBSOCKET_ALLOWED_ORIGINS, .TG_PUBLIC_WEBSOCKET_BROWSER_ONLY, .TG_CLIENT_ADDR_TRUST, .TG_CLIENT_ADDR_PROXY_CIDRS, .TG_CLIENT_ADDR_CF_PROXY_CIDRS) | .TG_POSTGRES_DSN |= sub("&default_query_exec_mode=cache_describe$"; "")' "$LIMA_JSON") >/dev/null; then
   ok 'teagramd environment matches the charlie file apart from lima-specific settings'
 else
   not_ok 'teagramd environment matches the charlie file apart from lima-specific settings'
