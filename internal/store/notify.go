@@ -21,7 +21,7 @@ const (
 	ChannelUpdates = "tg_updates"
 	ChannelTyping  = "tg_typing"       // payload: legacy user pair or peer id, sender id, peer type, and action
 	ChannelEvict   = "tg_evict"        // payload: "<userID>|<authKeyID>"
-	ChannelPost    = "tg_channel_post" // payload: "<channelID>[:<afterPts>[:<throughPts>]]"
+	ChannelPost    = "tg_channel_post" // payload: "<channelID>"
 	// ChannelEncryption carries a secret-chat state change to one party.
 	// payload: "<userID>|<chatID>". It is transient like ChannelTyping: no pts
 	// is spent on key exchange, so nothing backfills a missed one until the qts
@@ -897,13 +897,17 @@ func (l *Listener) dispatch(
 			// push workers or be dropped by their bounded queue.
 			evict(ctx, userID, authKeyID)
 		case ChannelPost:
-			postCtx, channelID, perr := parseChannelPostPayload(ctx, n.Payload)
+			channelID, afterPts, batch, perr := parseChannelPostPayload(n.Payload)
 			if perr != nil {
 				l.recordInvalidNotification()
 				l.log.Warn("bad tg_channel_post payload", "payload", n.Payload)
 				continue
 			}
 			l.recordValidNotification(ChannelPost)
+			postCtx := ctx
+			if batch {
+				postCtx = WithChannelPostBatch(ctx, afterPts)
+			}
 			l.schedule("post:"+strconv.FormatInt(channelID, 10), notificationTask{
 				ctx:      postCtx,
 				coalesce: true,
@@ -1315,35 +1319,16 @@ func ChannelPostBatchPayload(channelID int64, afterPts int) string {
 	return ChannelPostPayload(channelID) + ":" + strconv.Itoa(afterPts)
 }
 
-// channelPostRangePayload is ChannelPostBatchPayload for changes whose delivery
-// also stops at throughPts, the last of them.
-func channelPostRangePayload(channelID int64, afterPts, throughPts int) string {
-	return ChannelPostBatchPayload(channelID, afterPts) + ":" + strconv.Itoa(throughPts)
-}
-
-// parseChannelPostPayload returns the channel a tg_channel_post payload names
-// and the context its delivery runs with.
-func parseChannelPostPayload(ctx context.Context, payload string) (context.Context, int64, error) {
-	channel, bounds, batch := strings.Cut(payload, ":")
-	channelID, err := strconv.ParseInt(channel, 10, 64)
-	if err != nil || !batch {
-		return ctx, channelID, err
+func parseChannelPostPayload(payload string) (channelID int64, afterPts int, batch bool, err error) {
+	channel, after, batch := strings.Cut(payload, ":")
+	if channelID, err = strconv.ParseInt(channel, 10, 64); err != nil || !batch {
+		return channelID, 0, false, err
 	}
-	after, through, ranged := strings.Cut(bounds, ":")
-	afterPts, err := strconv.Atoi(after)
-	if err != nil {
-		return ctx, channelID, err
-	}
-	ctx = WithChannelPostBatch(ctx, afterPts)
-	if !ranged {
-		return ctx, channelID, nil
-	}
-	throughPts, err := strconv.Atoi(through)
-	return WithChannelPostThrough(ctx, throughPts), channelID, err
+	afterPts, err = strconv.Atoi(after)
+	return channelID, afterPts, true, err
 }
 
 type channelPostBatchContextKey struct{}
-type channelPostThroughContextKey struct{}
 
 // WithChannelPostBatch marks a channel post delivery as covering every post
 // after afterPts, not only the newest.
@@ -1358,21 +1343,6 @@ func ChannelPostBatchFromContext(ctx context.Context) (int, bool) {
 	}
 	afterPts, ok := ctx.Value(channelPostBatchContextKey{}).(int)
 	return afterPts, ok
-}
-
-// WithChannelPostThrough stops a channel post delivery at throughPts. Zero means
-// it runs to the channel's current pts.
-func WithChannelPostThrough(ctx context.Context, throughPts int) context.Context {
-	return context.WithValue(ctx, channelPostThroughContextKey{}, throughPts)
-}
-
-// ChannelPostThroughFromContext returns the pts a delivery stops at, or zero.
-func ChannelPostThroughFromContext(ctx context.Context) int {
-	if ctx == nil {
-		return 0
-	}
-	throughPts, _ := ctx.Value(channelPostThroughContextKey{}).(int) //nolint:errcheck // absent means unbounded
-	return throughPts
 }
 
 // ChannelMembershipPayload formats a tg_updates notification that pushes

@@ -54,7 +54,19 @@ func (h *handlers) forwardToChannel(
 	if err != nil {
 		return nil, nil, h.channelForwardError(r, channelID, err)
 	}
+	h.notifyChannelForward(r.Ctx, channelID, posts)
 	return h.channelForwardReply(r, channelID, posts, req.RandomID)
+}
+
+// notifyChannelForward sends one notification for the posts a forward stored.
+// Their pts are consecutive and ascend with their place in the batch.
+func (h *handlers) notifyChannelForward(ctx context.Context, channelID int64, posts []store.ChannelForwardedPost) {
+	for _, post := range posts {
+		if !post.Duplicate {
+			h.notifyChannelPost(ctx, channelID, post.Pts)
+			return
+		}
+	}
 }
 
 // channelForwardOptions applies the demo General chat's limits to a forward

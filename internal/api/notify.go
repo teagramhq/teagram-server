@@ -39,10 +39,13 @@ type Updater struct {
 	// channelPollVoteBeforePushHook lets tests commit a ban after poll results
 	// are prepared but before the transient push. Production leaves it nil.
 	channelPollVoteBeforePushHook func()
-	recoverySlots                 chan struct{}
-	recoveryWG                    sync.WaitGroup
-	recoveryScanEpoch             uint64
-	recoveryScanRemaining         int
+	// channelPushedPts maps a channel ID to the pts its last post delivery on
+	// this replica ran to. A channel's deliveries never run concurrently.
+	channelPushedPts      sync.Map
+	recoverySlots         chan struct{}
+	recoveryWG            sync.WaitGroup
+	recoveryScanEpoch     uint64
+	recoveryScanRemaining int
 	// recoveryClaimHook pauses a claimed attempt in deterministic concurrency tests.
 	recoveryClaimHook func(*mtproto.Conn)
 }
@@ -1461,8 +1464,12 @@ func (u *Updater) pushTypingToUsers(ctx context.Context, userIDs []int64, fromID
 // The per-connection channel-pts watermark does not exist on Conn. The window is
 // anchored one step below that ceiling, or where a batch notification says its
 // posts start (or at JoinPts if that is higher), so the triggering events are
-// included when they belong to the snapshot. A forward's notification also
-// names its last pts, and the window ends there. A duplicate
+// included when they belong to the snapshot.
+//
+// Writes publish after their own commit, so notifications can arrive out of
+// commit order. Once this replica has delivered a channel, the next window
+// starts where that one ended: it carries whatever committed in between, and a
+// late notification cannot send an older pts after a newer one. A duplicate
 // UpdateNewChannelMessage is safe (the client dedups on pts); a missed one is
 // backfilled by the next getChannelDifference.
 func (u *Updater) DeliverChannelPost(ctx context.Context, channelID int64) {
@@ -1502,14 +1509,21 @@ func (u *Updater) deliverChannelPost(ctx context.Context, channelID int64, userI
 		availableMinIDs[member.UserID] = member.AvailableMinID
 	}
 
-	// A later post has its own notification; pushing it from here as well would
-	// send it twice.
-	if throughPts := store.ChannelPostThroughFromContext(ctx); throughPts > 0 {
-		currentPts = min(currentPts, throughPts)
-	}
 	floor := currentPts - 1
 	if afterPts, ok := store.ChannelPostBatchFromContext(ctx); ok {
 		floor = min(floor, afterPts)
+	}
+	pushedPts := currentPts
+	if last, ok := u.channelPushedPts.Load(channelID); ok {
+		lastPts := last.(int) //nolint:errcheck // only ints are stored
+		if currentPts-lastPts <= maxDiffEvents {
+			// The newest event is repeated when nothing is new.
+			floor = min(lastPts, currentPts-1)
+		} else {
+			// Too far behind to replay; the client pulls the difference.
+			floor = max(floor, lastPts)
+		}
+		pushedPts = max(pushedPts, lastPts)
 	}
 
 	u.deliverChannel(ctx, members, time.Now(), connsFor,
@@ -1517,6 +1531,7 @@ func (u *Updater) deliverChannelPost(ctx context.Context, channelID int64, userI
 			return u.h.buildChannelUpdates(ctx, channelID, memberID, max(fromPts, floor), maxDiffEvents, currentPts, broadcast, availableMinIDs[memberID])
 		},
 	)
+	u.channelPushedPts.Store(channelID, pushedPts)
 }
 
 // deliverChannel is the testable core of DeliverChannelPost. For each

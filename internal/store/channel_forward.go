@@ -169,8 +169,7 @@ func heldChannelForwards(
 }
 
 // ForwardChannelMessages posts sources into a channel or supergroup as userID,
-// one post and one pts step each, all of them or none, and publishes their one
-// channel post notification with the commit. Who may post, and what a
+// one post and one pts step each, all of them or none. Who may post, and what a
 // supergroup member may post, is decided here under the locks the writes hold.
 // A channel source is authorised and read as ForwardMessages reads it; a chat
 // or 1:1 source is the caller's own copy, which the caller resolved.
@@ -390,10 +389,6 @@ func (s *Store) ForwardChannelMessages(
 	}
 	if err = s.consumeRateLimitChargesTx(ctx, qtx, userID, charges); err != nil {
 		return nil, fmt.Errorf("charge channel forward rate limits: %w", err)
-	}
-	payload := channelPostRangePayload(channelID, inserted[0].Pts-1, inserted[len(inserted)-1].Pts)
-	if err = s.notifyInCommitOrder(ctx, tx, ChannelPost, payload); err != nil {
-		return nil, fmt.Errorf("notify channel forward: %w", err)
 	}
 	if err = tx.Commit(ctx); err != nil {
 		return nil, fmt.Errorf("commit channel forward: %w", err)
