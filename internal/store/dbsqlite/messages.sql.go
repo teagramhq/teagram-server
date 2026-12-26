@@ -74,6 +74,7 @@ func (q *Queries) ActiveOrdinaryMessageInDialog(ctx context.Context, arg ActiveO
 		&i.QuoteText,
 		&i.QuoteEntities,
 		&i.QuoteOffset,
+		&i.MediaKinds,
 	)
 	return i, err
 }
@@ -215,6 +216,7 @@ func (q *Queries) ChatMessageCopiesForDeletion(ctx context.Context, arg ChatMess
 			&i.QuoteText,
 			&i.QuoteEntities,
 			&i.QuoteOffset,
+			&i.MediaKinds,
 		); err != nil {
 			return nil, err
 		}
@@ -567,6 +569,7 @@ func (q *Queries) DeleteHistoryBatch(ctx context.Context, arg DeleteHistoryBatch
 			&i.QuoteText,
 			&i.QuoteEntities,
 			&i.QuoteOffset,
+			&i.MediaKinds,
 		); err != nil {
 			return nil, err
 		}
@@ -683,6 +686,7 @@ func (q *Queries) HistoryPage(ctx context.Context, arg HistoryPageParams) ([]Mes
 			&i.QuoteText,
 			&i.QuoteEntities,
 			&i.QuoteOffset,
+			&i.MediaKinds,
 		); err != nil {
 			return nil, err
 		}
@@ -766,6 +770,7 @@ func (q *Queries) HistoryPageByDate(ctx context.Context, arg HistoryPageByDatePa
 			&i.QuoteText,
 			&i.QuoteEntities,
 			&i.QuoteOffset,
+			&i.MediaKinds,
 		); err != nil {
 			return nil, err
 		}
@@ -886,6 +891,7 @@ type HistoryPageByDateAroundRow struct {
 	QuoteText         *string
 	QuoteEntities     []byte
 	QuoteOffset       *int32
+	MediaKinds        *int32
 }
 
 // HistoryPageByDateAround shifts negative add_offset across the date anchor
@@ -941,6 +947,7 @@ func (q *Queries) HistoryPageByDateAround(ctx context.Context, arg HistoryPageBy
 			&i.QuoteText,
 			&i.QuoteEntities,
 			&i.QuoteOffset,
+			&i.MediaKinds,
 		); err != nil {
 			return nil, err
 		}
@@ -1201,6 +1208,7 @@ func (q *Queries) MessageByOwnerLocal(ctx context.Context, arg MessageByOwnerLoc
 		&i.QuoteText,
 		&i.QuoteEntities,
 		&i.QuoteOffset,
+		&i.MediaKinds,
 	)
 	return i, err
 }
@@ -1255,6 +1263,7 @@ func (q *Queries) MessageByRandomID(ctx context.Context, arg MessageByRandomIDPa
 		&i.QuoteText,
 		&i.QuoteEntities,
 		&i.QuoteOffset,
+		&i.MediaKinds,
 	)
 	return i, err
 }
@@ -1409,6 +1418,7 @@ func (q *Queries) MessagesByFanout(ctx context.Context, fanoutID int64) ([]Messa
 			&i.QuoteText,
 			&i.QuoteEntities,
 			&i.QuoteOffset,
+			&i.MediaKinds,
 		); err != nil {
 			return nil, err
 		}
@@ -1573,6 +1583,7 @@ func (q *Queries) SearchFilteredMessagesPage(ctx context.Context, arg SearchFilt
 			&i.QuoteText,
 			&i.QuoteEntities,
 			&i.QuoteOffset,
+			&i.MediaKinds,
 		); err != nil {
 			return nil, err
 		}
@@ -1732,6 +1743,7 @@ func (q *Queries) SearchFilteredMessagesPageAround(ctx context.Context, arg Sear
 			&i.QuoteText,
 			&i.QuoteEntities,
 			&i.QuoteOffset,
+			&i.MediaKinds,
 		); err != nil {
 			return nil, err
 		}
@@ -1816,6 +1828,7 @@ func (q *Queries) SearchMessages(ctx context.Context, arg SearchMessagesParams) 
 			&i.QuoteText,
 			&i.QuoteEntities,
 			&i.QuoteOffset,
+			&i.MediaKinds,
 		); err != nil {
 			return nil, err
 		}
@@ -1903,6 +1916,7 @@ func (q *Queries) SearchMessagesByPostings(ctx context.Context, arg SearchMessag
 			&i.QuoteText,
 			&i.QuoteEntities,
 			&i.QuoteOffset,
+			&i.MediaKinds,
 		); err != nil {
 			return nil, err
 		}

@@ -2076,7 +2076,12 @@ func normalizeIndexCollation(collation string) string {
 	}
 }
 
+// postgresMessageURLPredicate is how PostgreSQL prints the link predicate of
+// messages.search. SQLite states the same rule as sqlite_message_has_url.
+const postgresMessageURLPredicate = `message ~* '(^|[^[:alnum:]_@])(([[:alpha:]][[:alnum:]+.-]*://|www[.])[^[:space:]]+|[[:alnum:]-]+[.][[:alpha:]]{2,}(:[0-9]{1,5})?(/[[:graph:]]*)?)'::text`
+
 func normalizeIndexSQL(expression string) string {
+	expression = strings.ReplaceAll(expression, postgresMessageURLPredicate, "sqlite_message_has_url(message)")
 	tokens := tokenizeIndexSQL(expression)
 	for hasRedundantOuterParens(tokens) {
 		tokens = tokens[1 : len(tokens)-1]

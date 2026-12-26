@@ -1,0 +1,15 @@
+# source: Teagram Desktop 7.2.9 at ad5c085afa7cd82ab81ba847054612a87cb6cea5,
+# Telegram/SourceFiles/data/data_search_controller.cpp:62-92 (layer 229).
+# The first request of a global media tab: no text, the tab's filter, limit 0.
+body: { messages.searchGlobal#6126a43c
+  flags: 1 [INT],
+  folder_id: 0 [INT],
+  q: "" [STRING],
+  filter: { inputMessagesFilterDocument },
+  min_date: 0 [INT],
+  max_date: 0 [INT],
+  offset_rate: 0 [INT],
+  offset_peer: { inputPeerEmpty },
+  offset_id: 0 [INT],
+  limit: 0 [INT],
+},

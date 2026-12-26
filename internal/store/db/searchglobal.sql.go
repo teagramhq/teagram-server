@@ -98,24 +98,32 @@ func (q *Queries) OwnedMessageDate(ctx context.Context, arg OwnedMessageDatePara
 }
 
 const ownedMessagesByLocalIDs = `-- name: OwnedMessagesByLocalIDs :many
-SELECT owner_id, local_id, peer_id, from_id, date, message, out, edit_date, deleted, random_id, peer_local_id, peer_type, fanout_id, action_type, action_user_id, file_id, reply_to_msg_id, fwd_from_id, fwd_date, fwd_channel_id, fwd_channel_post, message_tsv, reply_to_trusted, grouped_id, fwd_post_author, ttl_period, expires_at, entities, sticker_document_id, quote_text, quote_entities, quote_offset FROM messages
+SELECT owner_id, local_id, peer_id, from_id, date, message, out, edit_date, deleted, random_id, peer_local_id, peer_type, fanout_id, action_type, action_user_id, file_id, reply_to_msg_id, fwd_from_id, fwd_date, fwd_channel_id, fwd_channel_post, message_tsv, reply_to_trusted, grouped_id, fwd_post_author, ttl_period, expires_at, entities, sticker_document_id, quote_text, quote_entities, quote_offset, media_kinds FROM messages
 WHERE owner_id = $1
   AND local_id = ANY($2::bigint[])
   AND deleted = false
   AND (expires_at IS NULL OR expires_at > statement_timestamp())
+  AND ($3::bool = false
+       OR peer_type <> 2
+       OR EXISTS (
+           SELECT 1 FROM chat_participants AS cp
+           WHERE cp.chat_id = messages.peer_id AND cp.user_id = messages.owner_id
+       ))
 `
 
 type OwnedMessagesByLocalIDsParams struct {
-	OwnerID  int64
-	LocalIds []int64
+	OwnerID          int64
+	LocalIds         []int64
+	CurrentChatsOnly bool
 }
 
 // OwnedMessagesByLocalIDs hydrates the owned arm of a search page. The owner_id
 // predicate is repeated here rather than trusted from the page query: this is
 // the query that reads message bodies, so it carries the predicate that decides
-// who may read them.
+// who may read them. A media search also leaves out basic groups the caller is
+// no longer in, so it asks for current_chats_only.
 func (q *Queries) OwnedMessagesByLocalIDs(ctx context.Context, arg OwnedMessagesByLocalIDsParams) ([]Message, error) {
-	rows, err := q.db.Query(ctx, ownedMessagesByLocalIDs, arg.OwnerID, arg.LocalIds)
+	rows, err := q.db.Query(ctx, ownedMessagesByLocalIDs, arg.OwnerID, arg.LocalIds, arg.CurrentChatsOnly)
 	if err != nil {
 		return nil, err
 	}
@@ -156,6 +164,7 @@ func (q *Queries) OwnedMessagesByLocalIDs(ctx context.Context, arg OwnedMessages
 			&i.QuoteText,
 			&i.QuoteEntities,
 			&i.QuoteOffset,
+			&i.MediaKinds,
 		); err != nil {
 			return nil, err
 		}

@@ -138,10 +138,17 @@ WHERE cm.channel_id = sqlc.arg(channel_id)::bigint
 -- OwnedMessagesByLocalIDs hydrates the owned arm of a search page. The owner_id
 -- predicate is repeated here rather than trusted from the page query: this is
 -- the query that reads message bodies, so it carries the predicate that decides
--- who may read them.
+-- who may read them. A media search also leaves out basic groups the caller is
+-- no longer in, so it asks for current_chats_only.
 -- name: OwnedMessagesByLocalIDs :many
 SELECT * FROM messages
 WHERE owner_id = sqlc.arg(owner_id)
   AND local_id = ANY(sqlc.arg(local_ids)::bigint[])
   AND deleted = false
-  AND (expires_at IS NULL OR expires_at > statement_timestamp());
+  AND (expires_at IS NULL OR expires_at > statement_timestamp())
+  AND (sqlc.arg(current_chats_only)::bool = false
+       OR peer_type <> 2
+       OR EXISTS (
+           SELECT 1 FROM chat_participants AS cp
+           WHERE cp.chat_id = messages.peer_id AND cp.user_id = messages.owner_id
+       ));

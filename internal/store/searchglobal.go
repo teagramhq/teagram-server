@@ -93,6 +93,22 @@ func (s *Store) SearchGlobal(ctx context.Context, userID int64, query string, cu
 		channelIDs = []int64{}
 	}
 
+	return s.searchGlobalPages(ctx, userID, cursor, limit, false, func(bound *searchGlobalBound) ([]db.SearchGlobalPageRow, error) {
+		return s.searchGlobalKeys(ctx, userID, query, channelIDs, bound, limit)
+	})
+}
+
+// searchGlobalPages resolves the cursor, reads one page of keys through readKeys
+// and hydrates it. currentChatsOnly leaves out basic groups the caller is no
+// longer in when the bodies are read.
+func (s *Store) searchGlobalPages(
+	ctx context.Context,
+	userID int64,
+	cursor *GlobalSearchCursor,
+	limit int,
+	currentChatsOnly bool,
+	readKeys func(*searchGlobalBound) ([]db.SearchGlobalPageRow, error),
+) ([]GlobalSearchHit, error) {
 	var bound *searchGlobalBound
 	if cursor != nil {
 		b, err := s.resolveCursor(ctx, userID, *cursor)
@@ -103,14 +119,14 @@ func (s *Store) SearchGlobal(ctx context.Context, userID int64, query string, cu
 	}
 
 	for attempt := 0; ; attempt++ {
-		keys, err := s.searchGlobalKeys(ctx, userID, query, channelIDs, bound, limit)
+		keys, err := readKeys(bound)
 		if err != nil {
 			return nil, err
 		}
 		if len(keys) == 0 {
 			return nil, nil
 		}
-		hits, err := s.hydrateKeys(ctx, userID, keys)
+		hits, err := s.hydrateKeys(ctx, userID, keys, currentChatsOnly)
 		if err != nil {
 			return nil, err
 		}
@@ -253,13 +269,13 @@ func (s *Store) searchGlobalKeys(ctx context.Context, userID int64, query string
 // A key whose row is gone by now — deleted, or in a channel this caller was just
 // banned from — simply drops out: the page is short, never padded with a row the
 // second read did not authorize.
-func (s *Store) hydrateKeys(ctx context.Context, userID int64, keys []db.SearchGlobalPageRow) ([]GlobalSearchHit, error) {
+func (s *Store) hydrateKeys(ctx context.Context, userID int64, keys []db.SearchGlobalPageRow, currentChatsOnly bool) ([]GlobalSearchHit, error) {
 	// Test hook: fires between the key read and the body read, where a delete or
 	// a ban would land.
 	if s.searchPageHook != nil {
 		s.searchPageHook()
 	}
-	owned, err := s.ownedHits(ctx, userID, keys)
+	owned, err := s.ownedHits(ctx, userID, keys, currentChatsOnly)
 	if err != nil {
 		return nil, err
 	}
@@ -298,7 +314,7 @@ type channelPostKey struct {
 }
 
 // ownedHits reads the bodies behind the owned keys of a page, keyed by local_id.
-func (s *Store) ownedHits(ctx context.Context, userID int64, keys []db.SearchGlobalPageRow) (map[int64]Message, error) {
+func (s *Store) ownedHits(ctx context.Context, userID int64, keys []db.SearchGlobalPageRow, currentChatsOnly bool) (map[int64]Message, error) {
 	var localIDs []int64
 	for _, k := range keys {
 		if PeerType(k.PeerType) != PeerTypeChannel {
@@ -309,7 +325,7 @@ func (s *Store) ownedHits(ctx context.Context, userID int64, keys []db.SearchGlo
 		return map[int64]Message{}, nil
 	}
 	rows, err := s.q.OwnedMessagesByLocalIDs(ctx, db.OwnedMessagesByLocalIDsParams{
-		OwnerID: userID, LocalIds: localIDs,
+		OwnerID: userID, LocalIds: localIDs, CurrentChatsOnly: currentChatsOnly,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("search global owned messages: %w", err)

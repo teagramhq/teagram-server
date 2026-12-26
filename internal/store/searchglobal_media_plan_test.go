@@ -1,0 +1,322 @@
+package store_test
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"regexp"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgtype"
+
+	"github.com/teagramhq/teagram-server/internal/pgtest"
+	"github.com/teagramhq/teagram-server/internal/store"
+	"github.com/teagramhq/teagram-server/internal/store/db"
+)
+
+// statementCapture records the statement a generated query would send.
+type statementCapture struct {
+	sql  string
+	args []any
+}
+
+var errStatementCaptured = errors.New("statement captured")
+
+func (c *statementCapture) Exec(context.Context, string, ...any) (pgconn.CommandTag, error) {
+	return pgconn.CommandTag{}, errStatementCaptured
+}
+
+func (c *statementCapture) Query(_ context.Context, sql string, args ...any) (pgx.Rows, error) {
+	c.sql, c.args = sql, args
+	return nil, errStatementCaptured
+}
+
+func (c *statementCapture) QueryRow(context.Context, string, ...any) pgx.Row { return nil }
+
+type mediaPlanNode struct {
+	NodeType     string          `json:"Node Type"`
+	RelationName string          `json:"Relation Name"`
+	IndexName    string          `json:"Index Name"`
+	Rows         float64         `json:"Actual Rows"`
+	Loops        float64         `json:"Actual Loops"`
+	Filtered     float64         `json:"Rows Removed by Filter"`
+	Hit          int             `json:"Shared Hit Blocks"`
+	Read         int             `json:"Shared Read Blocks"`
+	Plans        []mediaPlanNode `json:"Plans"`
+}
+
+// messageAccess sums what a plan read from the two message tables, and lists
+// how it read them.
+func (n mediaPlanNode) messageAccess(rows *float64, access *[]string) {
+	// The history floor lookup is a one-row primary-key probe per channel.
+	if n.RelationName == "messages" || n.RelationName == "channel_messages" {
+		if !strings.HasSuffix(n.IndexName, "_pkey") {
+			*rows += (n.Rows + n.Filtered) * n.Loops
+		}
+		if n.Loops > 0 {
+			*access = append(*access, fmt.Sprintf("%s %s %s loops=%.0f", n.NodeType, n.RelationName, n.IndexName, n.Loops))
+		}
+	}
+	for _, child := range n.Plans {
+		child.messageAccess(rows, access)
+	}
+}
+
+// messageScans lists the nodes of a plan that read the message tables.
+func (n mediaPlanNode) messageScans() []mediaPlanNode {
+	var out []mediaPlanNode
+	if n.RelationName == "messages" || n.RelationName == "channel_messages" {
+		out = append(out, n)
+	}
+	for _, child := range n.Plans {
+		out = append(out, child.messageScans()...)
+	}
+	return out
+}
+
+// assertSQLiteSearchGlobalMediaPlans checks that SQLite reads each source of
+// each filter through its partial index, seeking by date.
+func assertSQLiteSearchGlobalMediaPlans(t *testing.T) {
+	t.Helper()
+	ctx := context.Background()
+	s := open(t)
+	argument := regexp.MustCompile(`sqlc\.arg\(([a-z_]+)\)`)
+	values := map[string]any{
+		"owner_id": int64(1), "query": "", "has_cursor": false, "want_photo": true, "want_video": true,
+		"tie_lo": time.Unix(0, 0), "tie_hi": time.Now(),
+		"offset_peer_type": int16(0), "offset_peer_id": int64(0), "offset_id": int64(0), "lim": int32(20),
+	}
+	for file, kinds := range map[string][]string{
+		"SearchGlobalDocuments": {"document"}, "SearchGlobalPhotoVideos": {"photo", "video"},
+		"SearchGlobalGifs": {"gif"}, "SearchGlobalVoices": {"voice"},
+		"SearchGlobalMusic": {"music"}, "SearchGlobalLinks": {"link"},
+	} {
+		source, err := os.ReadFile("sqlite/queries/" + file + ".sql")
+		if err != nil {
+			t.Fatalf("read %s: %v", file, err)
+		}
+		var args []any
+		for _, match := range argument.FindAllStringSubmatch(string(source), -1) {
+			args = append(args, values[match[1]])
+		}
+		rows, err := store.QueryStoreSQLForTest(ctx, s,
+			"EXPLAIN QUERY PLAN "+argument.ReplaceAllString(string(source), "?"), args...)
+		if err != nil {
+			t.Fatalf("explain %s: %v", file, err)
+		}
+		var details []string
+		for rows.Next() {
+			var id, parent, unused int
+			var detail string
+			if err := rows.Scan(&id, &parent, &unused, &detail); err != nil {
+				rows.Close()
+				t.Fatalf("scan %s plan: %v", file, err)
+			}
+			details = append(details, detail)
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			t.Fatalf("read %s plan: %v", file, err)
+		}
+		plan := strings.Join(details, "\n")
+		for _, kind := range kinds {
+			for _, access := range []string{
+				"messages_private_" + kind + "_idx (owner_id=? AND date<?)",
+				"messages_group_" + kind + "_idx (owner_id=? AND peer_id=? AND date<?)",
+				"channel_messages_" + kind + "_idx (channel_id=? AND date>? AND date<?)",
+			} {
+				if !strings.Contains(plan, access) {
+					t.Errorf("%s does not read %q:\n%s", file, access, plan)
+				}
+			}
+		}
+		// The rows picked by the indexes are read back one by one, never by
+		// walking the account's messages once per chat.
+		for _, line := range details {
+			if strings.HasPrefix(line, "SCAN m ") || strings.HasPrefix(line, "SCAN cm ") || line == "SCAN m" || line == "SCAN cm" ||
+				strings.HasPrefix(line, "SCAN hit ") || line == "SCAN hit" ||
+				strings.HasPrefix(line, "SEARCH hit ") && !strings.Contains(line, "USING INTEGER PRIMARY KEY (rowid=?)") {
+				t.Errorf("%s reads a message table by %q:\n%s", file, line, plan)
+			}
+		}
+	}
+}
+
+// A media tab reads the rows it serves, not the account: every filter reads its
+// own partial indexes, whether the account has no match at all, has its links
+// among many messages, or follows very many channels, on the first page and on
+// a page deep behind a cursor.
+func TestSearchGlobalMediaPlansReadOnlyThePage(t *testing.T) {
+	t.Parallel()
+	if os.Getenv("TG_DIALECT") == "sqlite" {
+		assertSQLiteSearchGlobalMediaPlans(t)
+		return
+	}
+	ctx := context.Background()
+	dsn := pgtest.DSN(t)
+	s := openStore(t, dsn)
+	caller := mustUser(t, s, "+15551348301")
+	peer := mustUser(t, s, "+15551348302")
+	chat, err := s.CreateChat(ctx, peer.ID, "Plans", []int64{caller.ID})
+	if err != nil {
+		t.Fatalf("create chat: %v", err)
+	}
+	conn, err := pgx.Connect(ctx, dsn)
+	if err != nil {
+		t.Fatalf("connect: %v", err)
+	}
+	t.Cleanup(func() { _ = conn.Close(context.Background()) }) //nolint:errcheck // best-effort close
+
+	// A large account whose every file is a photo, with 20 links among its
+	// messages, and 500 channels of 40 photo posts each.
+	const channels, postsPerChannel, links = 500, 40, 20
+	for _, seed := range []struct {
+		sql  string
+		args []any
+	}{
+		{sql: `ALTER TABLE messages DISABLE TRIGGER messages_search_postings_after_insert`},
+		{sql: `ALTER TABLE channel_messages DISABLE TRIGGER channel_messages_summary_maintain`},
+		{sql: `INSERT INTO files (uploader_id, access_hash, size, mime_type, file_name, stored, media_kind, width, height, subtype_rights)
+		       VALUES ($1, 1, 1, 'image/jpeg', 'photo.jpg', true, 'photo', 16, 16, ARRAY['send_photos'])`, args: []any{peer.ID}},
+		{sql: `INSERT INTO messages (owner_id, local_id, peer_type, peer_id, from_id, message, out, file_id, date)
+		       SELECT $1, 1000 + n, 1, $2, $2, 'plan photo', false, (SELECT max(id) FROM files),
+		              now() - make_interval(secs => 100000 - n)
+		       FROM generate_series(1, 40000) AS n`, args: []any{caller.ID, peer.ID}},
+		{sql: `INSERT INTO messages (owner_id, local_id, peer_type, peer_id, from_id, message, out, file_id, date)
+		       SELECT $1, 100000 + n, 2, $2, $3, 'plan photo', false, (SELECT max(id) FROM files),
+		              now() - make_interval(secs => 100000 - n)
+		       FROM generate_series(1, 20000) AS n`, args: []any{caller.ID, chat.ID, peer.ID}},
+		{sql: `INSERT INTO messages (owner_id, local_id, peer_type, peer_id, from_id, message, out, date)
+		       SELECT $1, 200000 + n, 1, $2, $2,
+		              CASE WHEN n % 1000 = 0 THEN 'see https://example.org/x' ELSE 'plain words only' END,
+		              false, now() - make_interval(secs => 100000 - n)
+		       FROM generate_series(1, $3::int * 1000) AS n`, args: []any{caller.ID, peer.ID, links}},
+		{sql: `INSERT INTO channels (id, title, creator_id)
+		       SELECT 7000000 + n, 'Plan channel', $1 FROM generate_series(1, $2::int) AS n`, args: []any{peer.ID, channels}},
+		{sql: `INSERT INTO channel_state (channel_id) SELECT 7000000 + n FROM generate_series(1, $1::int) AS n`, args: []any{channels}},
+		{sql: `INSERT INTO channel_participants (channel_id, user_id, available_min_id)
+		       SELECT 7000000 + n, $1, CASE WHEN n % 2 = 0 THEN 10 ELSE 0 END
+		       FROM generate_series(1, $2::int) AS n`, args: []any{caller.ID, channels}},
+		{sql: `INSERT INTO channel_messages (channel_id, local_id, from_id, message, file_id, date)
+		       SELECT 7000000 + c, p, $1, 'plan post', (SELECT max(id) FROM files),
+		              now() - make_interval(secs => 200000 - p * 600)
+		       FROM generate_series(1, $2::int) AS c CROSS JOIN generate_series(1, $3::int) AS p`,
+			args: []any{peer.ID, channels, postsPerChannel}},
+		{sql: `ANALYZE`},
+	} {
+		if _, err := conn.Exec(ctx, seed.sql, seed.args...); err != nil {
+			t.Fatalf("seed %q: %v", seed.sql, err)
+		}
+	}
+
+	const limit = 20
+	end := pgtype.Timestamptz{Time: time.Date(9999, 1, 1, 0, 0, 0, 0, time.UTC), Valid: true}
+	// A cursor far behind the newest rows: the scan has to seek to it.
+	deep := pgtype.Timestamptz{Time: time.Now().Add(-70000 * time.Second), Valid: true}
+	base := db.SearchGlobalDocumentsParams{OwnerID: caller.ID, TieLo: end, TieHi: end, Lim: limit}
+	paged := base
+	paged.HasCursor, paged.TieLo, paged.TieHi, paged.OffsetPeerType = true, deep, deep, 1
+
+	queries := map[string]func(*db.Queries, db.SearchGlobalDocumentsParams) error{
+		"document": func(q *db.Queries, p db.SearchGlobalDocumentsParams) error {
+			_, err := q.SearchGlobalDocuments(ctx, p)
+			return err
+		},
+		"photo_video": func(q *db.Queries, p db.SearchGlobalDocumentsParams) error {
+			_, err := q.SearchGlobalPhotoVideos(ctx, db.SearchGlobalPhotoVideosParams{
+				OwnerID: p.OwnerID, TieLo: p.TieLo, TieHi: p.TieHi, Lim: p.Lim, HasCursor: p.HasCursor,
+				OffsetPeerType: p.OffsetPeerType, WantPhoto: true, WantVideo: true,
+			})
+			return err
+		},
+		"gif": func(q *db.Queries, p db.SearchGlobalDocumentsParams) error {
+			_, err := q.SearchGlobalGifs(ctx, db.SearchGlobalGifsParams(p))
+			return err
+		},
+		"voice": func(q *db.Queries, p db.SearchGlobalDocumentsParams) error {
+			_, err := q.SearchGlobalVoices(ctx, db.SearchGlobalVoicesParams(p))
+			return err
+		},
+		"music": func(q *db.Queries, p db.SearchGlobalDocumentsParams) error {
+			_, err := q.SearchGlobalMusic(ctx, db.SearchGlobalMusicParams(p))
+			return err
+		},
+		"link": func(q *db.Queries, p db.SearchGlobalDocumentsParams) error {
+			_, err := q.SearchGlobalLinks(ctx, db.SearchGlobalLinksParams(p))
+			return err
+		},
+	}
+	// Rows of the two message tables a page may read. A filter without a match
+	// reads none. Each source that has matches reads at most its limit, and the
+	// channels one limit each.
+	maxRows := map[string]float64{
+		"document": 0, "gif": 0, "voice": 0, "music": 0,
+		"link":        links,
+		"photo_video": 2*limit + channels*limit,
+	}
+	names := make([]string, 0, len(queries))
+	for name := range queries {
+		names = append(names, name)
+	}
+	slices.Sort(names)
+	for _, name := range names {
+		for page, params := range map[string]db.SearchGlobalDocumentsParams{"first": base, "deep": paged} {
+			capture := &statementCapture{}
+			if err := queries[name](db.New(capture), params); !errors.Is(err, errStatementCaptured) {
+				t.Fatalf("capture %s: %v", name, err)
+			}
+			var raw []byte
+			if err := conn.QueryRow(ctx, "EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) "+capture.sql, capture.args...).Scan(&raw); err != nil {
+				t.Fatalf("explain %s: %v", name, err)
+			}
+			var plans []struct {
+				Plan mediaPlanNode `json:"Plan"`
+			}
+			if err := json.Unmarshal(raw, &plans); err != nil || len(plans) != 1 {
+				t.Fatalf("decode %s plan: %v", name, err)
+			}
+			// The plan a prepared statement settles on, whatever the parameters,
+			// reads the same indexes.
+			// PgConn sends the placeholders through unbound.
+			results, err := conn.PgConn().Exec(ctx, "EXPLAIN (GENERIC_PLAN, FORMAT JSON) "+capture.sql).ReadAll()
+			if err != nil || len(results) != 1 || len(results[0].Rows) != 1 {
+				t.Fatalf("explain generic %s: %v", name, err)
+			}
+			generic := results[0].Rows[0][0]
+			if text := string(generic); !strings.Contains(text, "messages_private_") || !strings.Contains(text, "messages_group_") {
+				t.Errorf("%s generic plan leaves the partial indexes: %s", name, text)
+			}
+			var genericPlans []struct {
+				Plan mediaPlanNode `json:"Plan"`
+			}
+			if err := json.Unmarshal(generic, &genericPlans); err != nil || len(genericPlans) != 1 {
+				t.Fatalf("decode %s generic plan: %v", name, err)
+			}
+			for _, node := range genericPlans[0].Plan.messageScans() {
+				if !strings.HasSuffix(node.IndexName, "_idx") && !strings.HasSuffix(node.IndexName, "_pkey") {
+					t.Errorf("%s generic plan: %s of %s without an index", name, node.NodeType, node.RelationName)
+				}
+			}
+			var rows float64
+			var access []string
+			plans[0].Plan.messageAccess(&rows, &access)
+			t.Logf("%s %s page: %.0f message rows read, %d shared blocks\n  %s", name, page, rows,
+				plans[0].Plan.Hit+plans[0].Plan.Read, strings.Join(access, "\n  "))
+			if rows > maxRows[name] {
+				t.Errorf("%s %s page read %.0f message rows, want at most %.0f", name, page, rows, maxRows[name])
+			}
+			for _, line := range access {
+				if strings.HasPrefix(line, "Seq Scan") {
+					t.Errorf("%s %s page: %s", name, page, line)
+				}
+			}
+		}
+	}
+}

@@ -36,7 +36,7 @@ func validClientFixtureMetadata(fixture clientRequestFixture) bool {
 	case 228:
 		return fixture.Client == "Teagram Desktop 7.0.9" || fixture.Client == "Teagram Desktop dev b70b98b" || fixture.Client == "gotd v0.162.0" || fixture.Client == "gotd/td v0.162.0"
 	case 229:
-		return fixture.Client == "gotd/td v0.162.0" || fixture.Client == "Teagram Web 1c6fcb83"
+		return fixture.Client == "gotd/td v0.162.0" || fixture.Client == "Teagram Web 1c6fcb83" || fixture.Client == "Teagram Desktop 7.2.9"
 	case 233:
 		return fixture.Client == "gotd v0.166.1"
 	default:
@@ -587,6 +587,7 @@ func TestSmokeClientRequestFixturesHaveRecordedShapes(t *testing.T) {
 		"upload_saveFilePart.1",
 		"upload_saveFilePart.8",
 		"layer-229/ephemeral_getWelcomeMessages.1",
+		"layer-229/messages_searchGlobal.1",
 		"layer-229/updates_getChannelDifference.1",
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -779,6 +780,23 @@ func testSmokeClientRequestFixtures(t *testing.T) {
 		return nil
 	}); err != nil {
 		t.Fatalf("replay app-config sticker import preflight fixture: %v", err)
+	}
+	if err := fixtureClientCall(t, creator, "layer-229/messages_searchGlobal.1", func(ctx context.Context, api *tg.Client) error {
+		request := &tg.MessagesSearchGlobalRequest{
+			Filter:     &tg.InputMessagesFilterDocument{},
+			OffsetPeer: &tg.InputPeerEmpty{},
+		}
+		request.SetFolderID(0)
+		result, err := api.MessagesSearchGlobal(ctx, request)
+		if err != nil {
+			return err
+		}
+		if _, ok := result.(*tg.MessagesMessagesSlice); !ok {
+			return fmt.Errorf("searchGlobal result = %T, want *tg.MessagesMessagesSlice", result)
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("replay search-global media tab fixture: %v", err)
 	}
 	if err := fixtureClientCall(t, creator, "messages_getAllDrafts.1", func(ctx context.Context, api *tg.Client) error {
 		response, err := api.MessagesGetAllDrafts(ctx)

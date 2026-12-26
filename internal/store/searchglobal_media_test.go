@@ -1,0 +1,464 @@
+package store_test
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"slices"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/teagramhq/teagram-server/internal/blob"
+	"github.com/teagramhq/teagram-server/internal/store"
+)
+
+var globalMediaFilters = []struct {
+	name   string
+	filter store.MediaSearchFilter
+	// hits is how many of mediaWorld's messages of each chat the filter matches.
+	hits int
+}{
+	{name: "document", filter: store.MediaSearchFilterDocument, hits: 6},
+	{name: "photo", filter: store.MediaSearchFilterPhoto, hits: 1},
+	{name: "video", filter: store.MediaSearchFilterVideo, hits: 2},
+	{name: "gif", filter: store.MediaSearchFilterGif, hits: 1},
+	{name: "round_voice", filter: store.MediaSearchFilterRoundVoice, hits: 2},
+	{name: "music", filter: store.MediaSearchFilterMusic, hits: 1},
+	{name: "photo_video", filter: store.MediaSearchFilterPhotoVideo, hits: 3},
+	{name: "url", filter: store.MediaSearchFilterURL, hits: 1},
+}
+
+// mediaWorld is a caller with a private chat, a basic group and a channel, each
+// holding one message of every kind plus one plain text message.
+type mediaWorld struct {
+	s       *store.Store
+	caller  store.User
+	other   store.User
+	chat    store.Chat
+	channel store.Channel
+	rid     int64
+}
+
+func newMediaWorld(t *testing.T) *mediaWorld {
+	t.Helper()
+	ctx := context.Background()
+	s := open(t)
+	w := &mediaWorld{s: s, caller: mustUser(t, s, "+15551348001"), other: mustUser(t, s, "+15551348002"), rid: 48000}
+	chat, err := s.CreateChat(ctx, w.other.ID, "Media group", []int64{w.caller.ID})
+	if err != nil {
+		t.Fatalf("create chat: %v", err)
+	}
+	w.chat = chat
+	channel, err := s.CreateChannel(ctx, w.other.ID, "Media channel", "", true)
+	if err != nil {
+		t.Fatalf("create channel: %v", err)
+	}
+	w.channel = channel
+	channelJoinInvite(t, s, channel.ID, w.other.ID, w.caller.ID)
+
+	for _, kind := range []string{"doc", "photo", "video", "gifvideo", "voice", "round", "music", "link", "plain"} {
+		text := kind + " item"
+		if kind == "link" {
+			text = "see https://example.org/page"
+		}
+		w.private(t, text, w.file(t, kind))
+		w.group(t, text, w.file(t, kind))
+		w.post(t, text, w.file(t, kind))
+	}
+	return w
+}
+
+// file stores a file of the given kind uploaded by the other account, or
+// returns 0 for a text-only kind.
+func (w *mediaWorld) file(t *testing.T, kind string) int64 {
+	t.Helper()
+	ctx := context.Background()
+	rights := map[string][]string{
+		"doc":      {},
+		"video":    {"send_videos"},
+		"gifvideo": {"send_gifs", "send_videos"},
+		"voice":    {"send_voices"},
+		"round":    {"send_roundvideos"},
+		"music":    {"send_audios"},
+	}
+	blobs := testBlobs(t)
+	put := func(file store.File) error {
+		_, err := blobs.Put(ctx, blob.Key(file.ID), bytes.NewReader([]byte("media byte")))
+		return err
+	}
+	switch kind {
+	case "link", "plain":
+		return 0
+	case "photo":
+		file, err := w.s.AllocateAndCompletePhotoFile(ctx, w.other.ID, 10, "image/jpeg", "photo.jpg", int64(1)<<30,
+			func(file store.File) (store.PhotoDimensions, error) {
+				return store.PhotoDimensions{Width: 64, Height: 48}, put(file)
+			})
+		if err != nil {
+			t.Fatalf("store photo: %v", err)
+		}
+		return file.ID
+	default:
+		file, err := w.s.AllocateAndCompleteFile(ctx, w.other.ID, 10, "application/octet-stream", kind, int64(1)<<30, rights[kind], nil, put)
+		if err != nil {
+			t.Fatalf("store %s: %v", kind, err)
+		}
+		return file.ID
+	}
+}
+
+func (w *mediaWorld) next() int64 {
+	w.rid++
+	return w.rid
+}
+
+// private sends from the other account to the caller and returns the caller's copy id.
+func (w *mediaWorld) private(t *testing.T, text string, fileID int64) int64 {
+	t.Helper()
+	msg, senderPts, recipientPts, duplicate, err := w.s.SendMessage(context.Background(), w.other.ID, w.caller.ID, text, w.next(), fileID, 0)
+	if err != nil || duplicate || senderPts == 0 || recipientPts == 0 {
+		t.Fatalf("send private %q: %v", text, err)
+	}
+	return msg.PeerLocalID
+}
+
+// group sends to the basic group and returns the sender's copy id.
+func (w *mediaWorld) group(t *testing.T, text string, fileID int64) {
+	t.Helper()
+	if _, _, _, err := w.s.SendChatMessage(context.Background(), store.FanOut{
+		ChatID: w.chat.ID, FromID: w.other.ID, Text: text, RandomID: w.next(), FileID: fileID,
+	}); err != nil {
+		t.Fatalf("send group %q: %v", text, err)
+	}
+}
+
+func (w *mediaWorld) post(t *testing.T, text string, fileID int64) int64 {
+	t.Helper()
+	var file *int64
+	if fileID != 0 {
+		file = &fileID
+	}
+	msg, _, _, err := w.s.PostChannelMessage(context.Background(), w.channel.ID, w.other.ID, text, w.next(), file, 0)
+	if err != nil {
+		t.Fatalf("post %q: %v", text, err)
+	}
+	return msg.LocalID
+}
+
+// pages reads every page of the caller's media search.
+func (w *mediaWorld) pages(t *testing.T, filter store.MediaSearchFilter, query string, limit int) []store.GlobalSearchHit {
+	t.Helper()
+	var all []store.GlobalSearchHit
+	var cursor *store.GlobalSearchCursor
+	for range 100 {
+		page, err := w.s.SearchGlobalMedia(context.Background(), w.caller.ID, filter, query, cursor, limit)
+		if err != nil {
+			t.Fatalf("search global media: %v", err)
+		}
+		if len(page) == 0 {
+			return all
+		}
+		if len(page) > limit {
+			t.Fatalf("page of %d hits exceeds limit %d", len(page), limit)
+		}
+		all = append(all, page...)
+		last := page[len(page)-1]
+		cursor = &store.GlobalSearchCursor{Rate: last.Rate, PeerType: last.PeerType, PeerID: last.PeerID, MsgID: hitID(last)}
+	}
+	t.Fatal("paging did not end")
+	return nil
+}
+
+// perChat is the oracle: what the filter gives in each of the caller's chats.
+func (w *mediaWorld) perChat(t *testing.T, filter store.MediaSearchFilter, query string) []globalKey {
+	t.Helper()
+	ctx := context.Background()
+	var out []globalKey
+	for _, peer := range []struct {
+		peerType store.PeerType
+		peerID   int64
+	}{{store.PeerTypeUser, w.other.ID}, {store.PeerTypeChat, w.chat.ID}} {
+		msgs, _, err := w.s.SearchFilteredMessages(ctx, w.caller.ID, peer.peerType, peer.peerID, query, filter, 0, 0, 0, 0, 100)
+		if err != nil {
+			t.Fatalf("search chat: %v", err)
+		}
+		for _, m := range msgs {
+			out = append(out, globalKey{peerType: peer.peerType, peerID: peer.peerID, msgID: m.LocalID})
+		}
+	}
+	posts, _, err := w.s.SearchFilteredChannelPosts(ctx, w.caller.ID, w.channel.ID, query, filter, 0, 100)
+	if err != nil {
+		t.Fatalf("search channel: %v", err)
+	}
+	for _, p := range posts {
+		out = append(out, globalKey{peerType: store.PeerTypeChannel, peerID: w.channel.ID, msgID: p.LocalID})
+	}
+	return out
+}
+
+func sortedKeys(keys []globalKey) []globalKey {
+	out := slices.Clone(keys)
+	slices.SortFunc(out, func(a, b globalKey) int {
+		if a.peerType != b.peerType {
+			return int(a.peerType) - int(b.peerType)
+		}
+		if a.peerID != b.peerID {
+			return int(a.peerID - b.peerID)
+		}
+		return int(a.msgID - b.msgID)
+	})
+	return out
+}
+
+func hitDate(h store.GlobalSearchHit) time.Time {
+	if h.Post != nil {
+		return h.Post.Date
+	}
+	return h.Owned.Date
+}
+
+func TestSearchGlobalMediaPagesEachFilterAcrossEveryChatKind(t *testing.T) {
+	t.Parallel()
+	w := newMediaWorld(t)
+	for _, test := range globalMediaFilters {
+		t.Run(test.name, func(t *testing.T) {
+			want := w.perChat(t, test.filter, "")
+			if len(want) != 3*test.hits {
+				t.Fatalf("per-chat search finds %d, want %d", len(want), 3*test.hits)
+			}
+			for _, limit := range []int{1, 2, 100} {
+				hits := w.pages(t, test.filter, "", limit)
+				if got := sortedKeys(keysOf(hits)); !slices.Equal(got, sortedKeys(want)) {
+					t.Fatalf("limit %d: hits = %v, want %v", limit, got, sortedKeys(want))
+				}
+				if !slices.IsSortedFunc(hits, func(a, b store.GlobalSearchHit) int { return hitDate(b).Compare(hitDate(a)) }) {
+					t.Fatalf("limit %d: hits are not newest first", limit)
+				}
+			}
+		})
+	}
+}
+
+func TestSearchGlobalMediaNarrowsByText(t *testing.T) {
+	t.Parallel()
+	w := newMediaWorld(t)
+	w.private(t, "quarterly report", w.file(t, "doc"))
+	w.group(t, "quarterly report", w.file(t, "doc"))
+	w.post(t, "quarterly report", w.file(t, "doc"))
+	w.post(t, "quarterly report without a file", 0)
+
+	want := w.perChat(t, store.MediaSearchFilterDocument, "quarterly")
+	if len(want) != 3 {
+		t.Fatalf("per-chat search finds %d, want 3", len(want))
+	}
+	got := sortedKeys(keysOf(w.pages(t, store.MediaSearchFilterDocument, "quarterly", 2)))
+	if !slices.Equal(got, sortedKeys(want)) {
+		t.Fatalf("hits = %v, want %v", got, sortedKeys(want))
+	}
+	for _, test := range globalMediaFilters {
+		if hits := w.pages(t, test.filter, "zzzznothing", 10); len(hits) != 0 {
+			t.Fatalf("%s: text without a match returned %d hits", test.name, len(hits))
+		}
+	}
+}
+
+func TestSearchGlobalMediaWithoutAMatchIsEmpty(t *testing.T) {
+	t.Parallel()
+	s := open(t)
+	alice := mustUser(t, s, "+15551348101")
+	bob := mustUser(t, s, "+15551348102")
+	send(t, s, bob, alice, "no media here", 48101)
+	for _, test := range globalMediaFilters {
+		hits, err := s.SearchGlobalMedia(context.Background(), alice.ID, test.filter, "", nil, 10)
+		if err != nil || len(hits) != 0 {
+			t.Fatalf("%s: hits = %d, err = %v, want an empty page", test.name, len(hits), err)
+		}
+	}
+	if _, err := s.SearchGlobalMedia(context.Background(), alice.ID, store.MediaSearchFilterPoll, "", nil, 10); err == nil {
+		t.Fatal("poll filter was accepted")
+	}
+}
+
+// Every way a caller loses a message must hide it on the first page and on a
+// page reached by a cursor taken while the message was still visible.
+func TestSearchGlobalMediaHidesWhatTheCallerCanNoLongerRead(t *testing.T) {
+	t.Parallel()
+	past := time.Now().Add(-time.Hour)
+	exec := func(t *testing.T, w *mediaWorld, query string, args ...any) {
+		t.Helper()
+		if err := store.ExecStoreSQLForTest(context.Background(), w.s, query, args...); err != nil {
+			t.Fatalf("change state: %v", err)
+		}
+	}
+	cases := []struct {
+		name string
+		// lose removes access and returns the peer kind that must disappear.
+		lose func(t *testing.T, w *mediaWorld) store.PeerType
+	}{
+		{name: "channel left", lose: func(t *testing.T, w *mediaWorld) store.PeerType {
+			t.Helper()
+			if _, err := w.s.LeaveChannel(context.Background(), w.channel.ID, w.caller.ID); err != nil {
+				t.Fatalf("leave: %v", err)
+			}
+			return store.PeerTypeChannel
+		}},
+		{name: "channel banned", lose: func(t *testing.T, w *mediaWorld) store.PeerType {
+			t.Helper()
+			if err := w.s.SetChannelBan(context.Background(), w.channel.ID, w.other.ID, w.caller.ID, nil, true); err != nil {
+				t.Fatalf("ban: %v", err)
+			}
+			return store.PeerTypeChannel
+		}},
+		{name: "below the readable start", lose: func(t *testing.T, w *mediaWorld) store.PeerType {
+			t.Helper()
+			exec(t, w, `UPDATE channel_participants SET available_min_id = 1000 WHERE channel_id = $1 AND user_id = $2`,
+				w.channel.ID, w.caller.ID)
+			return store.PeerTypeChannel
+		}},
+		{name: "channel deleted", lose: func(t *testing.T, w *mediaWorld) store.PeerType {
+			t.Helper()
+			exec(t, w, `UPDATE channels SET deleted_at = $2 WHERE id = $1`, w.channel.ID, past)
+			return store.PeerTypeChannel
+		}},
+		{name: "post deleted", lose: func(t *testing.T, w *mediaWorld) store.PeerType {
+			t.Helper()
+			exec(t, w, `UPDATE channel_messages SET deleted = true WHERE channel_id = $1`, w.channel.ID)
+			return store.PeerTypeChannel
+		}},
+		{name: "post expired", lose: func(t *testing.T, w *mediaWorld) store.PeerType {
+			t.Helper()
+			exec(t, w, `UPDATE channel_messages SET expires_at = $2 WHERE channel_id = $1`, w.channel.ID, past)
+			return store.PeerTypeChannel
+		}},
+		{name: "removed from the group", lose: func(t *testing.T, w *mediaWorld) store.PeerType {
+			t.Helper()
+			if _, _, _, err := w.s.RemoveChatUser(context.Background(), w.chat.ID, w.caller.ID, w.other.ID); err != nil {
+				t.Fatalf("remove: %v", err)
+			}
+			return store.PeerTypeChat
+		}},
+		{name: "message deleted", lose: func(t *testing.T, w *mediaWorld) store.PeerType {
+			t.Helper()
+			exec(t, w, `UPDATE messages SET deleted = true WHERE owner_id = $1 AND peer_type = 1`, w.caller.ID)
+			return store.PeerTypeUser
+		}},
+		{name: "message expired", lose: func(t *testing.T, w *mediaWorld) store.PeerType {
+			t.Helper()
+			exec(t, w, `UPDATE messages SET expires_at = $2 WHERE owner_id = $1 AND peer_type = 1`, w.caller.ID, past)
+			return store.PeerTypeUser
+		}},
+	}
+	for _, test := range cases {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			w := newMediaWorld(t)
+			ctx := context.Background()
+			before := w.pages(t, store.MediaSearchFilterDocument, "", 100)
+			if len(before) != 18 {
+				t.Fatalf("before: %d hits, want 18", len(before))
+			}
+			newest := before[0]
+			cursor := &store.GlobalSearchCursor{Rate: newest.Rate, PeerType: newest.PeerType, PeerID: newest.PeerID, MsgID: hitID(newest)}
+
+			lost := test.lose(t, w)
+
+			first := w.pages(t, store.MediaSearchFilterDocument, "", 100)
+			next, err := w.s.SearchGlobalMedia(ctx, w.caller.ID, store.MediaSearchFilterDocument, "", cursor, 100)
+			if err != nil {
+				t.Fatalf("page by cursor: %v", err)
+			}
+			for name, hits := range map[string][]store.GlobalSearchHit{"first page": first, "cursor page": next} {
+				if len(hits) == 0 {
+					t.Fatalf("%s is empty, want the other chats", name)
+				}
+				for _, hit := range hits {
+					if hit.PeerType == lost {
+						t.Fatalf("%s serves %+v after access was lost", name, keysOf([]store.GlobalSearchHit{hit}))
+					}
+				}
+			}
+			if len(first) != 12 {
+				t.Fatalf("first page = %d hits, want the 12 of the other chats", len(first))
+			}
+		})
+	}
+}
+
+// A ban or a removal that lands between the key read and the body read still
+// stops the row.
+func TestSearchGlobalMediaRechecksAccessWhenReadingBodies(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	for _, test := range []struct {
+		name string
+		lost store.PeerType
+		lose func(w *mediaWorld) error
+	}{
+		{name: "channel ban", lost: store.PeerTypeChannel, lose: func(w *mediaWorld) error {
+			return w.s.SetChannelBan(ctx, w.channel.ID, w.other.ID, w.caller.ID, nil, true)
+		}},
+		{name: "group removal", lost: store.PeerTypeChat, lose: func(w *mediaWorld) error {
+			_, _, _, err := w.s.RemoveChatUser(ctx, w.chat.ID, w.caller.ID, w.other.ID)
+			return err
+		}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			w := newMediaWorld(t)
+			var once sync.Once
+			store.SetSearchPageHook(w.s, func() {
+				once.Do(func() {
+					if err := test.lose(w); err != nil {
+						t.Errorf("lose access: %v", err)
+					}
+				})
+			})
+			hits, err := w.s.SearchGlobalMedia(ctx, w.caller.ID, store.MediaSearchFilterDocument, "", nil, 100)
+			if err != nil && !errors.Is(err, store.ErrSearchContended) {
+				t.Fatalf("search: %v", err)
+			}
+			if len(hits) != 12 {
+				t.Fatalf("hits = %d, want the 12 the caller can still read", len(hits))
+			}
+			for _, hit := range hits {
+				if hit.PeerType == test.lost {
+					t.Fatalf("served %+v after access was lost", keysOf([]store.GlobalSearchHit{hit}))
+				}
+			}
+		})
+	}
+}
+
+// A link filter follows the text through an edit, in both directions.
+func TestSearchGlobalMediaLinksFollowAnEdit(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	s := open(t)
+	alice := mustUser(t, s, "+15551348201")
+	bob := mustUser(t, s, "+15551348202")
+	sent := send(t, s, bob, alice, "no link yet", 48201)
+
+	count := func() int {
+		t.Helper()
+		hits, err := s.SearchGlobalMedia(ctx, alice.ID, store.MediaSearchFilterURL, "", nil, 10)
+		if err != nil {
+			t.Fatalf("search links: %v", err)
+		}
+		return len(hits)
+	}
+	if got := count(); got != 0 {
+		t.Fatalf("before edit: %d links, want 0", got)
+	}
+	for _, step := range []struct {
+		text string
+		want int
+	}{{"now www.example.org", 1}, {"gone again", 0}} {
+		if _, _, err := s.EditMessage(ctx, bob.ID, sent.LocalID, step.text); err != nil {
+			t.Fatalf("edit: %v", err)
+		}
+		if got := count(); got != step.want {
+			t.Fatalf("after edit to %q: %d links, want %d", step.text, got, step.want)
+		}
+	}
+}

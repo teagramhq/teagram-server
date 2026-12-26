@@ -786,7 +786,34 @@ const schemaCheckQuery = `
 	       EXISTS(SELECT 1 FROM pg_catalog.pg_attribute
 	              WHERE attrelid = to_regclass('public.files')
 	                AND attname = 'document_attributes' AND attnum > 0
-	                AND NOT attisdropped)`
+	                AND NOT attisdropped),
+	       (SELECT count(*) = 2 FROM pg_catalog.pg_attribute
+	              WHERE attrelid IN (to_regclass('public.messages'), to_regclass('public.channel_messages'))
+	                AND attname = 'media_kinds' AND attnum > 0 AND NOT attisdropped),
+	       (SELECT count(*) = 21 FROM pg_catalog.pg_index
+	              WHERE indisvalid AND indexrelid = ANY (ARRAY[
+	                  to_regclass('public.messages_private_document_idx'),
+	                  to_regclass('public.messages_group_document_idx'),
+	                  to_regclass('public.channel_messages_document_idx'),
+	                  to_regclass('public.messages_private_photo_idx'),
+	                  to_regclass('public.messages_group_photo_idx'),
+	                  to_regclass('public.channel_messages_photo_idx'),
+	                  to_regclass('public.messages_private_video_idx'),
+	                  to_regclass('public.messages_group_video_idx'),
+	                  to_regclass('public.channel_messages_video_idx'),
+	                  to_regclass('public.messages_private_gif_idx'),
+	                  to_regclass('public.messages_group_gif_idx'),
+	                  to_regclass('public.channel_messages_gif_idx'),
+	                  to_regclass('public.messages_private_voice_idx'),
+	                  to_regclass('public.messages_group_voice_idx'),
+	                  to_regclass('public.channel_messages_voice_idx'),
+	                  to_regclass('public.messages_private_music_idx'),
+	                  to_regclass('public.messages_group_music_idx'),
+	                  to_regclass('public.channel_messages_music_idx'),
+	                  to_regclass('public.messages_private_link_idx'),
+	                  to_regclass('public.messages_group_link_idx'),
+	                  to_regclass('public.channel_messages_link_idx')
+	              ]::regclass[]))`
 
 // checkSchema fails fast when the database has not been migrated to the current
 // version, turning a confusing runtime "column does not exist" into a clear
@@ -803,8 +830,8 @@ const schemaCheckQuery = `
 // exactly the un-migrated state this is here to refuse.
 // getDialogs also requires the dialog-count table and a valid page index.
 func (s *Store) checkSchema(ctx context.Context, q queryRower) error {
-	var hasParticipants, hasFanoutID, hasEvents, hasUserStatus, hasEncryptedEvents, hasFwdFromID, hasReactions, hasPinnedChat, hasPinnedChannel, hasNameTsv, hasRateLimits, hasNotifySettings, hasSendCodeIP, hasSignInFail, hasLoginMode, hasAuthorizationTTL, hasAdminSessions, hasPartSize, hasPartBlobKey, hasPartPayload, hasMessageFileIdx, hasPartBlobKeyIdx, hasBlockedUsers, hasRegistrationInvites, hasRegistrationInviteLiveIdx, hasServerAdministration, hasFileSubtypeRights, hasValidatedFileSubtypeRights, hasFileMediaMetadata, hasValidatedFileMediaMetadata, hasLanguageCatalog, hasChannelReadState, hasFleetSnapshots, hasFleetLiveAccounts, hasSRPChallenges, hasAuthKeysEverBound, hasValidatedAuthKeysEverBound, hasChatPhotoColumns, hasChatPhotoPair, hasChatPhotoOwnership, hasChatPhotoIndex, hasChatPhotoReceiptIndex, hasOwnerDialogCounts, hasDialogsOwnerPageIdx, hasUserLastActivity, hasUserDeletedAt, hasUserHandleHold, hasFileDocumentAttributes bool
-	err := q.QueryRow(ctx, schemaCheckQuery).Scan(&hasParticipants, &hasFanoutID, &hasEvents, &hasUserStatus, &hasEncryptedEvents, &hasFwdFromID, &hasReactions, &hasPinnedChat, &hasPinnedChannel, &hasNameTsv, &hasRateLimits, &hasNotifySettings, &hasSendCodeIP, &hasSignInFail, &hasLoginMode, &hasAuthorizationTTL, &hasAdminSessions, &hasPartSize, &hasPartBlobKey, &hasPartPayload, &hasMessageFileIdx, &hasPartBlobKeyIdx, &hasBlockedUsers, &hasRegistrationInvites, &hasRegistrationInviteLiveIdx, &hasServerAdministration, &hasFileSubtypeRights, &hasValidatedFileSubtypeRights, &hasFileMediaMetadata, &hasValidatedFileMediaMetadata, &hasLanguageCatalog, &hasChannelReadState, &hasFleetSnapshots, &hasFleetLiveAccounts, &hasSRPChallenges, &hasAuthKeysEverBound, &hasValidatedAuthKeysEverBound, &hasChatPhotoColumns, &hasChatPhotoPair, &hasChatPhotoOwnership, &hasChatPhotoIndex, &hasChatPhotoReceiptIndex, &hasOwnerDialogCounts, &hasDialogsOwnerPageIdx, &hasUserLastActivity, &hasUserDeletedAt, &hasUserHandleHold, &hasFileDocumentAttributes)
+	var hasParticipants, hasFanoutID, hasEvents, hasUserStatus, hasEncryptedEvents, hasFwdFromID, hasReactions, hasPinnedChat, hasPinnedChannel, hasNameTsv, hasRateLimits, hasNotifySettings, hasSendCodeIP, hasSignInFail, hasLoginMode, hasAuthorizationTTL, hasAdminSessions, hasPartSize, hasPartBlobKey, hasPartPayload, hasMessageFileIdx, hasPartBlobKeyIdx, hasBlockedUsers, hasRegistrationInvites, hasRegistrationInviteLiveIdx, hasServerAdministration, hasFileSubtypeRights, hasValidatedFileSubtypeRights, hasFileMediaMetadata, hasValidatedFileMediaMetadata, hasLanguageCatalog, hasChannelReadState, hasFleetSnapshots, hasFleetLiveAccounts, hasSRPChallenges, hasAuthKeysEverBound, hasValidatedAuthKeysEverBound, hasChatPhotoColumns, hasChatPhotoPair, hasChatPhotoOwnership, hasChatPhotoIndex, hasChatPhotoReceiptIndex, hasOwnerDialogCounts, hasDialogsOwnerPageIdx, hasUserLastActivity, hasUserDeletedAt, hasUserHandleHold, hasFileDocumentAttributes, hasMediaKinds, hasMediaKindIndexes bool
+	err := q.QueryRow(ctx, schemaCheckQuery).Scan(&hasParticipants, &hasFanoutID, &hasEvents, &hasUserStatus, &hasEncryptedEvents, &hasFwdFromID, &hasReactions, &hasPinnedChat, &hasPinnedChannel, &hasNameTsv, &hasRateLimits, &hasNotifySettings, &hasSendCodeIP, &hasSignInFail, &hasLoginMode, &hasAuthorizationTTL, &hasAdminSessions, &hasPartSize, &hasPartBlobKey, &hasPartPayload, &hasMessageFileIdx, &hasPartBlobKeyIdx, &hasBlockedUsers, &hasRegistrationInvites, &hasRegistrationInviteLiveIdx, &hasServerAdministration, &hasFileSubtypeRights, &hasValidatedFileSubtypeRights, &hasFileMediaMetadata, &hasValidatedFileMediaMetadata, &hasLanguageCatalog, &hasChannelReadState, &hasFleetSnapshots, &hasFleetLiveAccounts, &hasSRPChallenges, &hasAuthKeysEverBound, &hasValidatedAuthKeysEverBound, &hasChatPhotoColumns, &hasChatPhotoPair, &hasChatPhotoOwnership, &hasChatPhotoIndex, &hasChatPhotoReceiptIndex, &hasOwnerDialogCounts, &hasDialogsOwnerPageIdx, &hasUserLastActivity, &hasUserDeletedAt, &hasUserHandleHold, &hasFileDocumentAttributes, &hasMediaKinds, &hasMediaKindIndexes)
 	if err != nil {
 		return fmt.Errorf("schema check: %w", err)
 	}
@@ -814,7 +841,7 @@ func (s *Store) checkSchema(ctx context.Context, q queryRower) error {
 	if hasPartPayload {
 		return errors.New("database schema is not migrated: obsolete column upload_parts.payload is present; run: atlas migrate apply --env local")
 	}
-	if !hasParticipants || !hasFanoutID || !hasEvents || !hasUserStatus || !hasEncryptedEvents || !hasFwdFromID || !hasReactions || !hasPinnedChat || !hasPinnedChannel || !hasNameTsv || !hasRateLimits || !hasNotifySettings || !hasSendCodeIP || !hasSignInFail || !hasLoginMode || !hasAuthorizationTTL || !hasAdminSessions || !hasPartBlobKey || !hasMessageFileIdx || !hasPartBlobKeyIdx || !hasBlockedUsers || !hasRegistrationInvites || !hasRegistrationInviteLiveIdx || !hasServerAdministration || !hasFileSubtypeRights || !hasValidatedFileSubtypeRights || !hasFileMediaMetadata || !hasValidatedFileMediaMetadata || !hasLanguageCatalog || !hasChannelReadState || !hasFleetSnapshots || !hasFleetLiveAccounts || !hasSRPChallenges || !hasAuthKeysEverBound || !hasValidatedAuthKeysEverBound || !hasChatPhotoColumns || !hasChatPhotoPair || !hasChatPhotoOwnership || !hasChatPhotoIndex || !hasChatPhotoReceiptIndex || !hasOwnerDialogCounts || !hasDialogsOwnerPageIdx || !hasUserLastActivity || !hasUserDeletedAt || !hasUserHandleHold || !hasFileDocumentAttributes {
+	if !hasParticipants || !hasFanoutID || !hasEvents || !hasUserStatus || !hasEncryptedEvents || !hasFwdFromID || !hasReactions || !hasPinnedChat || !hasPinnedChannel || !hasNameTsv || !hasRateLimits || !hasNotifySettings || !hasSendCodeIP || !hasSignInFail || !hasLoginMode || !hasAuthorizationTTL || !hasAdminSessions || !hasPartBlobKey || !hasMessageFileIdx || !hasPartBlobKeyIdx || !hasBlockedUsers || !hasRegistrationInvites || !hasRegistrationInviteLiveIdx || !hasServerAdministration || !hasFileSubtypeRights || !hasValidatedFileSubtypeRights || !hasFileMediaMetadata || !hasValidatedFileMediaMetadata || !hasLanguageCatalog || !hasChannelReadState || !hasFleetSnapshots || !hasFleetLiveAccounts || !hasSRPChallenges || !hasAuthKeysEverBound || !hasValidatedAuthKeysEverBound || !hasChatPhotoColumns || !hasChatPhotoPair || !hasChatPhotoOwnership || !hasChatPhotoIndex || !hasChatPhotoReceiptIndex || !hasOwnerDialogCounts || !hasDialogsOwnerPageIdx || !hasUserLastActivity || !hasUserDeletedAt || !hasUserHandleHold || !hasFileDocumentAttributes || !hasMediaKinds || !hasMediaKindIndexes {
 		return errors.New("database schema is not migrated; run: atlas migrate apply --env local")
 	}
 	return nil

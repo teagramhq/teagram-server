@@ -1483,6 +1483,52 @@ func testSmokeSharedMediaSearch(t *testing.T) {
 	}
 	testSmokePrivateSubtypeMediaSearch(t, f, a, b)
 	testSmokeChannelSharedMediaSearch(t, f, a, b)
+	testSmokeGlobalSharedMediaSearch(t, f, b)
+}
+
+// testSmokeGlobalSharedMediaSearch opens the search tabs across all chats, with
+// the request the client sends: no text, a media filter and limit 0.
+func testSmokeGlobalSharedMediaSearch(t *testing.T, f *smokeFixture, viewer *smokeClient) {
+	t.Helper()
+	cases := []struct {
+		name   string
+		filter tg.MessagesFilterClass
+		want   string
+	}{
+		{name: "files", filter: &tg.InputMessagesFilterDocument{}, want: "shared-media-document-smoke"},
+		{name: "links", filter: &tg.InputMessagesFilterURL{}, want: "shared-media-link-smoke https://example.test/shared-media"},
+		{name: "media", filter: &tg.InputMessagesFilterPhotoVideo{}, want: "private-shared-video-smoke"},
+		{name: "music", filter: &tg.InputMessagesFilterMusic{}, want: "private-shared-music-smoke"},
+		{name: "voice", filter: &tg.InputMessagesFilterRoundVoice{}, want: "private-shared-voice-smoke"},
+	}
+	for _, tc := range cases {
+		var texts []string
+		if err := viewer.call(f.ctx, func(ctx context.Context, api *tg.Client) error {
+			response, err := api.MessagesSearchGlobal(ctx, &tg.MessagesSearchGlobalRequest{
+				Filter: tc.filter, OffsetPeer: &tg.InputPeerEmpty{},
+			})
+			if err != nil {
+				return err
+			}
+			slice, ok := response.(*tg.MessagesMessagesSlice)
+			if !ok {
+				return fmt.Errorf("messages.searchGlobal result = %T, want *tg.MessagesMessagesSlice", response)
+			}
+			for _, class := range slice.Messages {
+				message, ok := class.(*tg.Message)
+				if !ok || message.Media == nil && tc.name != "links" {
+					return fmt.Errorf("%s hit = %T, want a message with media", tc.name, class)
+				}
+				texts = append(texts, message.Message)
+			}
+			return nil
+		}); err != nil {
+			t.Fatalf("%s tab: %v", tc.name, err)
+		}
+		if !slices.Contains(texts, tc.want) {
+			t.Fatalf("%s tab = %q, want it to hold %q", tc.name, texts, tc.want)
+		}
+	}
 }
 
 func testSmokePrivateSubtypeMediaSearch(t *testing.T, f *smokeFixture, sender, viewer *smokeClient) {
