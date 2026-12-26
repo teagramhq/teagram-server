@@ -482,6 +482,90 @@ func TestResentRequestScopedToKeyAndSession(t *testing.T) {
 	})
 }
 
+// TestResentRequestIsRememberedAcrossSwitches: leaving a key and session does
+// not forget what ran there, so a resend after coming back runs nothing.
+func TestResentRequestIsRememberedAcrossSwitches(t *testing.T) {
+	t.Parallel()
+	const msgID, otherID = 1 << 32, 2 << 32
+	request := &tg.HelpGetConfigRequest{}
+	keyA, keyB := rebindTestKey(), makeTestKey(0x22)
+
+	for name, test := range map[string]struct {
+		// between are the frames that run before the resend.
+		between func(t *testing.T) [][]byte
+		// results is how many the request gets in all.
+		results int
+	}{
+		"another session": {
+			between: func(t *testing.T) [][]byte {
+				t.Helper()
+				return [][]byte{clientFrame(t, keyA, 43, otherID, request)}
+			},
+			results: 2,
+		},
+		"another key": {
+			between: func(t *testing.T) [][]byte {
+				t.Helper()
+				return [][]byte{clientFrame(t, keyB, 42, otherID, request)}
+			},
+			results: 2,
+		},
+		"as many sessions as are kept": {
+			between: func(t *testing.T) (frames [][]byte) {
+				t.Helper()
+				for i := range int64(mtproto.RPCReplayMaxParked) {
+					frames = append(frames, clientFrame(t, keyA, 43+i, otherID+4*i, request))
+				}
+				return frames
+			},
+			results: 2,
+		},
+		// The session is forgotten by now, so the resend gets no answer.
+		"more sessions than are kept": {
+			between: func(t *testing.T) (frames [][]byte) {
+				t.Helper()
+				for i := range int64(mtproto.RPCReplayMaxParked + 1) {
+					frames = append(frames, clientFrame(t, keyA, 43+i, otherID+4*i, request))
+				}
+				return frames
+			},
+			results: 1,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			keys := &keyRingStore{keys: map[[8]byte]crypto.AuthKey{keyA.ID: keyA, keyB.ID: keyB}, user: 7}
+			h := &countingHandler{reply: revokingReply}
+			frames := slices.Concat(
+				[][]byte{clientFrame(t, keyA, 42, msgID, request)},
+				test.between(t),
+				[][]byte{clientFrame(t, keyA, 42, msgID, request)},
+			)
+			conn := &recordingFrameConn{frames: frames}
+			srv := mtproto.New(exchange.PrivateKey{}, 2, keys, h, nil)
+			if err := srv.ServeConn(context.Background(), conn); !errors.Is(err, io.EOF) {
+				t.Fatalf("ServeConn = %v, want io.EOF once the script is exhausted", err)
+			}
+			// The request's answers are all under its own key.
+			conn.sent = slices.DeleteFunc(conn.sent, func(frame []byte) bool {
+				return !bytes.HasPrefix(frame, keyA.ID[:])
+			})
+			bodies := conn.replies(t, keyA)
+
+			if got := h.calls[msgID]; got != 1 {
+				t.Fatalf("handler ran %d times, want 1", got)
+			}
+			results := resultsFor(bodies, msgID)
+			if len(results) != test.results {
+				t.Fatalf("got %d results, want %d", len(results), test.results)
+			}
+			if len(results) == 2 && !slices.Equal(results[0], results[1]) {
+				t.Errorf("resend was not answered from the first execution: %x", results)
+			}
+		})
+	}
+}
+
 // TestResentRequestStillRunningIsDropped covers a duplicate whose first copy
 // has not produced a result: it must neither execute nor be answered.
 func TestResentRequestStillRunningIsDropped(t *testing.T) {

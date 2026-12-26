@@ -85,15 +85,19 @@ func (r *peerFrameReader) run() {
 	// Recheck the queued frames unless the taken one still holds them: a request
 	// may have been answered, or have grown too old to execute.
 	recheck := func() {
+		var own []queuedAck
 		if unadmitted != nil && loopHold != nil {
 			if held, lapses := r.conn.stillHeld(unadmitted); held {
 				loopHold.lapses.Store(lapses)
 			} else {
 				loopHold = nil
+				// Dispatch may be long in admitting the frame, and its receipts
+				// wait on nothing now. Those it has claimed are not sent early.
+				own, unadmitted.held = unadmitted.held, nil
 			}
 		}
 		if loopHold = loopHold.active(); loopHold == nil {
-			r.resumeHeldAcks(queue)
+			r.resumeHeldAcks(queue, own...)
 		}
 	}
 	enabled, requested, ended := false, false, false
@@ -248,10 +252,13 @@ func boundInflated(queue []peerFrameResult) {
 // A receive can overlap admission. Recheck frames classified under another
 // session, and held ones, whose wait may have ended. Stop at the first switch
 // or unresolved authorization change, and report whether one keeps later frames
-// on hold.
-func (r *peerFrameReader) resumeHeldAcks(queue []peerFrameResult) bool {
+// on hold. taken is what the frame dispatch has releases ahead of them.
+func (r *peerFrameReader) resumeHeldAcks(queue []peerFrameResult, taken ...queuedAck) bool {
 	binding := r.conn.ackBinding.Load()
 	var ready []queuedAck
+	if len(taken) > 0 && taken[0].readAhead.binding == binding {
+		ready = taken
+	}
 	hold := false
 	r.queuedLapse = 0
 	for i := range queue {
@@ -291,7 +298,9 @@ func (r *peerFrameReader) resumeHeldAcks(queue []peerFrameResult) bool {
 // earlier copy under the same admission, so acknowledging or dispatching
 // either copy counts for both.
 func (r *peerFrameReader) adoptReceipts(a *readAheadAckAdmission, ahead []peerFrameResult) {
-	if a == nil || len(a.held) == 0 {
+	// A frame that holds its own shares its receipts with no earlier copy: they
+	// are listed once for every time it is judged.
+	if a == nil || a.authBinding || len(a.held) == 0 {
 		return
 	}
 	earlier := make(map[int64]*readAheadReceipt)

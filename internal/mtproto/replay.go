@@ -38,6 +38,9 @@ const (
 	// Retaining an encoder pins its complete object graph, so keep that window
 	// small and drop changed-family resends after their source is released.
 	rpcReplayMaxSources = 32
+	// A connection keeps what ran in this many scopes it has left. They share
+	// one more rpcReplayMaxBytes of results and the evicted ID budget.
+	rpcReplayMaxParked = 8
 )
 
 // The lines for a content request dropped over who it first ran for.
@@ -53,8 +56,9 @@ const (
 const badMsgIDTooLow = 16
 
 // rpcOwnerLedger remembers who each content request first ran for, for the life
-// of the connection. The replay cache forgets a session when the connection
-// leaves it, so only this stops a resend from running again for someone else.
+// of the connection. The replay cache keeps only so many scopes, and so many
+// requests in each, so this is what still stops a resend from running again
+// for someone else, or at all in a scope the cache forgot.
 // It is guarded by writeMu.
 type rpcOwnerLedger struct {
 	owners map[rpcMessage]rpcOwner
@@ -124,23 +128,40 @@ func (l *rpcOwnerLedger) forgetOldest() {
 	l.order = l.order[1:]
 	forgotten := rpcFloor{msgID: oldest.msgID, owner: l.owners[oldest]}
 	delete(l.owners, oldest)
-	if floor, ok := l.floors[oldest.scope]; ok {
-		l.floors[oldest.scope] = floor.merge(forgotten)
+	l.addFloor(oldest.scope, forgotten)
+}
+
+// seal refuses every request of scope up to msgID, whoever it is for: the replay
+// cache forgot the scope, so any of them may have run.
+func (l *rpcOwnerLedger) seal(scope rpcScope, msgID int64) {
+	l.order = slices.DeleteFunc(l.order, func(msg rpcMessage) bool {
+		if msg.scope != scope {
+			return false
+		}
+		delete(l.owners, msg)
+		return true
+	})
+	l.addFloor(scope, rpcFloor{msgID: msgID, mixed: true})
+}
+
+func (l *rpcOwnerLedger) addFloor(scope rpcScope, added rpcFloor) {
+	if floor, ok := l.floors[scope]; ok {
+		l.floors[scope] = floor.merge(added)
 		return
 	}
 	if l.floors == nil {
 		l.floors = make(map[rpcScope]rpcFloor)
 	}
-	l.floors[oldest.scope] = forgotten
-	l.floorOrder = append(l.floorOrder, oldest.scope)
+	l.floors[scope] = added
+	l.floorOrder = append(l.floorOrder, scope)
 	if len(l.floorOrder) <= rpcReplayMaxEntries {
 		return
 	}
 	// A client that keeps changing sessions must not grow the ledger.
-	scope := l.floorOrder[0]
+	first := l.floorOrder[0]
 	l.floorOrder = l.floorOrder[1:]
-	dropped := l.floors[scope]
-	delete(l.floors, scope)
+	dropped := l.floors[first]
+	delete(l.floors, first)
 	if l.overflow != nil {
 		dropped = l.overflow.merge(dropped)
 	}
@@ -162,8 +183,8 @@ const (
 // within the msg_id acceptance window instead of executing it twice. It is
 // guarded by writeMu.
 //
-// A key or session change clears it; an owner change deliberately does not, so
-// that a resend never runs again. A self-revocation unbinds the key between a
+// A key or session change parks it, and a change back resumes it; an owner
+// change deliberately does not, so that a resend never runs again. A self-revocation unbinds the key between a
 // request and its resend. Whether a stored result may still be sent is for
 // rpcReplayResult.answers to decide.
 type rpcReplayCache struct {
@@ -198,6 +219,9 @@ type rpcReplayCache struct {
 	// answered is shared with the ACK bindings of this scope. reset drops it
 	// with the results.
 	answered *answeredRequests
+	// parked holds the scopes left, the latest last. Only the current cache has
+	// any.
+	parked []*rpcReplayCache
 }
 
 // answeredRequests lists the latest requests answered in one cipher key and
@@ -270,6 +294,87 @@ func (r *rpcReplayCache) reset(authKey, session int64) {
 	*r = rpcReplayCache{authKey: authKey, session: session}
 }
 
+// switchTo parks the current scope and resumes authKey and session, so that
+// what ran there is still known on the way back. When that leaves more than
+// rpcReplayMaxParked scopes, the one left longest ago is forgotten and returned
+// with the highest msg_id it ran.
+func (r *rpcReplayCache) switchTo(authKey, session int64) (forgotten rpcScope, highest int64, ok bool) {
+	if r.authKey == authKey && r.session == session {
+		return rpcScope{}, 0, false
+	}
+	parked := r.parked
+	r.parked = nil
+	if len(r.order) > 0 || r.lowWater > 0 {
+		left := *r
+		left.releaseSources()
+		parked = append(parked, &left)
+	}
+	if i := slices.IndexFunc(parked, func(p *rpcReplayCache) bool {
+		return p.authKey == authKey && p.session == session
+	}); i >= 0 {
+		*r = *parked[i]
+		parked = slices.Delete(parked, i, i+1)
+	} else {
+		r.reset(authKey, session)
+	}
+	if len(parked) > rpcReplayMaxParked {
+		oldest := parked[0]
+		parked = slices.Delete(parked, 0, 1)
+		forgotten, ok = rpcScope{authKey: oldest.authKey, session: oldest.session}, true
+		highest = oldest.lowWater
+		if len(oldest.order) > 0 {
+			highest = max(highest, slices.Max(oldest.order))
+		}
+	}
+	bytes := 0
+	for _, scope := range slices.Backward(parked) {
+		if bytes+scope.bytes > rpcReplayMaxBytes {
+			scope.releaseResults()
+		}
+		bytes += scope.bytes
+	}
+	r.parked = parked
+	return forgotten, highest, ok
+}
+
+// switchReplayLocked makes the replay cache serve authKey and session. writeMu
+// must be held.
+func (c *Conn) switchReplayLocked(authKey, session int64) {
+	if scope, highest, forgot := c.rpcReplay.switchTo(authKey, session); forgot {
+		c.rpcOwners.seal(scope, highest)
+	}
+}
+
+// releaseSources lets go of every source encoder, and with it the object graph
+// it pins.
+func (r *rpcReplayCache) releaseSources() {
+	for _, msgID := range r.sourceOrder {
+		if result := r.results[msgID]; result != nil {
+			result.message = nil
+		}
+	}
+	r.sourceOrder = nil
+}
+
+// releaseResults drops every stored result, so a resend is silently dropped.
+func (r *rpcReplayCache) releaseResults() {
+	for msgID := range r.results {
+		r.results[msgID] = nil
+	}
+	r.sourceOrder = nil
+	r.bytes = 0
+}
+
+// evictedIDs counts the IDs remembered as evicted in every scope kept.
+func (r *rpcReplayCache) evictedIDs(now time.Time) int {
+	count := len(r.recentlyEvictedIDs) - r.recentlyEvictedHead
+	for _, scope := range r.parked {
+		scope.pruneRecentlyEvicted(now)
+		count += len(scope.recentlyEvictedIDs) - scope.recentlyEvictedHead
+	}
+	return count
+}
+
 // begin records msgID as dispatched unless it was seen before or the bounded
 // tombstone budget is full. It reports how to treat a duplicate and any result
 // to answer it with. A changed-family duplicate whose source encoder aged out
@@ -281,7 +386,8 @@ func (r *rpcReplayCache) begin(authKey, session, msgID int64, legacyLayer bool) 
 	if r.authKey != authKey || r.session != session {
 		r.reset(authKey, session)
 	}
-	r.pruneRecentlyEvicted(time.Now())
+	now := time.Now()
+	r.pruneRecentlyEvicted(now)
 	if result, ok := r.results[msgID]; ok {
 		if result == nil {
 			return rpcReplayDrop, nil
@@ -297,7 +403,7 @@ func (r *rpcReplayCache) begin(authKey, session, msgID int64, legacyLayer bool) 
 		}
 		return rpcReplayTooLow, nil
 	}
-	if len(r.recentlyEvictedIDs)-r.recentlyEvictedHead >= rpcReplayAdmissionTombstones {
+	if r.evictedIDs(now) >= rpcReplayAdmissionTombstones {
 		return rpcReplayRateLimited, nil
 	}
 	if r.results == nil {
@@ -478,15 +584,24 @@ func (r *rpcReplayCache) pruneRecentlyEvicted(now time.Time) {
 	}
 }
 
+// retryAfter is how long until the first evicted IDs of any scope kept expire,
+// and at least a second.
 func (r *rpcReplayCache) retryAfter(now time.Time) time.Duration {
+	wait, found := r.untilExpiry(now)
+	for _, scope := range r.parked {
+		if other, ok := scope.untilExpiry(now); ok && (!found || other < wait) {
+			wait, found = other, true
+		}
+	}
+	return max(wait, time.Second)
+}
+
+func (r *rpcReplayCache) untilExpiry(now time.Time) (time.Duration, bool) {
 	if r.recentlyEvictedBatchHead >= len(r.recentlyEvictedBatches) || r.recentlyEvictedEpoch.IsZero() {
-		return time.Second
+		return 0, false
 	}
 	elapsed := now.Sub(r.recentlyEvictedEpoch)
-	if wait := r.recentlyEvictedBatches[r.recentlyEvictedBatchHead].expiresAfter - elapsed; wait > time.Second {
-		return wait
-	}
-	return time.Second
+	return r.recentlyEvictedBatches[r.recentlyEvictedBatchHead].expiresAfter - elapsed, true
 }
 
 func requestAuthKeyID(req *Request) int64 {
@@ -548,6 +663,7 @@ func (c *Conn) admitContentRPC(req *Request) (bool, error) {
 	c.writeMu.Lock()
 	layer, known := c.DeclaredLayer()
 	legacyLayer := layercompat.NeedsLegacyConstructors(layer, known)
+	c.switchReplayLocked(requestCipherKeyID(req), req.SessionID)
 	verdict, result := c.rpcReplay.begin(requestCipherKeyID(req), req.SessionID, req.MsgID, legacyLayer)
 	message := rpcMessage{scope: rpcScope{authKey: requestCipherKeyID(req), session: req.SessionID}, msgID: req.MsgID}
 	_, taken := c.rpcOwners.owners[message]
@@ -594,7 +710,7 @@ func (c *Conn) admitContentRPC(req *Request) (bool, error) {
 				return false, fmt.Errorf("re-encode duplicate result for declared layer %d: %w", layer, sendErr)
 			}
 		}
-		sendErr = c.sendLockedWithWriteTime(writeCtx, proto.MessageServerResponse, &bin.Buffer{Buf: slices.Clone(wire)}, c.replyStamp(req), false)
+		sendErr = c.sendLockedWithWriteTime(writeCtx, proto.MessageServerResponse, &bin.Buffer{Buf: slices.Clone(wire)}, c.replyStamp(req), true)
 	case rpcReplayTooLow:
 		b, err := encodeBadMsgTooLow(req)
 		if err != nil {
@@ -602,7 +718,7 @@ func (c *Conn) admitContentRPC(req *Request) (bool, error) {
 			return false, err
 		}
 		c.answeredLocked(req.MsgID)
-		sendErr = c.sendLockedWithWriteTime(writeCtx, proto.MessageServerResponse, &b, c.replyStamp(req), false)
+		sendErr = c.sendLockedWithWriteTime(writeCtx, proto.MessageServerResponse, &b, c.replyStamp(req), true)
 	case rpcReplayRateLimited:
 		wait := c.rpcReplay.retryAfter(time.Now())
 		seconds := int((wait + time.Second - 1) / time.Second)

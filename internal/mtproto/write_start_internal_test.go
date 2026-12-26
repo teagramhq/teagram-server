@@ -316,8 +316,9 @@ type chunkGateConn struct {
 
 func (c *chunkGateConn) Write(p []byte) (int, error) {
 	n, err := c.Conn.Write(p)
-	// The library's write buffer comes from net/http and holds 4 KiB.
-	if len(p) == 4<<10 && p[0] == webSocketBinaryFrame && c.armed.CompareAndSwap(true, false) {
+	// The library's write buffer comes from net/http and holds 4 KiB, and a
+	// reply's writes keep their last byte back.
+	if len(p) == 4<<10-1 && p[0] == webSocketBinaryFrame && c.armed.CompareAndSwap(true, false) {
 		close(c.held)
 		<-c.release
 	}

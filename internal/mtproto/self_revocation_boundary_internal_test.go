@@ -1285,12 +1285,27 @@ func TestFrameBoundaryIsTheSerialReplyWriteStart(t *testing.T) {
 	}
 }
 
-// A logOut answer stalls partway through its write when the peer is not reading.
-// The client cannot act on it before its last byte, so a frame received
-// meanwhile is queued behind it.
-func TestFrameReadWhileLogOutAnswerWriteStallsIsQueued(t *testing.T) {
+// An answer stalls partway through its write when the peer is not reading. The
+// client cannot act on it before its last byte, so a frame received meanwhile
+// is queued behind it, and does not run once the key lost its user: to the
+// answered request itself, or to another connection meanwhile.
+func TestFrameReadWhileAnswerWriteStallsIsQueued(t *testing.T) {
 	t.Parallel()
-	const logoutID, nextID, ackID = 1 << 32, 2 << 32, 3 << 32
+	for name, first := range map[string]bin.Encoder{
+		"logOut":     &tg.AuthLogOutRequest{},
+		"rpc_result": &tg.HelpGetNearestDCRequest{},
+		"pong":       &mt.PingRequest{PingID: 1},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			testFrameReadWhileAnswerWriteStalls(t, first)
+		})
+	}
+}
+
+func testFrameReadWhileAnswerWriteStalls(t *testing.T, first bin.Encoder) {
+	t.Helper()
+	const firstID, nextID, ackID = 1 << 32, 2 << 32, 3 << 32
 	key := ackTestKey()
 	store := &logoutReadAheadAckStore{key: key}
 	store.user.Store(7)
@@ -1301,7 +1316,9 @@ func TestFrameReadWhileLogOutAnswerWriteStallsIsQueued(t *testing.T) {
 		return c.SendResult(req, &tg.BoolTrue{})
 	})
 	dispatcher.Fallback(HandlerFunc(func(c *Conn, req *Request) error {
-		later.Add(1)
+		if req.MsgID == nextID {
+			later.Add(1)
+		}
 		return c.SendResult(req, &tg.BoolTrue{})
 	}))
 	server := New(exchange.PrivateKey{}, 2, store, UnpackInvoke(dispatcher), nil)
@@ -1335,7 +1352,7 @@ func TestFrameReadWhileLogOutAnswerWriteStallsIsQueued(t *testing.T) {
 	if _, err := client.Write(codec.IntermediateClientStart[:]); err != nil {
 		t.Fatalf("send codec tag: %v", err)
 	}
-	send(logoutID, &tg.AuthLogOutRequest{})
+	send(firstID, first)
 	var created bin.Buffer
 	if err := (codec.Intermediate{}).Read(client, &created); err != nil {
 		t.Fatalf("read new_session_created: %v", err)
@@ -1346,6 +1363,9 @@ func TestFrameReadWhileLogOutAnswerWriteStallsIsQueued(t *testing.T) {
 	if _, err := io.ReadFull(client, head[:]); err != nil {
 		t.Fatalf("read the start of the answer: %v", err)
 	}
+	// Another connection unbinds the key, if the request did not; no eviction
+	// reaches this one.
+	store.user.Store(0)
 	send(nextID, &tg.HelpGetConfigRequest{})
 	// The reader takes this only once it has stamped the frame above.
 	send(ackID, &mt.MsgsAck{MsgIDs: []int64{1}})

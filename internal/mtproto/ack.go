@@ -53,7 +53,9 @@ type readAheadAckAdmission struct {
 	messageID      int64
 	authBinding    bool
 	missingBinding bool
-	held           []queuedAck // owned by the peer reader until the preceding hold clears
+	// held is owned by the peer reader until the preceding hold clears, or, when
+	// authBinding, until the frame's own wait ends.
+	held []queuedAck
 	// One per held entry. Owned by the peer reader until dispatch takes the frame.
 	receipts []*readAheadReceipt
 	// lapses is the newest msg_id of the changes behind authBinding, 0 when
@@ -868,25 +870,38 @@ func (c *Conn) classifyReadAheadAcks(frame []byte, binding *readAheadAckBinding,
 		// A copy: the listing must not keep the frame's inflated bodies alive.
 		listed := *changes
 		admission.authBinding, admission.lapses, admission.changes = true, newest, &listed
+		// The frame's own receipts are listed too: its wait can end once
+		// dispatch has taken it and before dispatch admits it. A queued frame
+		// is judged again after every answer, so they are listed once.
+		if inspection.own == nil || inspection.own.binding != binding {
+			own := &readAheadAckAdmission{binding: binding}
+			own.listReceipts(msg.MessageID, msg.SeqNo, typeID, body)
+			inspection.own = own
+		}
+		admission.held, admission.receipts = inspection.own.held, inspection.own.receipts
 		return admission
 	}
+	admission.listReceipts(msg.MessageID, msg.SeqNo, typeID, body)
+	return admission
+}
+
+// listReceipts gives each content message of a frame the receipt it may be
+// acknowledged with ahead of dispatch.
+func (a *readAheadAckAdmission) listReceipts(msgID int64, seqNo int32, typeID uint32, body *bin.Buffer) {
 	if typeID == proto.MessageContainerTypeID {
 		var container proto.MessageContainer
 		if err := container.Decode(body); err != nil {
-			return admission
+			return
 		}
-		admission.held = containerAcks(container.Messages)
-	} else if needsAck(int(msg.SeqNo), typeID) {
-		admission.held = []queuedAck{{
-			messageID: msg.MessageID, rpcTypeID: typeID, typeIDKnown: true,
-		}}
+		a.held = containerAcks(container.Messages)
+	} else if needsAck(int(seqNo), typeID) {
+		a.held = []queuedAck{{messageID: msgID, rpcTypeID: typeID, typeIDKnown: true}}
 	}
-	for i := range admission.held {
-		receipt := &readAheadReceipt{binding: binding, messageID: admission.held[i].messageID}
-		admission.held[i].readAhead, admission.held[i].early = receipt, true
-		admission.receipts = append(admission.receipts, receipt)
+	for i := range a.held {
+		receipt := &readAheadReceipt{binding: a.binding, messageID: a.held[i].messageID}
+		a.held[i].readAhead, a.held[i].early = receipt, true
+		a.receipts = append(a.receipts, receipt)
 	}
-	return admission
 }
 
 // stillHeld judges a frame dispatch has taken, but not yet admitted, again: a

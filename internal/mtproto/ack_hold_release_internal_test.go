@@ -1192,11 +1192,17 @@ func TestExpiredChangeAtABarrierIsAcknowledged(t *testing.T) {
 // that waits on it. What that frame held for is then judged again.
 func TestDependencyFailingDuringDispatchLookupReleasesHeldAcks(t *testing.T) {
 	t.Parallel()
-	for name, fails := range map[string]bool{"fails": true, "succeeds": false} {
+	for name, test := range map[string]struct{ fails, container bool }{
+		"fails":                 {fails: true},
+		"succeeds":              {},
+		"fails in container":    {fails: true, container: true},
+		"succeeds in container": {container: true},
+	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			synctest.Test(t, func(t *testing.T) {
 				const countersID, slowID, logOutID, lastID = 1 << 32, 2 << 32, 3 << 32, 4 << 32
+				const configID, containerID = logOutID + 4, logOutID + 8
 				key := ackTestKey()
 				store := &blockedDispatchStore{
 					logoutReadAheadAckStore: &logoutReadAheadAckStore{key: key},
@@ -1208,7 +1214,7 @@ func TestDependencyFailingDuringDispatchLookupReleasesHeldAcks(t *testing.T) {
 					switch req.MsgID {
 					case countersID:
 						<-counters
-						if fails {
+						if test.fails {
 							return c.SendErr(req, tgerr.New(400, "PEER_ID_INVALID"))
 						}
 					case slowID:
@@ -1219,7 +1225,18 @@ func TestDependencyFailingDuringDispatchLookupReleasesHeldAcks(t *testing.T) {
 
 				s.send(countersID, &tg.MessagesGetSearchCountersRequest{Peer: &tg.InputPeerEmpty{}})
 				s.send(slowID, &tg.HelpGetConfigRequest{})
-				s.send(logOutID, &tg.InvokeAfterMsgRequest{MsgID: countersID, Query: &tg.AuthLogOutRequest{}})
+				logOut := &tg.InvokeAfterMsgRequest{MsgID: countersID, Query: &tg.AuthLogOutRequest{}}
+				// What the waiting frame carries, each owed a receipt of its own.
+				waiting := []int64{logOutID}
+				if test.container {
+					waiting = append(waiting, configID)
+					s.send(containerID, &proto.MessageContainer{Messages: []proto.Message{
+						containerMessage(t, logOutID, logOut),
+						containerMessage(t, configID, &tg.HelpGetConfigRequest{}),
+					}})
+				} else {
+					s.send(logOutID, logOut)
+				}
 				// The logOut has been read ahead, so the next lookup is dispatch's.
 				store.blockNext.Store(true)
 				close(slow)
@@ -1236,8 +1253,13 @@ func TestDependencyFailingDuringDispatchLookupReleasesHeldAcks(t *testing.T) {
 
 				close(counters)
 				synctest.Wait()
-				if got := s.ackedAtDeadline(lastID); got != fails {
-					t.Errorf("acknowledged once the dependency finished = %t, want %t", got, fails)
+				if got := s.ackedAtDeadline(lastID); got != test.fails {
+					t.Errorf("acknowledged once the dependency finished = %t, want %t", got, test.fails)
+				}
+				for _, id := range waiting {
+					if got := hasAckMessageID(t, s.wire.registrationTestFrameConn, s.key, id); got != test.fails {
+						t.Errorf("waiting request %#x acknowledged = %t, want %t", id, got, test.fails)
+					}
 				}
 
 				close(store.release)

@@ -270,11 +270,11 @@ type Conn struct {
 	rpcOutcomes    [64]rpcOutcome
 	rpcOutcomeNext int
 	rpcOutcomeSize int
-	// lastUserRemovedResultAt is when the last write started of the answer to
+	// lastUserRemovedResultAt is when the last byte was written of the answer to
 	// the request that took the key's user away: a self-revocation or a staged
 	// password login. Other RPC results cannot move this boundary.
 	lastUserRemovedResultAt atomic.Int64
-	// serveReplyAt is when the last write started of the latest answer the serve
+	// serveReplyAt is when the last byte was written of the latest answer the serve
 	// loop gave. A frame received before it waited behind the request it answers.
 	serveReplyAt atomic.Int64
 
@@ -1039,7 +1039,7 @@ func (c *Conn) setKeyWithIdentity(resolution AuthKeyResolution) {
 	// their first execution, a committed bind still answers invokeAfterMsg in the
 	// next frame, and a queued RPC is still acknowledged during a slow one.
 	if cipherChanged {
-		c.rpcReplay.reset(cipherKeyID, c.sessionID)
+		c.switchReplayLocked(cipherKeyID, c.sessionID)
 		c.resetRPCOutcomesLocked()
 		c.pendingAcks = nil
 	}
@@ -1074,7 +1074,7 @@ func (c *Conn) setSessionLocked(id int64) {
 		c.resetDialogFilterRecoveryLocked(c.owner, id)
 		c.resetRPCOutcomesLocked()
 		c.pendingAcks = nil
-		c.rpcReplay.reset(c.authKey.IntID(), id)
+		c.switchReplayLocked(c.authKey.IntID(), id)
 	}
 }
 
@@ -1342,10 +1342,11 @@ func (c *Conn) sendAnswer(ctx context.Context, t proto.MessageType, message bin.
 	if answered != 0 {
 		c.answeredLocked(answered)
 	}
-	return c.sendLockedWithWriteTime(ctx, t, &b, onWrite, false)
+	return c.sendLockedWithWriteTime(ctx, t, &b, onWrite, onWrite != nil)
 }
 
-// replyStamp records the write start of an answer the serve loop gives req. It
+// replyStamp records when the last byte of an answer the serve loop gives req
+// was written. It
 // is nil for one written off the loop, which no frame waits behind.
 func (c *Conn) replyStamp(req *Request) func(time.Time) {
 	if req.offServeLoop {
@@ -1362,12 +1363,11 @@ func (c *Conn) sendLocked(ctx context.Context, t proto.MessageType, b *bin.Buffe
 }
 
 // onWrite, when set, runs once Send succeeds and gets the time the last socket
-// write of the message started. The client can have the message, and send its
-// next frame, from then on, even before Send returns; a frame received while the
-// message still waits to be written cannot be a reply to it. A transport that
-// cannot tell gives the time Send was called. beforeLastByte, for a message
-// whose time bars later frames, moves that time to the write of its last byte,
-// so that frames received while the rest is stalled count as earlier.
+// write of the message started. A transport that cannot tell gives the time Send
+// was called. beforeLastByte, for a message whose time bars later frames, moves
+// that time to the write of its last byte: the client can have the message, and
+// send its next frame, only from then on, even before Send returns, so a frame
+// received while the message waits or is stalled partway counts as earlier.
 func (c *Conn) sendLockedWithWriteTime(ctx context.Context, t proto.MessageType, b *bin.Buffer, onWrite func(time.Time), beforeLastByte bool) error {
 	if err := c.writeContextError(ctx); err != nil {
 		return fmt.Errorf("send: %w", err)
@@ -2075,7 +2075,7 @@ func (c *Conn) sendResult(req *Request, msg bin.Encoder, onSuccess func()) error
 				if stamp := c.replyStamp(req); stamp != nil {
 					stamp(startedAt)
 				}
-			}, removedUser)
+			}, removedUser || !req.offServeLoop)
 			if sendErr != nil {
 				req.rpcResult = RPCResultTransportFailure
 				return

@@ -417,6 +417,8 @@ type frameInspection struct {
 	// gzips is keyed by a gzip's encoded bytes.
 	gzips   map[string]inflatedGZIP
 	changes bodyChanges
+	// own is the receipts of a frame that holds its own, under own.binding.
+	own *readAheadAckAdmission
 }
 
 type inflatedGZIP struct {
