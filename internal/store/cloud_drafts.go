@@ -153,12 +153,11 @@ func (s *Store) saveCloudDraft(ctx context.Context, ownerID int64, peerType Peer
 	// Every draft write holds the owner lock taken above, so the version cannot
 	// change between this read and the delete.
 	if onlyVersion != nil {
-		key := PeerDialogKey{PeerType: peerType, PeerID: peerID}
-		drafts, e := cloudDraftsForPeers(ctx, qtx, ownerID, []PeerDialogKey{key})
+		current, found, e := cloudDraftStateForPeer(ctx, qtx, ownerID, PeerDialogKey{PeerType: peerType, PeerID: peerID})
 		if e != nil {
 			return false, time.Time{}, e
 		}
-		if current, ok := drafts[key]; !ok || !current.UpdatedAt.Equal(*onlyVersion) {
+		if !found || !current.HasDraft || !current.Draft.UpdatedAt.Equal(*onlyVersion) {
 			return false, time.Time{}, nil
 		}
 	}
@@ -249,7 +248,11 @@ func cloudDraftsForPeers(ctx context.Context, q Querier, ownerID int64, peers []
 // CloudDraftStateForPeer returns the latest current value or clear marker for
 // one peer. Missing or no-longer-visible peers return found=false.
 func (s *Store) CloudDraftStateForPeer(ctx context.Context, ownerID int64, peer PeerDialogKey) (CloudDraftChange, bool, error) {
-	row, err := s.q.CloudDraftStateForPeer(ctx, db.CloudDraftStateForPeerParams{
+	return cloudDraftStateForPeer(ctx, s.q, ownerID, peer)
+}
+
+func cloudDraftStateForPeer(ctx context.Context, q Querier, ownerID int64, peer PeerDialogKey) (CloudDraftChange, bool, error) {
+	row, err := q.CloudDraftStateForPeer(ctx, db.CloudDraftStateForPeerParams{
 		OwnerID: ownerID, PeerType: int16(peer.PeerType), PeerID: peer.PeerID,
 	})
 	if errors.Is(err, pgx.ErrNoRows) {

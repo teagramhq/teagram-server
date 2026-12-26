@@ -455,6 +455,7 @@ func (h *handlers) handleSendMessageAfterReplyOnConn(c *mtproto.Conn, r *mtproto
 		return nil, nil, nil, err
 	}
 	h.rememberSentDraft(r, req.ClearDraft, peerType, toID)
+	defer h.clearSentDraft(r)
 	if peerType == store.PeerTypeChannel {
 		res, err := h.sendChannelMessage(r, toID, &req, replyToMsgID, messageEntities)
 		return res, nil, nil, err
@@ -567,7 +568,7 @@ func (h *handlers) handleSendMessageAfterReplyOnConn(c *mtproto.Conn, r *mtproto
 	if toID != r.UserID && recipientPts > 0 {
 		h.notify(r.Ctx, toID)
 	}
-	h.clearSentDraft(r, !duplicate)
+	commitSentDraft(r, !duplicate)
 
 	users, err := h.twoUsers(r.Ctx, r.UserID, toID)
 	if err != nil {
@@ -739,7 +740,7 @@ func (h *handlers) sendChatMessageAfterReplyOnConn(c *mtproto.Conn, r *mtproto.R
 		skipSender = r.UserID
 	}
 	h.notifyOwners(r.Ctx, perOwner, skipSender)
-	h.clearSentDraft(r, !duplicate)
+	commitSentDraft(r, !duplicate)
 
 	recipients := make(map[int64]bool, len(perOwner))
 	for uid := range perOwner {
