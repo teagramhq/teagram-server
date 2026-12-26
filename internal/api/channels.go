@@ -1012,6 +1012,7 @@ func (h *handlers) sendChannelMessage(r *mtproto.Request, channelID int64, req *
 	if !dup {
 		h.notifyChannelPost(r.Ctx, channelID)
 	}
+	commitSentDraft(r, !dup)
 	broadcast, kindErr := h.channelIsBroadcast(r.Ctx, channelID)
 	if kindErr != nil {
 		h.log.Error("load channel kind for send", "user_id", r.UserID, "channel_id", channelID, "err", kindErr)

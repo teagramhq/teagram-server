@@ -79,6 +79,9 @@ func (h *handlers) handleSendMultiMediaAfterReplyOnConn(c *mtproto.Conn, r *mtpr
 		return nil, nil, nil, err
 	}
 
+	h.rememberSentDraft(r, req.ClearDraft, peerType, toID)
+	defer h.clearSentDraft(r)
+
 	randomIDs := make([]int64, len(items))
 	for i, item := range items {
 		randomIDs[i] = item.RandomID
@@ -176,6 +179,7 @@ func (h *handlers) handleSendMultiMediaAfterReplyOnConn(c *mtproto.Conn, r *mtpr
 		if !result.Duplicate {
 			h.notifyChannelPost(r.Ctx, toID)
 		}
+		commitSentDraft(r, !result.Duplicate)
 		return h.channelAlbumResponse(r, toID, result)
 	}
 
@@ -245,6 +249,7 @@ func (h *handlers) handleSendMultiMediaAfterReplyOnConn(c *mtproto.Conn, r *mtpr
 		}
 		notifyCommitted = func() { h.clearSenderAndNotify(attempt, r) }
 	}
+	commitSentDraft(r, true)
 
 	res, err := h.userAlbumUpdates(r, peerType, toID, result)
 	if err != nil {

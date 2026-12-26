@@ -1266,6 +1266,22 @@ func testSmokeCloudDrafts(t *testing.T) {
 		t.Fatalf("getDialogs with cloud draft: %v", err)
 	}
 	assertCloudDraftInDialogs(t, listed, b.ID, "smoke cloud draft", false, 0)
+
+	if err := a1.call(f.ctx, func(ctx context.Context, api *tg.Client) error {
+		_, err := api.MessagesSendMessage(ctx, &tg.MessagesSendMessageRequest{
+			Peer: peerUser(a1.id, b.ID), Message: "smoke cloud draft", RandomID: 1049122, ClearDraft: true,
+		})
+		return err
+	}); err != nil {
+		t.Fatalf("send with clear_draft: %v", err)
+	}
+	cleared := recvOrCtx(t, f.ctx, a2.push.drafts, "same-owner draft clear after send")
+	if _, ok := cleared.Draft.(*tg.DraftMessageEmpty); !ok {
+		t.Fatalf("draft after send = %T, want *tg.DraftMessageEmpty", cleared.Draft)
+	}
+	if message, ok := allDraftMessage(t, f.ctx, a2, &tg.PeerUser{UserID: b.ID}); ok {
+		t.Fatalf("getAllDrafts after send still returns %q", message)
+	}
 }
 
 func testSmokeGetAllDrafts(t *testing.T) {

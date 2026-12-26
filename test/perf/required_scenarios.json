@@ -16,6 +16,7 @@
   "channels.getParticipants",
   "upload.getFile first part",
   "messages.sendMessage private",
+  "messages.sendMessage private clear draft",
   "messages.sendMessage channel",
   "channel post fan-out",
   "messages.readHistory",
