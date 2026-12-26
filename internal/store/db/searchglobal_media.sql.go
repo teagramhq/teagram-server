@@ -13,26 +13,39 @@ import (
 
 const searchGlobalDocuments = `-- name: SearchGlobalDocuments :many
 
-WITH private_hits AS (
-    SELECT m.date AS date,
-           m.peer_type AS peer_type,
-           m.peer_id AS peer_id,
-           m.local_id AS msg_id
-    FROM messages AS m
-    WHERE m.owner_id = $2::bigint
-      AND m.peer_type = 1
-      AND m.deleted = false
-      AND (m.media_kinds & 2) <> 0
-      AND (m.expires_at IS NULL OR m.expires_at > statement_timestamp())
-      AND ($3::text = ''
-           OR m.message_tsv @@ plainto_tsquery('simple', $3))
-      AND m.date <= $4::timestamptz
-      AND ($5::bool = false
-           OR m.date < $6::timestamptz
-           OR (1::smallint, m.peer_id, m.local_id)
-               < ($7::smallint, $8::bigint,
-                  $9::bigint))
-    ORDER BY m.date DESC, m.peer_id DESC, m.local_id DESC
+WITH lifetimes (ttl_period, live_after) AS (
+    VALUES (0, '-infinity'::timestamptz),
+           (86400, statement_timestamp() - make_interval(secs => 86400)),
+           (604800, statement_timestamp() - make_interval(secs => 604800)),
+           (2592000, statement_timestamp() - make_interval(secs => 2592000))
+), private_hits AS (
+    SELECT hit.date AS date,
+           1::smallint AS peer_type,
+           hit.peer_id AS peer_id,
+           hit.local_id AS msg_id
+    FROM lifetimes AS lifetime
+    CROSS JOIN LATERAL (
+        SELECT m.date, m.peer_id, m.local_id
+        FROM messages AS m
+        WHERE m.owner_id = $2::bigint
+          AND m.peer_type = 1
+          AND m.deleted = false
+          AND (m.media_kinds & 2) <> 0
+          AND m.ttl_period = lifetime.ttl_period
+          AND m.date > lifetime.live_after
+          AND (m.expires_at IS NULL OR m.expires_at > statement_timestamp())
+          AND ($3::text = ''
+               OR m.message_tsv @@ plainto_tsquery('simple', $3))
+          AND m.date <= $4::timestamptz
+          AND ($5::bool = false
+               OR m.date < $6::timestamptz
+               OR (1::smallint, m.peer_id, m.local_id)
+                   < ($7::smallint, $8::bigint,
+                      $9::bigint))
+        ORDER BY m.date DESC, m.peer_id DESC, m.local_id DESC
+        LIMIT $1::int
+    ) AS hit
+    ORDER BY hit.date DESC, hit.peer_id DESC, hit.local_id DESC
     LIMIT $1::int
 ), group_hits AS (
     SELECT hit.date AS date,
@@ -40,6 +53,7 @@ WITH private_hits AS (
            member.chat_id AS peer_id,
            hit.local_id AS msg_id
     FROM chat_participants AS member
+    CROSS JOIN lifetimes AS lifetime
     CROSS JOIN LATERAL (
         SELECT m.date, m.local_id
         FROM messages AS m
@@ -48,6 +62,8 @@ WITH private_hits AS (
           AND m.peer_id = member.chat_id
           AND m.deleted = false
           AND (m.media_kinds & 2) <> 0
+          AND m.ttl_period = lifetime.ttl_period
+          AND m.date > lifetime.live_after
           AND (m.expires_at IS NULL OR m.expires_at > statement_timestamp())
           AND ($3::text = ''
                OR m.message_tsv @@ plainto_tsquery('simple', $3))
@@ -71,6 +87,7 @@ WITH private_hits AS (
     FROM channel_participants AS member
     JOIN users AS viewer ON viewer.id = member.user_id AND viewer.deleted_at IS NULL
     JOIN channels AS channel ON channel.id = member.channel_id AND channel.deleted_at IS NULL
+    CROSS JOIN lifetimes AS lifetime
     CROSS JOIN LATERAL (
         SELECT cm.date, cm.local_id
         FROM channel_messages AS cm
@@ -78,15 +95,16 @@ WITH private_hits AS (
           AND cm.deleted = false
           AND cm.action_type = 0
           AND (cm.media_kinds & 2) <> 0
+          AND cm.ttl_period = lifetime.ttl_period
           AND cm.local_id > member.available_min_id
-          AND cm.date >= coalesce((
+          AND cm.date >= greatest(lifetime.live_after, coalesce((
               SELECT below.date - interval '1 hour'
               FROM channel_messages AS below
               WHERE below.channel_id = member.channel_id
                 AND below.local_id <= member.available_min_id
               ORDER BY below.local_id DESC
               LIMIT 1
-          ), '-infinity'::timestamptz)
+          ), '-infinity'::timestamptz))
           AND (cm.expires_at IS NULL OR cm.expires_at > statement_timestamp())
           AND ($3::text = ''
                OR cm.message_tsv @@ plainto_tsquery('simple', $3))
@@ -139,15 +157,21 @@ type SearchGlobalDocumentsRow struct {
 // what messages.search matches in each of the caller's chats. Rows come from
 // three sources, each already filtered by a partial index on the message rows:
 // private chats by date across the account; basic groups the caller is in now,
-// one index range per chat; channels the caller is an unbanned member of, one
-// range per channel. So a page costs the page and the number of chats, not the
-// messages that do not match. With a text, matching also walks the caller's rows
-// of that kind that lack the words.
+// per chat; channels the caller is an unbanned member of, per channel. So a page
+// costs the page and the number of chats, not the messages that do not match.
+// With a text, matching also walks the caller's rows of that kind that lack the
+// words.
+//
+// Expired rows stay in the indexes until the sweeper deletes them, so no range
+// may walk them. A message lives for one of four periods and its expires_at is
+// date plus that period, so each source reads one range per lifetime, from the
+// oldest date still alive. Only the set-TTL notices carry a period without an
+// expiry, and they have neither a file nor a text to find.
 //
 // tie_hi is an index bound, not only a tie break: without a cursor the caller
-// passes a date past every row. A channel range stops an hour before the newest
-// post under the caller's history floor, so hidden history is never walked; the
-// hour covers a post dated by a transaction that waited to get its id.
+// passes a date past every row. A channel range also stops an hour before the
+// newest post under the caller's history floor, so hidden history is never
+// walked; the hour covers a post dated by a transaction that waited for its id.
 func (q *Queries) SearchGlobalDocuments(ctx context.Context, arg SearchGlobalDocumentsParams) ([]SearchGlobalDocumentsRow, error) {
 	rows, err := q.db.Query(ctx, searchGlobalDocuments,
 		arg.Lim,
@@ -184,26 +208,39 @@ func (q *Queries) SearchGlobalDocuments(ctx context.Context, arg SearchGlobalDoc
 }
 
 const searchGlobalGifs = `-- name: SearchGlobalGifs :many
-WITH private_hits AS (
-    SELECT m.date AS date,
-           m.peer_type AS peer_type,
-           m.peer_id AS peer_id,
-           m.local_id AS msg_id
-    FROM messages AS m
-    WHERE m.owner_id = $2::bigint
-      AND m.peer_type = 1
-      AND m.deleted = false
-      AND (m.media_kinds & 8) <> 0
-      AND (m.expires_at IS NULL OR m.expires_at > statement_timestamp())
-      AND ($3::text = ''
-           OR m.message_tsv @@ plainto_tsquery('simple', $3))
-      AND m.date <= $4::timestamptz
-      AND ($5::bool = false
-           OR m.date < $6::timestamptz
-           OR (1::smallint, m.peer_id, m.local_id)
-               < ($7::smallint, $8::bigint,
-                  $9::bigint))
-    ORDER BY m.date DESC, m.peer_id DESC, m.local_id DESC
+WITH lifetimes (ttl_period, live_after) AS (
+    VALUES (0, '-infinity'::timestamptz),
+           (86400, statement_timestamp() - make_interval(secs => 86400)),
+           (604800, statement_timestamp() - make_interval(secs => 604800)),
+           (2592000, statement_timestamp() - make_interval(secs => 2592000))
+), private_hits AS (
+    SELECT hit.date AS date,
+           1::smallint AS peer_type,
+           hit.peer_id AS peer_id,
+           hit.local_id AS msg_id
+    FROM lifetimes AS lifetime
+    CROSS JOIN LATERAL (
+        SELECT m.date, m.peer_id, m.local_id
+        FROM messages AS m
+        WHERE m.owner_id = $2::bigint
+          AND m.peer_type = 1
+          AND m.deleted = false
+          AND (m.media_kinds & 8) <> 0
+          AND m.ttl_period = lifetime.ttl_period
+          AND m.date > lifetime.live_after
+          AND (m.expires_at IS NULL OR m.expires_at > statement_timestamp())
+          AND ($3::text = ''
+               OR m.message_tsv @@ plainto_tsquery('simple', $3))
+          AND m.date <= $4::timestamptz
+          AND ($5::bool = false
+               OR m.date < $6::timestamptz
+               OR (1::smallint, m.peer_id, m.local_id)
+                   < ($7::smallint, $8::bigint,
+                      $9::bigint))
+        ORDER BY m.date DESC, m.peer_id DESC, m.local_id DESC
+        LIMIT $1::int
+    ) AS hit
+    ORDER BY hit.date DESC, hit.peer_id DESC, hit.local_id DESC
     LIMIT $1::int
 ), group_hits AS (
     SELECT hit.date AS date,
@@ -211,6 +248,7 @@ WITH private_hits AS (
            member.chat_id AS peer_id,
            hit.local_id AS msg_id
     FROM chat_participants AS member
+    CROSS JOIN lifetimes AS lifetime
     CROSS JOIN LATERAL (
         SELECT m.date, m.local_id
         FROM messages AS m
@@ -219,6 +257,8 @@ WITH private_hits AS (
           AND m.peer_id = member.chat_id
           AND m.deleted = false
           AND (m.media_kinds & 8) <> 0
+          AND m.ttl_period = lifetime.ttl_period
+          AND m.date > lifetime.live_after
           AND (m.expires_at IS NULL OR m.expires_at > statement_timestamp())
           AND ($3::text = ''
                OR m.message_tsv @@ plainto_tsquery('simple', $3))
@@ -242,6 +282,7 @@ WITH private_hits AS (
     FROM channel_participants AS member
     JOIN users AS viewer ON viewer.id = member.user_id AND viewer.deleted_at IS NULL
     JOIN channels AS channel ON channel.id = member.channel_id AND channel.deleted_at IS NULL
+    CROSS JOIN lifetimes AS lifetime
     CROSS JOIN LATERAL (
         SELECT cm.date, cm.local_id
         FROM channel_messages AS cm
@@ -249,15 +290,16 @@ WITH private_hits AS (
           AND cm.deleted = false
           AND cm.action_type = 0
           AND (cm.media_kinds & 8) <> 0
+          AND cm.ttl_period = lifetime.ttl_period
           AND cm.local_id > member.available_min_id
-          AND cm.date >= coalesce((
+          AND cm.date >= greatest(lifetime.live_after, coalesce((
               SELECT below.date - interval '1 hour'
               FROM channel_messages AS below
               WHERE below.channel_id = member.channel_id
                 AND below.local_id <= member.available_min_id
               ORDER BY below.local_id DESC
               LIMIT 1
-          ), '-infinity'::timestamptz)
+          ), '-infinity'::timestamptz))
           AND (cm.expires_at IS NULL OR cm.expires_at > statement_timestamp())
           AND ($3::text = ''
                OR cm.message_tsv @@ plainto_tsquery('simple', $3))
@@ -342,26 +384,39 @@ func (q *Queries) SearchGlobalGifs(ctx context.Context, arg SearchGlobalGifsPara
 }
 
 const searchGlobalLinks = `-- name: SearchGlobalLinks :many
-WITH private_hits AS (
-    SELECT m.date AS date,
-           m.peer_type AS peer_type,
-           m.peer_id AS peer_id,
-           m.local_id AS msg_id
-    FROM messages AS m
-    WHERE m.owner_id = $2::bigint
-      AND m.peer_type = 1
-      AND m.deleted = false
-      AND m.message ~* '(^|[^[:alnum:]_@])(([[:alpha:]][[:alnum:]+.-]*://|www[.])[^[:space:]]+|[[:alnum:]-]+[.][[:alpha:]]{2,}(:[0-9]{1,5})?(/[[:graph:]]*)?)' -- noqa: LT05
-      AND (m.expires_at IS NULL OR m.expires_at > statement_timestamp())
-      AND ($3::text = ''
-           OR m.message_tsv @@ plainto_tsquery('simple', $3))
-      AND m.date <= $4::timestamptz
-      AND ($5::bool = false
-           OR m.date < $6::timestamptz
-           OR (1::smallint, m.peer_id, m.local_id)
-               < ($7::smallint, $8::bigint,
-                  $9::bigint))
-    ORDER BY m.date DESC, m.peer_id DESC, m.local_id DESC
+WITH lifetimes (ttl_period, live_after) AS (
+    VALUES (0, '-infinity'::timestamptz),
+           (86400, statement_timestamp() - make_interval(secs => 86400)),
+           (604800, statement_timestamp() - make_interval(secs => 604800)),
+           (2592000, statement_timestamp() - make_interval(secs => 2592000))
+), private_hits AS (
+    SELECT hit.date AS date,
+           1::smallint AS peer_type,
+           hit.peer_id AS peer_id,
+           hit.local_id AS msg_id
+    FROM lifetimes AS lifetime
+    CROSS JOIN LATERAL (
+        SELECT m.date, m.peer_id, m.local_id
+        FROM messages AS m
+        WHERE m.owner_id = $2::bigint
+          AND m.peer_type = 1
+          AND m.deleted = false
+          AND m.message ~* '(^|[^[:alnum:]_@])(([[:alpha:]][[:alnum:]+.-]*://|www[.])[^[:space:]]+|[[:alnum:]-]+[.][[:alpha:]]{2,}(:[0-9]{1,5})?(/[[:graph:]]*)?)' -- noqa: LT05
+          AND m.ttl_period = lifetime.ttl_period
+          AND m.date > lifetime.live_after
+          AND (m.expires_at IS NULL OR m.expires_at > statement_timestamp())
+          AND ($3::text = ''
+               OR m.message_tsv @@ plainto_tsquery('simple', $3))
+          AND m.date <= $4::timestamptz
+          AND ($5::bool = false
+               OR m.date < $6::timestamptz
+               OR (1::smallint, m.peer_id, m.local_id)
+                   < ($7::smallint, $8::bigint,
+                      $9::bigint))
+        ORDER BY m.date DESC, m.peer_id DESC, m.local_id DESC
+        LIMIT $1::int
+    ) AS hit
+    ORDER BY hit.date DESC, hit.peer_id DESC, hit.local_id DESC
     LIMIT $1::int
 ), group_hits AS (
     SELECT hit.date AS date,
@@ -369,6 +424,7 @@ WITH private_hits AS (
            member.chat_id AS peer_id,
            hit.local_id AS msg_id
     FROM chat_participants AS member
+    CROSS JOIN lifetimes AS lifetime
     CROSS JOIN LATERAL (
         SELECT m.date, m.local_id
         FROM messages AS m
@@ -377,6 +433,8 @@ WITH private_hits AS (
           AND m.peer_id = member.chat_id
           AND m.deleted = false
           AND m.message ~* '(^|[^[:alnum:]_@])(([[:alpha:]][[:alnum:]+.-]*://|www[.])[^[:space:]]+|[[:alnum:]-]+[.][[:alpha:]]{2,}(:[0-9]{1,5})?(/[[:graph:]]*)?)' -- noqa: LT05
+          AND m.ttl_period = lifetime.ttl_period
+          AND m.date > lifetime.live_after
           AND (m.expires_at IS NULL OR m.expires_at > statement_timestamp())
           AND ($3::text = ''
                OR m.message_tsv @@ plainto_tsquery('simple', $3))
@@ -400,6 +458,7 @@ WITH private_hits AS (
     FROM channel_participants AS member
     JOIN users AS viewer ON viewer.id = member.user_id AND viewer.deleted_at IS NULL
     JOIN channels AS channel ON channel.id = member.channel_id AND channel.deleted_at IS NULL
+    CROSS JOIN lifetimes AS lifetime
     CROSS JOIN LATERAL (
         SELECT cm.date, cm.local_id
         FROM channel_messages AS cm
@@ -407,15 +466,16 @@ WITH private_hits AS (
           AND cm.deleted = false
           AND cm.action_type = 0
           AND cm.message ~* '(^|[^[:alnum:]_@])(([[:alpha:]][[:alnum:]+.-]*://|www[.])[^[:space:]]+|[[:alnum:]-]+[.][[:alpha:]]{2,}(:[0-9]{1,5})?(/[[:graph:]]*)?)' -- noqa: LT05
+          AND cm.ttl_period = lifetime.ttl_period
           AND cm.local_id > member.available_min_id
-          AND cm.date >= coalesce((
+          AND cm.date >= greatest(lifetime.live_after, coalesce((
               SELECT below.date - interval '1 hour'
               FROM channel_messages AS below
               WHERE below.channel_id = member.channel_id
                 AND below.local_id <= member.available_min_id
               ORDER BY below.local_id DESC
               LIMIT 1
-          ), '-infinity'::timestamptz)
+          ), '-infinity'::timestamptz))
           AND (cm.expires_at IS NULL OR cm.expires_at > statement_timestamp())
           AND ($3::text = ''
                OR cm.message_tsv @@ plainto_tsquery('simple', $3))
@@ -500,26 +560,39 @@ func (q *Queries) SearchGlobalLinks(ctx context.Context, arg SearchGlobalLinksPa
 }
 
 const searchGlobalMusic = `-- name: SearchGlobalMusic :many
-WITH private_hits AS (
-    SELECT m.date AS date,
-           m.peer_type AS peer_type,
-           m.peer_id AS peer_id,
-           m.local_id AS msg_id
-    FROM messages AS m
-    WHERE m.owner_id = $2::bigint
-      AND m.peer_type = 1
-      AND m.deleted = false
-      AND (m.media_kinds & 64) <> 0
-      AND (m.expires_at IS NULL OR m.expires_at > statement_timestamp())
-      AND ($3::text = ''
-           OR m.message_tsv @@ plainto_tsquery('simple', $3))
-      AND m.date <= $4::timestamptz
-      AND ($5::bool = false
-           OR m.date < $6::timestamptz
-           OR (1::smallint, m.peer_id, m.local_id)
-               < ($7::smallint, $8::bigint,
-                  $9::bigint))
-    ORDER BY m.date DESC, m.peer_id DESC, m.local_id DESC
+WITH lifetimes (ttl_period, live_after) AS (
+    VALUES (0, '-infinity'::timestamptz),
+           (86400, statement_timestamp() - make_interval(secs => 86400)),
+           (604800, statement_timestamp() - make_interval(secs => 604800)),
+           (2592000, statement_timestamp() - make_interval(secs => 2592000))
+), private_hits AS (
+    SELECT hit.date AS date,
+           1::smallint AS peer_type,
+           hit.peer_id AS peer_id,
+           hit.local_id AS msg_id
+    FROM lifetimes AS lifetime
+    CROSS JOIN LATERAL (
+        SELECT m.date, m.peer_id, m.local_id
+        FROM messages AS m
+        WHERE m.owner_id = $2::bigint
+          AND m.peer_type = 1
+          AND m.deleted = false
+          AND (m.media_kinds & 64) <> 0
+          AND m.ttl_period = lifetime.ttl_period
+          AND m.date > lifetime.live_after
+          AND (m.expires_at IS NULL OR m.expires_at > statement_timestamp())
+          AND ($3::text = ''
+               OR m.message_tsv @@ plainto_tsquery('simple', $3))
+          AND m.date <= $4::timestamptz
+          AND ($5::bool = false
+               OR m.date < $6::timestamptz
+               OR (1::smallint, m.peer_id, m.local_id)
+                   < ($7::smallint, $8::bigint,
+                      $9::bigint))
+        ORDER BY m.date DESC, m.peer_id DESC, m.local_id DESC
+        LIMIT $1::int
+    ) AS hit
+    ORDER BY hit.date DESC, hit.peer_id DESC, hit.local_id DESC
     LIMIT $1::int
 ), group_hits AS (
     SELECT hit.date AS date,
@@ -527,6 +600,7 @@ WITH private_hits AS (
            member.chat_id AS peer_id,
            hit.local_id AS msg_id
     FROM chat_participants AS member
+    CROSS JOIN lifetimes AS lifetime
     CROSS JOIN LATERAL (
         SELECT m.date, m.local_id
         FROM messages AS m
@@ -535,6 +609,8 @@ WITH private_hits AS (
           AND m.peer_id = member.chat_id
           AND m.deleted = false
           AND (m.media_kinds & 64) <> 0
+          AND m.ttl_period = lifetime.ttl_period
+          AND m.date > lifetime.live_after
           AND (m.expires_at IS NULL OR m.expires_at > statement_timestamp())
           AND ($3::text = ''
                OR m.message_tsv @@ plainto_tsquery('simple', $3))
@@ -558,6 +634,7 @@ WITH private_hits AS (
     FROM channel_participants AS member
     JOIN users AS viewer ON viewer.id = member.user_id AND viewer.deleted_at IS NULL
     JOIN channels AS channel ON channel.id = member.channel_id AND channel.deleted_at IS NULL
+    CROSS JOIN lifetimes AS lifetime
     CROSS JOIN LATERAL (
         SELECT cm.date, cm.local_id
         FROM channel_messages AS cm
@@ -565,15 +642,16 @@ WITH private_hits AS (
           AND cm.deleted = false
           AND cm.action_type = 0
           AND (cm.media_kinds & 64) <> 0
+          AND cm.ttl_period = lifetime.ttl_period
           AND cm.local_id > member.available_min_id
-          AND cm.date >= coalesce((
+          AND cm.date >= greatest(lifetime.live_after, coalesce((
               SELECT below.date - interval '1 hour'
               FROM channel_messages AS below
               WHERE below.channel_id = member.channel_id
                 AND below.local_id <= member.available_min_id
               ORDER BY below.local_id DESC
               LIMIT 1
-          ), '-infinity'::timestamptz)
+          ), '-infinity'::timestamptz))
           AND (cm.expires_at IS NULL OR cm.expires_at > statement_timestamp())
           AND ($3::text = ''
                OR cm.message_tsv @@ plainto_tsquery('simple', $3))
@@ -658,27 +736,40 @@ func (q *Queries) SearchGlobalMusic(ctx context.Context, arg SearchGlobalMusicPa
 }
 
 const searchGlobalPhotoVideos = `-- name: SearchGlobalPhotoVideos :many
-WITH photo_private_hits AS (
-    SELECT m.date AS date,
-           m.peer_type AS peer_type,
-           m.peer_id AS peer_id,
-           m.local_id AS msg_id
-    FROM messages AS m
-    WHERE m.owner_id = $2::bigint
-      AND m.peer_type = 1
-      AND m.deleted = false
-      AND (m.media_kinds & 1) <> 0
-      AND $3::bool
-      AND (m.expires_at IS NULL OR m.expires_at > statement_timestamp())
-      AND ($4::text = ''
-           OR m.message_tsv @@ plainto_tsquery('simple', $4))
-      AND m.date <= $5::timestamptz
-      AND ($6::bool = false
-           OR m.date < $7::timestamptz
-           OR (1::smallint, m.peer_id, m.local_id)
-               < ($8::smallint, $9::bigint,
-                  $10::bigint))
-    ORDER BY m.date DESC, m.peer_id DESC, m.local_id DESC
+WITH lifetimes (ttl_period, live_after) AS (
+    VALUES (0, '-infinity'::timestamptz),
+           (86400, statement_timestamp() - make_interval(secs => 86400)),
+           (604800, statement_timestamp() - make_interval(secs => 604800)),
+           (2592000, statement_timestamp() - make_interval(secs => 2592000))
+), photo_private_hits AS (
+    SELECT hit.date AS date,
+           1::smallint AS peer_type,
+           hit.peer_id AS peer_id,
+           hit.local_id AS msg_id
+    FROM lifetimes AS lifetime
+    CROSS JOIN LATERAL (
+        SELECT m.date, m.peer_id, m.local_id
+        FROM messages AS m
+        WHERE m.owner_id = $2::bigint
+          AND m.peer_type = 1
+          AND m.deleted = false
+          AND (m.media_kinds & 1) <> 0
+          AND m.ttl_period = lifetime.ttl_period
+          AND m.date > lifetime.live_after
+          AND $3::bool
+          AND (m.expires_at IS NULL OR m.expires_at > statement_timestamp())
+          AND ($4::text = ''
+               OR m.message_tsv @@ plainto_tsquery('simple', $4))
+          AND m.date <= $5::timestamptz
+          AND ($6::bool = false
+               OR m.date < $7::timestamptz
+               OR (1::smallint, m.peer_id, m.local_id)
+                   < ($8::smallint, $9::bigint,
+                      $10::bigint))
+        ORDER BY m.date DESC, m.peer_id DESC, m.local_id DESC
+        LIMIT $1::int
+    ) AS hit
+    ORDER BY hit.date DESC, hit.peer_id DESC, hit.local_id DESC
     LIMIT $1::int
 ), photo_group_hits AS (
     SELECT hit.date AS date,
@@ -686,6 +777,7 @@ WITH photo_private_hits AS (
            member.chat_id AS peer_id,
            hit.local_id AS msg_id
     FROM chat_participants AS member
+    CROSS JOIN lifetimes AS lifetime
     CROSS JOIN LATERAL (
         SELECT m.date, m.local_id
         FROM messages AS m
@@ -694,6 +786,8 @@ WITH photo_private_hits AS (
           AND m.peer_id = member.chat_id
           AND m.deleted = false
           AND (m.media_kinds & 1) <> 0
+          AND m.ttl_period = lifetime.ttl_period
+          AND m.date > lifetime.live_after
           AND $3::bool
           AND (m.expires_at IS NULL OR m.expires_at > statement_timestamp())
           AND ($4::text = ''
@@ -718,6 +812,7 @@ WITH photo_private_hits AS (
     FROM channel_participants AS member
     JOIN users AS viewer ON viewer.id = member.user_id AND viewer.deleted_at IS NULL
     JOIN channels AS channel ON channel.id = member.channel_id AND channel.deleted_at IS NULL
+    CROSS JOIN lifetimes AS lifetime
     CROSS JOIN LATERAL (
         SELECT cm.date, cm.local_id
         FROM channel_messages AS cm
@@ -725,15 +820,16 @@ WITH photo_private_hits AS (
           AND cm.deleted = false
           AND cm.action_type = 0
           AND (cm.media_kinds & 1) <> 0
+          AND cm.ttl_period = lifetime.ttl_period
           AND cm.local_id > member.available_min_id
-          AND cm.date >= coalesce((
+          AND cm.date >= greatest(lifetime.live_after, coalesce((
               SELECT below.date - interval '1 hour'
               FROM channel_messages AS below
               WHERE below.channel_id = member.channel_id
                 AND below.local_id <= member.available_min_id
               ORDER BY below.local_id DESC
               LIMIT 1
-          ), '-infinity'::timestamptz)
+          ), '-infinity'::timestamptz))
           AND $3::bool
           AND (cm.expires_at IS NULL OR cm.expires_at > statement_timestamp())
           AND ($4::text = ''
@@ -752,27 +848,35 @@ WITH photo_private_hits AS (
     ORDER BY hit.date DESC, member.channel_id DESC, hit.local_id DESC
     LIMIT $1::int
 ), video_private_hits AS (
-    SELECT m.date AS date,
-           m.peer_type AS peer_type,
-           m.peer_id AS peer_id,
-           m.local_id AS msg_id
-    FROM messages AS m
-    WHERE m.owner_id = $2::bigint
-      AND m.peer_type = 1
-      AND m.deleted = false
-      AND (m.media_kinds & 4) <> 0
-      AND $11::bool
-      AND ($3::bool = false OR (m.media_kinds & 1) = 0)
-      AND (m.expires_at IS NULL OR m.expires_at > statement_timestamp())
-      AND ($4::text = ''
-           OR m.message_tsv @@ plainto_tsquery('simple', $4))
-      AND m.date <= $5::timestamptz
-      AND ($6::bool = false
-           OR m.date < $7::timestamptz
-           OR (1::smallint, m.peer_id, m.local_id)
-               < ($8::smallint, $9::bigint,
-                  $10::bigint))
-    ORDER BY m.date DESC, m.peer_id DESC, m.local_id DESC
+    SELECT hit.date AS date,
+           1::smallint AS peer_type,
+           hit.peer_id AS peer_id,
+           hit.local_id AS msg_id
+    FROM lifetimes AS lifetime
+    CROSS JOIN LATERAL (
+        SELECT m.date, m.peer_id, m.local_id
+        FROM messages AS m
+        WHERE m.owner_id = $2::bigint
+          AND m.peer_type = 1
+          AND m.deleted = false
+          AND (m.media_kinds & 4) <> 0
+          AND m.ttl_period = lifetime.ttl_period
+          AND m.date > lifetime.live_after
+          AND $11::bool
+          AND ($3::bool = false OR (m.media_kinds & 1) = 0)
+          AND (m.expires_at IS NULL OR m.expires_at > statement_timestamp())
+          AND ($4::text = ''
+               OR m.message_tsv @@ plainto_tsquery('simple', $4))
+          AND m.date <= $5::timestamptz
+          AND ($6::bool = false
+               OR m.date < $7::timestamptz
+               OR (1::smallint, m.peer_id, m.local_id)
+                   < ($8::smallint, $9::bigint,
+                      $10::bigint))
+        ORDER BY m.date DESC, m.peer_id DESC, m.local_id DESC
+        LIMIT $1::int
+    ) AS hit
+    ORDER BY hit.date DESC, hit.peer_id DESC, hit.local_id DESC
     LIMIT $1::int
 ), video_group_hits AS (
     SELECT hit.date AS date,
@@ -780,6 +884,7 @@ WITH photo_private_hits AS (
            member.chat_id AS peer_id,
            hit.local_id AS msg_id
     FROM chat_participants AS member
+    CROSS JOIN lifetimes AS lifetime
     CROSS JOIN LATERAL (
         SELECT m.date, m.local_id
         FROM messages AS m
@@ -788,6 +893,8 @@ WITH photo_private_hits AS (
           AND m.peer_id = member.chat_id
           AND m.deleted = false
           AND (m.media_kinds & 4) <> 0
+          AND m.ttl_period = lifetime.ttl_period
+          AND m.date > lifetime.live_after
           AND $11::bool
           AND ($3::bool = false OR (m.media_kinds & 1) = 0)
           AND (m.expires_at IS NULL OR m.expires_at > statement_timestamp())
@@ -813,6 +920,7 @@ WITH photo_private_hits AS (
     FROM channel_participants AS member
     JOIN users AS viewer ON viewer.id = member.user_id AND viewer.deleted_at IS NULL
     JOIN channels AS channel ON channel.id = member.channel_id AND channel.deleted_at IS NULL
+    CROSS JOIN lifetimes AS lifetime
     CROSS JOIN LATERAL (
         SELECT cm.date, cm.local_id
         FROM channel_messages AS cm
@@ -820,15 +928,16 @@ WITH photo_private_hits AS (
           AND cm.deleted = false
           AND cm.action_type = 0
           AND (cm.media_kinds & 4) <> 0
+          AND cm.ttl_period = lifetime.ttl_period
           AND cm.local_id > member.available_min_id
-          AND cm.date >= coalesce((
+          AND cm.date >= greatest(lifetime.live_after, coalesce((
               SELECT below.date - interval '1 hour'
               FROM channel_messages AS below
               WHERE below.channel_id = member.channel_id
                 AND below.local_id <= member.available_min_id
               ORDER BY below.local_id DESC
               LIMIT 1
-          ), '-infinity'::timestamptz)
+          ), '-infinity'::timestamptz))
           AND $11::bool
           AND ($3::bool = false OR (cm.media_kinds & 1) = 0)
           AND (cm.expires_at IS NULL OR cm.expires_at > statement_timestamp())
@@ -925,26 +1034,39 @@ func (q *Queries) SearchGlobalPhotoVideos(ctx context.Context, arg SearchGlobalP
 }
 
 const searchGlobalVoices = `-- name: SearchGlobalVoices :many
-WITH private_hits AS (
-    SELECT m.date AS date,
-           m.peer_type AS peer_type,
-           m.peer_id AS peer_id,
-           m.local_id AS msg_id
-    FROM messages AS m
-    WHERE m.owner_id = $2::bigint
-      AND m.peer_type = 1
-      AND m.deleted = false
-      AND (m.media_kinds & 48) <> 0
-      AND (m.expires_at IS NULL OR m.expires_at > statement_timestamp())
-      AND ($3::text = ''
-           OR m.message_tsv @@ plainto_tsquery('simple', $3))
-      AND m.date <= $4::timestamptz
-      AND ($5::bool = false
-           OR m.date < $6::timestamptz
-           OR (1::smallint, m.peer_id, m.local_id)
-               < ($7::smallint, $8::bigint,
-                  $9::bigint))
-    ORDER BY m.date DESC, m.peer_id DESC, m.local_id DESC
+WITH lifetimes (ttl_period, live_after) AS (
+    VALUES (0, '-infinity'::timestamptz),
+           (86400, statement_timestamp() - make_interval(secs => 86400)),
+           (604800, statement_timestamp() - make_interval(secs => 604800)),
+           (2592000, statement_timestamp() - make_interval(secs => 2592000))
+), private_hits AS (
+    SELECT hit.date AS date,
+           1::smallint AS peer_type,
+           hit.peer_id AS peer_id,
+           hit.local_id AS msg_id
+    FROM lifetimes AS lifetime
+    CROSS JOIN LATERAL (
+        SELECT m.date, m.peer_id, m.local_id
+        FROM messages AS m
+        WHERE m.owner_id = $2::bigint
+          AND m.peer_type = 1
+          AND m.deleted = false
+          AND (m.media_kinds & 48) <> 0
+          AND m.ttl_period = lifetime.ttl_period
+          AND m.date > lifetime.live_after
+          AND (m.expires_at IS NULL OR m.expires_at > statement_timestamp())
+          AND ($3::text = ''
+               OR m.message_tsv @@ plainto_tsquery('simple', $3))
+          AND m.date <= $4::timestamptz
+          AND ($5::bool = false
+               OR m.date < $6::timestamptz
+               OR (1::smallint, m.peer_id, m.local_id)
+                   < ($7::smallint, $8::bigint,
+                      $9::bigint))
+        ORDER BY m.date DESC, m.peer_id DESC, m.local_id DESC
+        LIMIT $1::int
+    ) AS hit
+    ORDER BY hit.date DESC, hit.peer_id DESC, hit.local_id DESC
     LIMIT $1::int
 ), group_hits AS (
     SELECT hit.date AS date,
@@ -952,6 +1074,7 @@ WITH private_hits AS (
            member.chat_id AS peer_id,
            hit.local_id AS msg_id
     FROM chat_participants AS member
+    CROSS JOIN lifetimes AS lifetime
     CROSS JOIN LATERAL (
         SELECT m.date, m.local_id
         FROM messages AS m
@@ -960,6 +1083,8 @@ WITH private_hits AS (
           AND m.peer_id = member.chat_id
           AND m.deleted = false
           AND (m.media_kinds & 48) <> 0
+          AND m.ttl_period = lifetime.ttl_period
+          AND m.date > lifetime.live_after
           AND (m.expires_at IS NULL OR m.expires_at > statement_timestamp())
           AND ($3::text = ''
                OR m.message_tsv @@ plainto_tsquery('simple', $3))
@@ -983,6 +1108,7 @@ WITH private_hits AS (
     FROM channel_participants AS member
     JOIN users AS viewer ON viewer.id = member.user_id AND viewer.deleted_at IS NULL
     JOIN channels AS channel ON channel.id = member.channel_id AND channel.deleted_at IS NULL
+    CROSS JOIN lifetimes AS lifetime
     CROSS JOIN LATERAL (
         SELECT cm.date, cm.local_id
         FROM channel_messages AS cm
@@ -990,15 +1116,16 @@ WITH private_hits AS (
           AND cm.deleted = false
           AND cm.action_type = 0
           AND (cm.media_kinds & 48) <> 0
+          AND cm.ttl_period = lifetime.ttl_period
           AND cm.local_id > member.available_min_id
-          AND cm.date >= coalesce((
+          AND cm.date >= greatest(lifetime.live_after, coalesce((
               SELECT below.date - interval '1 hour'
               FROM channel_messages AS below
               WHERE below.channel_id = member.channel_id
                 AND below.local_id <= member.available_min_id
               ORDER BY below.local_id DESC
               LIMIT 1
-          ), '-infinity'::timestamptz)
+          ), '-infinity'::timestamptz))
           AND (cm.expires_at IS NULL OR cm.expires_at > statement_timestamp())
           AND ($3::text = ''
                OR cm.message_tsv @@ plainto_tsquery('simple', $3))

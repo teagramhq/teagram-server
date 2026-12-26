@@ -1,6 +1,7 @@
--- One source of a messages.searchGlobal media filter, read newest first.
+-- One source of a messages.searchGlobal media filter, read newest first
+-- within each message lifetime.
 -- atlas:txmode none
 
 CREATE INDEX CONCURRENTLY channel_messages_voice_idx
-    ON channel_messages (channel_id, date DESC, local_id DESC)
+    ON channel_messages (channel_id, ttl_period, date DESC, local_id DESC)
     WHERE deleted = false AND action_type = 0 AND (media_kinds & 48) <> 0;

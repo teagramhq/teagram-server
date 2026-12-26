@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"slices"
+	"strconv"
 	"sync"
 	"testing"
 	"time"
@@ -460,5 +461,46 @@ func TestSearchGlobalMediaLinksFollowAnEdit(t *testing.T) {
 		if got := count(); got != step.want {
 			t.Fatalf("after edit to %q: %d links, want %d", step.text, got, step.want)
 		}
+	}
+}
+
+// Disappearing media is found while it lives, for every lifetime and every kind
+// of chat, and is gone once it expires, before any sweeper has run.
+func TestSearchGlobalMediaFollowsEveryMessageLifetime(t *testing.T) {
+	t.Parallel()
+	for _, period := range []int{86400, 604800, 2592000} {
+		t.Run(strconv.Itoa(period), func(t *testing.T) {
+			t.Parallel()
+			ctx := context.Background()
+			w := newMediaWorld(t)
+			exec := func(query string, args ...any) {
+				t.Helper()
+				if err := store.ExecStoreSQLForTest(ctx, w.s, query, args...); err != nil {
+					t.Fatalf("change state: %v", err)
+				}
+			}
+			low, high := min(w.caller.ID, w.other.ID), max(w.caller.ID, w.other.ID)
+			exec(`INSERT INTO user_dialog_history_ttls (user_low_id, user_high_id, ttl_period) VALUES ($1, $2, $3)`, low, high, period)
+			exec(`UPDATE chats SET ttl_period = $1 WHERE id = $2`, period, w.chat.ID)
+			exec(`UPDATE channels SET ttl_period = $1 WHERE id = $2`, period, w.channel.ID)
+			w.private(t, "lasting a while", w.file(t, "doc"))
+			w.group(t, "lasting a while", w.file(t, "doc"))
+			postID := w.post(t, "lasting a while", w.file(t, "doc"))
+
+			if got := len(w.pages(t, store.MediaSearchFilterDocument, "", 2)); got != 21 {
+				t.Fatalf("live: %d hits, want the 18 lasting ones and the 3 disappearing ones", got)
+			}
+
+			// Move the disappearing rows a lifetime and a second into the past.
+			age := time.Duration(period+1) * time.Second
+			dated, expired := time.Now().Add(-age), time.Now().Add(-time.Second)
+			exec(`UPDATE messages SET date = $1, expires_at = $2 WHERE owner_id = $3 AND ttl_period <> 0`,
+				dated, expired, w.caller.ID)
+			exec(`UPDATE channel_messages SET date = $1, expires_at = $2 WHERE channel_id = $3 AND local_id = $4`,
+				dated, expired, w.channel.ID, postID)
+			if got := len(w.pages(t, store.MediaSearchFilterDocument, "", 2)); got != 18 {
+				t.Fatalf("expired: %d hits, want only the 18 lasting ones", got)
+			}
+		})
 	}
 }

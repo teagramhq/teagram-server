@@ -12,28 +12,42 @@ import (
 )
 
 const searchGlobalDocuments = `-- name: SearchGlobalDocuments :many
-WITH private_hits AS (
-    SELECT m.date AS date,
-           m.peer_type AS peer_type,
-           m.peer_id AS peer_id,
-           m.local_id AS msg_id
-    FROM messages AS m INDEXED BY messages_private_document_idx
-    WHERE m.owner_id = ?2
-      AND m.peer_type = 1
-      AND m.deleted = false
-      AND (m.media_kinds & 2) <> 0
-      AND (m.expires_at IS NULL OR m.expires_at > sqlite_now_unix_micros())
-      AND (?3 = '' OR EXISTS (
-          SELECT 1 FROM messages_search_fts
-          WHERE messages_search_fts.rowid = m.rowid AND messages_search_fts MATCH sqlite_fts5_query(?3)
-      ))
-      AND m.date <= ?4
-      AND (?5 = false
-           OR m.date < ?6
-           OR (1, m.peer_id, m.local_id)
-               < (?7, ?8,
-                  ?9))
-    ORDER BY m.date DESC, m.peer_id DESC, m.local_id DESC
+WITH lifetimes AS (
+    SELECT 0 AS ttl_period, -9223372036854775808 AS live_after
+    UNION ALL SELECT 86400, sqlite_now_unix_micros() - 86400000000
+    UNION ALL SELECT 604800, sqlite_now_unix_micros() - 604800000000
+    UNION ALL SELECT 2592000, sqlite_now_unix_micros() - 2592000000000
+), private_hits AS (
+    SELECT hit.date AS date,
+           1 AS peer_type,
+           hit.peer_id AS peer_id,
+           hit.local_id AS msg_id
+    FROM lifetimes AS lifetime
+    CROSS JOIN messages AS hit
+    WHERE hit.rowid IN (
+          SELECT m.rowid
+          FROM messages AS m INDEXED BY messages_private_document_idx
+          WHERE m.owner_id = ?2
+            AND m.peer_type = 1
+            AND m.deleted = false
+            AND (m.media_kinds & 2) <> 0
+            AND m.ttl_period = lifetime.ttl_period
+            AND m.date > lifetime.live_after
+            AND (m.expires_at IS NULL OR m.expires_at > sqlite_now_unix_micros())
+            AND (?3 = '' OR EXISTS (
+                SELECT 1 FROM messages_search_fts
+                WHERE messages_search_fts.rowid = m.rowid AND messages_search_fts MATCH sqlite_fts5_query(?3)
+            ))
+            AND m.date <= ?4
+            AND (?5 = false
+                 OR m.date < ?6
+                 OR (1, m.peer_id, m.local_id)
+                     < (?7, ?8,
+                        ?9))
+          ORDER BY m.date DESC, m.peer_id DESC, m.local_id DESC
+          LIMIT ?1
+      )
+    ORDER BY hit.date DESC, hit.peer_id DESC, hit.local_id DESC
     LIMIT ?1
 ), group_hits AS (
     SELECT hit.date AS date,
@@ -41,6 +55,7 @@ WITH private_hits AS (
            hit.peer_id AS peer_id,
            hit.local_id AS msg_id
     FROM chat_participants AS member
+    CROSS JOIN lifetimes AS lifetime
     CROSS JOIN messages AS hit
     WHERE member.user_id = ?2
       AND hit.rowid IN (
@@ -51,6 +66,8 @@ WITH private_hits AS (
             AND m.peer_id = member.chat_id
             AND m.deleted = false
             AND (m.media_kinds & 2) <> 0
+            AND m.ttl_period = lifetime.ttl_period
+            AND m.date > lifetime.live_after
             AND (m.expires_at IS NULL OR m.expires_at > sqlite_now_unix_micros())
             AND (?3 = '' OR EXISTS (
                 SELECT 1 FROM messages_search_fts
@@ -75,6 +92,7 @@ WITH private_hits AS (
     FROM channel_participants AS member
     JOIN users AS viewer ON viewer.id = member.user_id AND viewer.deleted_at IS NULL
     JOIN channels AS channel ON channel.id = member.channel_id AND channel.deleted_at IS NULL
+    CROSS JOIN lifetimes AS lifetime
     CROSS JOIN channel_messages AS hit
     WHERE member.user_id = ?2
       AND (member.banned_until IS NULL OR member.banned_until <= sqlite_now_unix_micros())
@@ -85,15 +103,16 @@ WITH private_hits AS (
             AND cm.deleted = false
             AND cm.action_type = 0
             AND (cm.media_kinds & 2) <> 0
+            AND cm.ttl_period = lifetime.ttl_period
             AND cm.local_id > member.available_min_id
-            AND cm.date >= coalesce((
+            AND cm.date >= sqlite_greatest(lifetime.live_after, coalesce((
                 SELECT below.date - 3600000000
                 FROM channel_messages AS below
                 WHERE below.channel_id = member.channel_id
                   AND below.local_id <= member.available_min_id
                 ORDER BY below.local_id DESC
                 LIMIT 1
-            ), -9223372036854775808)
+            ), -9223372036854775808))
             AND (cm.expires_at IS NULL OR cm.expires_at > sqlite_now_unix_micros())
             AND (?3 = '' OR EXISTS (
                 SELECT 1 FROM channel_messages_search_fts
@@ -146,15 +165,21 @@ type SearchGlobalDocumentsRow struct {
 // what messages.search matches in each of the caller's chats. Rows come from
 // three sources, each already filtered by a partial index on the message rows:
 // private chats by date across the account; basic groups the caller is in now,
-// one index range per chat; channels the caller is an unbanned member of, one
-// range per channel. So a page costs the page and the number of chats, not the
-// messages that do not match. With a text, matching also walks the caller's rows
-// of that kind that lack the words.
+// per chat; channels the caller is an unbanned member of, per channel. So a page
+// costs the page and the number of chats, not the messages that do not match.
+// With a text, matching also walks the caller's rows of that kind that lack the
+// words.
+//
+// Expired rows stay in the indexes until the sweeper deletes them, so no range
+// may walk them. A message lives for one of four periods and its expires_at is
+// date plus that period, so each source reads one range per lifetime, from the
+// oldest date still alive. Only the set-TTL notices carry a period without an
+// expiry, and they have neither a file nor a text to find.
 //
 // tie_hi is an index bound, not only a tie break: without a cursor the caller
-// passes a date past every row. A channel range stops an hour before the newest
-// post under the caller's history floor, so hidden history is never walked; the
-// hour covers a post dated by a transaction that waited to get its id.
+// passes a date past every row. A channel range also stops an hour before the
+// newest post under the caller's history floor, so hidden history is never
+// walked; the hour covers a post dated by a transaction that waited for its id.
 func (q *Queries) SearchGlobalDocuments(ctx context.Context, arg SearchGlobalDocumentsParams) ([]SearchGlobalDocumentsRow, error) {
 	rows, err := q.db.QueryContext(ctx, searchGlobalDocuments,
 		arg.Lim,
@@ -191,28 +216,42 @@ func (q *Queries) SearchGlobalDocuments(ctx context.Context, arg SearchGlobalDoc
 }
 
 const searchGlobalGifs = `-- name: SearchGlobalGifs :many
-WITH private_hits AS (
-    SELECT m.date AS date,
-           m.peer_type AS peer_type,
-           m.peer_id AS peer_id,
-           m.local_id AS msg_id
-    FROM messages AS m INDEXED BY messages_private_gif_idx
-    WHERE m.owner_id = ?2
-      AND m.peer_type = 1
-      AND m.deleted = false
-      AND (m.media_kinds & 8) <> 0
-      AND (m.expires_at IS NULL OR m.expires_at > sqlite_now_unix_micros())
-      AND (?3 = '' OR EXISTS (
-          SELECT 1 FROM messages_search_fts
-          WHERE messages_search_fts.rowid = m.rowid AND messages_search_fts MATCH sqlite_fts5_query(?3)
-      ))
-      AND m.date <= ?4
-      AND (?5 = false
-           OR m.date < ?6
-           OR (1, m.peer_id, m.local_id)
-               < (?7, ?8,
-                  ?9))
-    ORDER BY m.date DESC, m.peer_id DESC, m.local_id DESC
+WITH lifetimes AS (
+    SELECT 0 AS ttl_period, -9223372036854775808 AS live_after
+    UNION ALL SELECT 86400, sqlite_now_unix_micros() - 86400000000
+    UNION ALL SELECT 604800, sqlite_now_unix_micros() - 604800000000
+    UNION ALL SELECT 2592000, sqlite_now_unix_micros() - 2592000000000
+), private_hits AS (
+    SELECT hit.date AS date,
+           1 AS peer_type,
+           hit.peer_id AS peer_id,
+           hit.local_id AS msg_id
+    FROM lifetimes AS lifetime
+    CROSS JOIN messages AS hit
+    WHERE hit.rowid IN (
+          SELECT m.rowid
+          FROM messages AS m INDEXED BY messages_private_gif_idx
+          WHERE m.owner_id = ?2
+            AND m.peer_type = 1
+            AND m.deleted = false
+            AND (m.media_kinds & 8) <> 0
+            AND m.ttl_period = lifetime.ttl_period
+            AND m.date > lifetime.live_after
+            AND (m.expires_at IS NULL OR m.expires_at > sqlite_now_unix_micros())
+            AND (?3 = '' OR EXISTS (
+                SELECT 1 FROM messages_search_fts
+                WHERE messages_search_fts.rowid = m.rowid AND messages_search_fts MATCH sqlite_fts5_query(?3)
+            ))
+            AND m.date <= ?4
+            AND (?5 = false
+                 OR m.date < ?6
+                 OR (1, m.peer_id, m.local_id)
+                     < (?7, ?8,
+                        ?9))
+          ORDER BY m.date DESC, m.peer_id DESC, m.local_id DESC
+          LIMIT ?1
+      )
+    ORDER BY hit.date DESC, hit.peer_id DESC, hit.local_id DESC
     LIMIT ?1
 ), group_hits AS (
     SELECT hit.date AS date,
@@ -220,6 +259,7 @@ WITH private_hits AS (
            hit.peer_id AS peer_id,
            hit.local_id AS msg_id
     FROM chat_participants AS member
+    CROSS JOIN lifetimes AS lifetime
     CROSS JOIN messages AS hit
     WHERE member.user_id = ?2
       AND hit.rowid IN (
@@ -230,6 +270,8 @@ WITH private_hits AS (
             AND m.peer_id = member.chat_id
             AND m.deleted = false
             AND (m.media_kinds & 8) <> 0
+            AND m.ttl_period = lifetime.ttl_period
+            AND m.date > lifetime.live_after
             AND (m.expires_at IS NULL OR m.expires_at > sqlite_now_unix_micros())
             AND (?3 = '' OR EXISTS (
                 SELECT 1 FROM messages_search_fts
@@ -254,6 +296,7 @@ WITH private_hits AS (
     FROM channel_participants AS member
     JOIN users AS viewer ON viewer.id = member.user_id AND viewer.deleted_at IS NULL
     JOIN channels AS channel ON channel.id = member.channel_id AND channel.deleted_at IS NULL
+    CROSS JOIN lifetimes AS lifetime
     CROSS JOIN channel_messages AS hit
     WHERE member.user_id = ?2
       AND (member.banned_until IS NULL OR member.banned_until <= sqlite_now_unix_micros())
@@ -264,15 +307,16 @@ WITH private_hits AS (
             AND cm.deleted = false
             AND cm.action_type = 0
             AND (cm.media_kinds & 8) <> 0
+            AND cm.ttl_period = lifetime.ttl_period
             AND cm.local_id > member.available_min_id
-            AND cm.date >= coalesce((
+            AND cm.date >= sqlite_greatest(lifetime.live_after, coalesce((
                 SELECT below.date - 3600000000
                 FROM channel_messages AS below
                 WHERE below.channel_id = member.channel_id
                   AND below.local_id <= member.available_min_id
                 ORDER BY below.local_id DESC
                 LIMIT 1
-            ), -9223372036854775808)
+            ), -9223372036854775808))
             AND (cm.expires_at IS NULL OR cm.expires_at > sqlite_now_unix_micros())
             AND (?3 = '' OR EXISTS (
                 SELECT 1 FROM channel_messages_search_fts
@@ -357,28 +401,42 @@ func (q *Queries) SearchGlobalGifs(ctx context.Context, arg SearchGlobalGifsPara
 }
 
 const searchGlobalLinks = `-- name: SearchGlobalLinks :many
-WITH private_hits AS (
-    SELECT m.date AS date,
-           m.peer_type AS peer_type,
-           m.peer_id AS peer_id,
-           m.local_id AS msg_id
-    FROM messages AS m INDEXED BY messages_private_link_idx
-    WHERE m.owner_id = ?2
-      AND m.peer_type = 1
-      AND m.deleted = false
-      AND sqlite_message_has_url(m.message)
-      AND (m.expires_at IS NULL OR m.expires_at > sqlite_now_unix_micros())
-      AND (?3 = '' OR EXISTS (
-          SELECT 1 FROM messages_search_fts
-          WHERE messages_search_fts.rowid = m.rowid AND messages_search_fts MATCH sqlite_fts5_query(?3)
-      ))
-      AND m.date <= ?4
-      AND (?5 = false
-           OR m.date < ?6
-           OR (1, m.peer_id, m.local_id)
-               < (?7, ?8,
-                  ?9))
-    ORDER BY m.date DESC, m.peer_id DESC, m.local_id DESC
+WITH lifetimes AS (
+    SELECT 0 AS ttl_period, -9223372036854775808 AS live_after
+    UNION ALL SELECT 86400, sqlite_now_unix_micros() - 86400000000
+    UNION ALL SELECT 604800, sqlite_now_unix_micros() - 604800000000
+    UNION ALL SELECT 2592000, sqlite_now_unix_micros() - 2592000000000
+), private_hits AS (
+    SELECT hit.date AS date,
+           1 AS peer_type,
+           hit.peer_id AS peer_id,
+           hit.local_id AS msg_id
+    FROM lifetimes AS lifetime
+    CROSS JOIN messages AS hit
+    WHERE hit.rowid IN (
+          SELECT m.rowid
+          FROM messages AS m INDEXED BY messages_private_link_idx
+          WHERE m.owner_id = ?2
+            AND m.peer_type = 1
+            AND m.deleted = false
+            AND sqlite_message_has_url(m.message)
+            AND m.ttl_period = lifetime.ttl_period
+            AND m.date > lifetime.live_after
+            AND (m.expires_at IS NULL OR m.expires_at > sqlite_now_unix_micros())
+            AND (?3 = '' OR EXISTS (
+                SELECT 1 FROM messages_search_fts
+                WHERE messages_search_fts.rowid = m.rowid AND messages_search_fts MATCH sqlite_fts5_query(?3)
+            ))
+            AND m.date <= ?4
+            AND (?5 = false
+                 OR m.date < ?6
+                 OR (1, m.peer_id, m.local_id)
+                     < (?7, ?8,
+                        ?9))
+          ORDER BY m.date DESC, m.peer_id DESC, m.local_id DESC
+          LIMIT ?1
+      )
+    ORDER BY hit.date DESC, hit.peer_id DESC, hit.local_id DESC
     LIMIT ?1
 ), group_hits AS (
     SELECT hit.date AS date,
@@ -386,6 +444,7 @@ WITH private_hits AS (
            hit.peer_id AS peer_id,
            hit.local_id AS msg_id
     FROM chat_participants AS member
+    CROSS JOIN lifetimes AS lifetime
     CROSS JOIN messages AS hit
     WHERE member.user_id = ?2
       AND hit.rowid IN (
@@ -396,6 +455,8 @@ WITH private_hits AS (
             AND m.peer_id = member.chat_id
             AND m.deleted = false
             AND sqlite_message_has_url(m.message)
+            AND m.ttl_period = lifetime.ttl_period
+            AND m.date > lifetime.live_after
             AND (m.expires_at IS NULL OR m.expires_at > sqlite_now_unix_micros())
             AND (?3 = '' OR EXISTS (
                 SELECT 1 FROM messages_search_fts
@@ -420,6 +481,7 @@ WITH private_hits AS (
     FROM channel_participants AS member
     JOIN users AS viewer ON viewer.id = member.user_id AND viewer.deleted_at IS NULL
     JOIN channels AS channel ON channel.id = member.channel_id AND channel.deleted_at IS NULL
+    CROSS JOIN lifetimes AS lifetime
     CROSS JOIN channel_messages AS hit
     WHERE member.user_id = ?2
       AND (member.banned_until IS NULL OR member.banned_until <= sqlite_now_unix_micros())
@@ -430,15 +492,16 @@ WITH private_hits AS (
             AND cm.deleted = false
             AND cm.action_type = 0
             AND sqlite_message_has_url(cm.message)
+            AND cm.ttl_period = lifetime.ttl_period
             AND cm.local_id > member.available_min_id
-            AND cm.date >= coalesce((
+            AND cm.date >= sqlite_greatest(lifetime.live_after, coalesce((
                 SELECT below.date - 3600000000
                 FROM channel_messages AS below
                 WHERE below.channel_id = member.channel_id
                   AND below.local_id <= member.available_min_id
                 ORDER BY below.local_id DESC
                 LIMIT 1
-            ), -9223372036854775808)
+            ), -9223372036854775808))
             AND (cm.expires_at IS NULL OR cm.expires_at > sqlite_now_unix_micros())
             AND (?3 = '' OR EXISTS (
                 SELECT 1 FROM channel_messages_search_fts
@@ -523,28 +586,42 @@ func (q *Queries) SearchGlobalLinks(ctx context.Context, arg SearchGlobalLinksPa
 }
 
 const searchGlobalMusic = `-- name: SearchGlobalMusic :many
-WITH private_hits AS (
-    SELECT m.date AS date,
-           m.peer_type AS peer_type,
-           m.peer_id AS peer_id,
-           m.local_id AS msg_id
-    FROM messages AS m INDEXED BY messages_private_music_idx
-    WHERE m.owner_id = ?2
-      AND m.peer_type = 1
-      AND m.deleted = false
-      AND (m.media_kinds & 64) <> 0
-      AND (m.expires_at IS NULL OR m.expires_at > sqlite_now_unix_micros())
-      AND (?3 = '' OR EXISTS (
-          SELECT 1 FROM messages_search_fts
-          WHERE messages_search_fts.rowid = m.rowid AND messages_search_fts MATCH sqlite_fts5_query(?3)
-      ))
-      AND m.date <= ?4
-      AND (?5 = false
-           OR m.date < ?6
-           OR (1, m.peer_id, m.local_id)
-               < (?7, ?8,
-                  ?9))
-    ORDER BY m.date DESC, m.peer_id DESC, m.local_id DESC
+WITH lifetimes AS (
+    SELECT 0 AS ttl_period, -9223372036854775808 AS live_after
+    UNION ALL SELECT 86400, sqlite_now_unix_micros() - 86400000000
+    UNION ALL SELECT 604800, sqlite_now_unix_micros() - 604800000000
+    UNION ALL SELECT 2592000, sqlite_now_unix_micros() - 2592000000000
+), private_hits AS (
+    SELECT hit.date AS date,
+           1 AS peer_type,
+           hit.peer_id AS peer_id,
+           hit.local_id AS msg_id
+    FROM lifetimes AS lifetime
+    CROSS JOIN messages AS hit
+    WHERE hit.rowid IN (
+          SELECT m.rowid
+          FROM messages AS m INDEXED BY messages_private_music_idx
+          WHERE m.owner_id = ?2
+            AND m.peer_type = 1
+            AND m.deleted = false
+            AND (m.media_kinds & 64) <> 0
+            AND m.ttl_period = lifetime.ttl_period
+            AND m.date > lifetime.live_after
+            AND (m.expires_at IS NULL OR m.expires_at > sqlite_now_unix_micros())
+            AND (?3 = '' OR EXISTS (
+                SELECT 1 FROM messages_search_fts
+                WHERE messages_search_fts.rowid = m.rowid AND messages_search_fts MATCH sqlite_fts5_query(?3)
+            ))
+            AND m.date <= ?4
+            AND (?5 = false
+                 OR m.date < ?6
+                 OR (1, m.peer_id, m.local_id)
+                     < (?7, ?8,
+                        ?9))
+          ORDER BY m.date DESC, m.peer_id DESC, m.local_id DESC
+          LIMIT ?1
+      )
+    ORDER BY hit.date DESC, hit.peer_id DESC, hit.local_id DESC
     LIMIT ?1
 ), group_hits AS (
     SELECT hit.date AS date,
@@ -552,6 +629,7 @@ WITH private_hits AS (
            hit.peer_id AS peer_id,
            hit.local_id AS msg_id
     FROM chat_participants AS member
+    CROSS JOIN lifetimes AS lifetime
     CROSS JOIN messages AS hit
     WHERE member.user_id = ?2
       AND hit.rowid IN (
@@ -562,6 +640,8 @@ WITH private_hits AS (
             AND m.peer_id = member.chat_id
             AND m.deleted = false
             AND (m.media_kinds & 64) <> 0
+            AND m.ttl_period = lifetime.ttl_period
+            AND m.date > lifetime.live_after
             AND (m.expires_at IS NULL OR m.expires_at > sqlite_now_unix_micros())
             AND (?3 = '' OR EXISTS (
                 SELECT 1 FROM messages_search_fts
@@ -586,6 +666,7 @@ WITH private_hits AS (
     FROM channel_participants AS member
     JOIN users AS viewer ON viewer.id = member.user_id AND viewer.deleted_at IS NULL
     JOIN channels AS channel ON channel.id = member.channel_id AND channel.deleted_at IS NULL
+    CROSS JOIN lifetimes AS lifetime
     CROSS JOIN channel_messages AS hit
     WHERE member.user_id = ?2
       AND (member.banned_until IS NULL OR member.banned_until <= sqlite_now_unix_micros())
@@ -596,15 +677,16 @@ WITH private_hits AS (
             AND cm.deleted = false
             AND cm.action_type = 0
             AND (cm.media_kinds & 64) <> 0
+            AND cm.ttl_period = lifetime.ttl_period
             AND cm.local_id > member.available_min_id
-            AND cm.date >= coalesce((
+            AND cm.date >= sqlite_greatest(lifetime.live_after, coalesce((
                 SELECT below.date - 3600000000
                 FROM channel_messages AS below
                 WHERE below.channel_id = member.channel_id
                   AND below.local_id <= member.available_min_id
                 ORDER BY below.local_id DESC
                 LIMIT 1
-            ), -9223372036854775808)
+            ), -9223372036854775808))
             AND (cm.expires_at IS NULL OR cm.expires_at > sqlite_now_unix_micros())
             AND (?3 = '' OR EXISTS (
                 SELECT 1 FROM channel_messages_search_fts
@@ -689,29 +771,43 @@ func (q *Queries) SearchGlobalMusic(ctx context.Context, arg SearchGlobalMusicPa
 }
 
 const searchGlobalPhotoVideos = `-- name: SearchGlobalPhotoVideos :many
-WITH photo_private_hits AS (
-    SELECT m.date AS date,
-           m.peer_type AS peer_type,
-           m.peer_id AS peer_id,
-           m.local_id AS msg_id
-    FROM messages AS m INDEXED BY messages_private_photo_idx
-    WHERE m.owner_id = ?2
-      AND m.peer_type = 1
-      AND m.deleted = false
-      AND (m.media_kinds & 1) <> 0
-      AND ?3
-      AND (m.expires_at IS NULL OR m.expires_at > sqlite_now_unix_micros())
-      AND (?4 = '' OR EXISTS (
-          SELECT 1 FROM messages_search_fts
-          WHERE messages_search_fts.rowid = m.rowid AND messages_search_fts MATCH sqlite_fts5_query(?4)
-      ))
-      AND m.date <= ?5
-      AND (?6 = false
-           OR m.date < ?7
-           OR (1, m.peer_id, m.local_id)
-               < (?8, ?9,
-                  ?10))
-    ORDER BY m.date DESC, m.peer_id DESC, m.local_id DESC
+WITH lifetimes AS (
+    SELECT 0 AS ttl_period, -9223372036854775808 AS live_after
+    UNION ALL SELECT 86400, sqlite_now_unix_micros() - 86400000000
+    UNION ALL SELECT 604800, sqlite_now_unix_micros() - 604800000000
+    UNION ALL SELECT 2592000, sqlite_now_unix_micros() - 2592000000000
+), photo_private_hits AS (
+    SELECT hit.date AS date,
+           1 AS peer_type,
+           hit.peer_id AS peer_id,
+           hit.local_id AS msg_id
+    FROM lifetimes AS lifetime
+    CROSS JOIN messages AS hit
+    WHERE hit.rowid IN (
+          SELECT m.rowid
+          FROM messages AS m INDEXED BY messages_private_photo_idx
+          WHERE m.owner_id = ?2
+            AND m.peer_type = 1
+            AND m.deleted = false
+            AND (m.media_kinds & 1) <> 0
+            AND m.ttl_period = lifetime.ttl_period
+            AND m.date > lifetime.live_after
+            AND ?3
+            AND (m.expires_at IS NULL OR m.expires_at > sqlite_now_unix_micros())
+            AND (?4 = '' OR EXISTS (
+                SELECT 1 FROM messages_search_fts
+                WHERE messages_search_fts.rowid = m.rowid AND messages_search_fts MATCH sqlite_fts5_query(?4)
+            ))
+            AND m.date <= ?5
+            AND (?6 = false
+                 OR m.date < ?7
+                 OR (1, m.peer_id, m.local_id)
+                     < (?8, ?9,
+                        ?10))
+          ORDER BY m.date DESC, m.peer_id DESC, m.local_id DESC
+          LIMIT ?1
+      )
+    ORDER BY hit.date DESC, hit.peer_id DESC, hit.local_id DESC
     LIMIT ?1
 ), photo_group_hits AS (
     SELECT hit.date AS date,
@@ -719,6 +815,7 @@ WITH photo_private_hits AS (
            hit.peer_id AS peer_id,
            hit.local_id AS msg_id
     FROM chat_participants AS member
+    CROSS JOIN lifetimes AS lifetime
     CROSS JOIN messages AS hit
     WHERE member.user_id = ?2
       AND hit.rowid IN (
@@ -729,6 +826,8 @@ WITH photo_private_hits AS (
             AND m.peer_id = member.chat_id
             AND m.deleted = false
             AND (m.media_kinds & 1) <> 0
+            AND m.ttl_period = lifetime.ttl_period
+            AND m.date > lifetime.live_after
             AND ?3
             AND (m.expires_at IS NULL OR m.expires_at > sqlite_now_unix_micros())
             AND (?4 = '' OR EXISTS (
@@ -754,6 +853,7 @@ WITH photo_private_hits AS (
     FROM channel_participants AS member
     JOIN users AS viewer ON viewer.id = member.user_id AND viewer.deleted_at IS NULL
     JOIN channels AS channel ON channel.id = member.channel_id AND channel.deleted_at IS NULL
+    CROSS JOIN lifetimes AS lifetime
     CROSS JOIN channel_messages AS hit
     WHERE member.user_id = ?2
       AND (member.banned_until IS NULL OR member.banned_until <= sqlite_now_unix_micros())
@@ -764,15 +864,16 @@ WITH photo_private_hits AS (
             AND cm.deleted = false
             AND cm.action_type = 0
             AND (cm.media_kinds & 1) <> 0
+            AND cm.ttl_period = lifetime.ttl_period
             AND cm.local_id > member.available_min_id
-            AND cm.date >= coalesce((
+            AND cm.date >= sqlite_greatest(lifetime.live_after, coalesce((
                 SELECT below.date - 3600000000
                 FROM channel_messages AS below
                 WHERE below.channel_id = member.channel_id
                   AND below.local_id <= member.available_min_id
                 ORDER BY below.local_id DESC
                 LIMIT 1
-            ), -9223372036854775808)
+            ), -9223372036854775808))
             AND ?3
             AND (cm.expires_at IS NULL OR cm.expires_at > sqlite_now_unix_micros())
             AND (?4 = '' OR EXISTS (
@@ -791,29 +892,38 @@ WITH photo_private_hits AS (
     ORDER BY hit.date DESC, hit.channel_id DESC, hit.local_id DESC
     LIMIT ?1
 ), video_private_hits AS (
-    SELECT m.date AS date,
-           m.peer_type AS peer_type,
-           m.peer_id AS peer_id,
-           m.local_id AS msg_id
-    FROM messages AS m INDEXED BY messages_private_video_idx
-    WHERE m.owner_id = ?2
-      AND m.peer_type = 1
-      AND m.deleted = false
-      AND (m.media_kinds & 4) <> 0
-      AND ?11
-      AND (?3 = false OR (m.media_kinds & 1) = 0)
-      AND (m.expires_at IS NULL OR m.expires_at > sqlite_now_unix_micros())
-      AND (?4 = '' OR EXISTS (
-          SELECT 1 FROM messages_search_fts
-          WHERE messages_search_fts.rowid = m.rowid AND messages_search_fts MATCH sqlite_fts5_query(?4)
-      ))
-      AND m.date <= ?5
-      AND (?6 = false
-           OR m.date < ?7
-           OR (1, m.peer_id, m.local_id)
-               < (?8, ?9,
-                  ?10))
-    ORDER BY m.date DESC, m.peer_id DESC, m.local_id DESC
+    SELECT hit.date AS date,
+           1 AS peer_type,
+           hit.peer_id AS peer_id,
+           hit.local_id AS msg_id
+    FROM lifetimes AS lifetime
+    CROSS JOIN messages AS hit
+    WHERE hit.rowid IN (
+          SELECT m.rowid
+          FROM messages AS m INDEXED BY messages_private_video_idx
+          WHERE m.owner_id = ?2
+            AND m.peer_type = 1
+            AND m.deleted = false
+            AND (m.media_kinds & 4) <> 0
+            AND m.ttl_period = lifetime.ttl_period
+            AND m.date > lifetime.live_after
+            AND ?11
+            AND (?3 = false OR (m.media_kinds & 1) = 0)
+            AND (m.expires_at IS NULL OR m.expires_at > sqlite_now_unix_micros())
+            AND (?4 = '' OR EXISTS (
+                SELECT 1 FROM messages_search_fts
+                WHERE messages_search_fts.rowid = m.rowid AND messages_search_fts MATCH sqlite_fts5_query(?4)
+            ))
+            AND m.date <= ?5
+            AND (?6 = false
+                 OR m.date < ?7
+                 OR (1, m.peer_id, m.local_id)
+                     < (?8, ?9,
+                        ?10))
+          ORDER BY m.date DESC, m.peer_id DESC, m.local_id DESC
+          LIMIT ?1
+      )
+    ORDER BY hit.date DESC, hit.peer_id DESC, hit.local_id DESC
     LIMIT ?1
 ), video_group_hits AS (
     SELECT hit.date AS date,
@@ -821,6 +931,7 @@ WITH photo_private_hits AS (
            hit.peer_id AS peer_id,
            hit.local_id AS msg_id
     FROM chat_participants AS member
+    CROSS JOIN lifetimes AS lifetime
     CROSS JOIN messages AS hit
     WHERE member.user_id = ?2
       AND hit.rowid IN (
@@ -831,6 +942,8 @@ WITH photo_private_hits AS (
             AND m.peer_id = member.chat_id
             AND m.deleted = false
             AND (m.media_kinds & 4) <> 0
+            AND m.ttl_period = lifetime.ttl_period
+            AND m.date > lifetime.live_after
             AND ?11
             AND (?3 = false OR (m.media_kinds & 1) = 0)
             AND (m.expires_at IS NULL OR m.expires_at > sqlite_now_unix_micros())
@@ -857,6 +970,7 @@ WITH photo_private_hits AS (
     FROM channel_participants AS member
     JOIN users AS viewer ON viewer.id = member.user_id AND viewer.deleted_at IS NULL
     JOIN channels AS channel ON channel.id = member.channel_id AND channel.deleted_at IS NULL
+    CROSS JOIN lifetimes AS lifetime
     CROSS JOIN channel_messages AS hit
     WHERE member.user_id = ?2
       AND (member.banned_until IS NULL OR member.banned_until <= sqlite_now_unix_micros())
@@ -867,15 +981,16 @@ WITH photo_private_hits AS (
             AND cm.deleted = false
             AND cm.action_type = 0
             AND (cm.media_kinds & 4) <> 0
+            AND cm.ttl_period = lifetime.ttl_period
             AND cm.local_id > member.available_min_id
-            AND cm.date >= coalesce((
+            AND cm.date >= sqlite_greatest(lifetime.live_after, coalesce((
                 SELECT below.date - 3600000000
                 FROM channel_messages AS below
                 WHERE below.channel_id = member.channel_id
                   AND below.local_id <= member.available_min_id
                 ORDER BY below.local_id DESC
                 LIMIT 1
-            ), -9223372036854775808)
+            ), -9223372036854775808))
             AND ?11
             AND (?3 = false OR (cm.media_kinds & 1) = 0)
             AND (cm.expires_at IS NULL OR cm.expires_at > sqlite_now_unix_micros())
@@ -972,28 +1087,42 @@ func (q *Queries) SearchGlobalPhotoVideos(ctx context.Context, arg SearchGlobalP
 }
 
 const searchGlobalVoices = `-- name: SearchGlobalVoices :many
-WITH private_hits AS (
-    SELECT m.date AS date,
-           m.peer_type AS peer_type,
-           m.peer_id AS peer_id,
-           m.local_id AS msg_id
-    FROM messages AS m INDEXED BY messages_private_voice_idx
-    WHERE m.owner_id = ?2
-      AND m.peer_type = 1
-      AND m.deleted = false
-      AND (m.media_kinds & 48) <> 0
-      AND (m.expires_at IS NULL OR m.expires_at > sqlite_now_unix_micros())
-      AND (?3 = '' OR EXISTS (
-          SELECT 1 FROM messages_search_fts
-          WHERE messages_search_fts.rowid = m.rowid AND messages_search_fts MATCH sqlite_fts5_query(?3)
-      ))
-      AND m.date <= ?4
-      AND (?5 = false
-           OR m.date < ?6
-           OR (1, m.peer_id, m.local_id)
-               < (?7, ?8,
-                  ?9))
-    ORDER BY m.date DESC, m.peer_id DESC, m.local_id DESC
+WITH lifetimes AS (
+    SELECT 0 AS ttl_period, -9223372036854775808 AS live_after
+    UNION ALL SELECT 86400, sqlite_now_unix_micros() - 86400000000
+    UNION ALL SELECT 604800, sqlite_now_unix_micros() - 604800000000
+    UNION ALL SELECT 2592000, sqlite_now_unix_micros() - 2592000000000
+), private_hits AS (
+    SELECT hit.date AS date,
+           1 AS peer_type,
+           hit.peer_id AS peer_id,
+           hit.local_id AS msg_id
+    FROM lifetimes AS lifetime
+    CROSS JOIN messages AS hit
+    WHERE hit.rowid IN (
+          SELECT m.rowid
+          FROM messages AS m INDEXED BY messages_private_voice_idx
+          WHERE m.owner_id = ?2
+            AND m.peer_type = 1
+            AND m.deleted = false
+            AND (m.media_kinds & 48) <> 0
+            AND m.ttl_period = lifetime.ttl_period
+            AND m.date > lifetime.live_after
+            AND (m.expires_at IS NULL OR m.expires_at > sqlite_now_unix_micros())
+            AND (?3 = '' OR EXISTS (
+                SELECT 1 FROM messages_search_fts
+                WHERE messages_search_fts.rowid = m.rowid AND messages_search_fts MATCH sqlite_fts5_query(?3)
+            ))
+            AND m.date <= ?4
+            AND (?5 = false
+                 OR m.date < ?6
+                 OR (1, m.peer_id, m.local_id)
+                     < (?7, ?8,
+                        ?9))
+          ORDER BY m.date DESC, m.peer_id DESC, m.local_id DESC
+          LIMIT ?1
+      )
+    ORDER BY hit.date DESC, hit.peer_id DESC, hit.local_id DESC
     LIMIT ?1
 ), group_hits AS (
     SELECT hit.date AS date,
@@ -1001,6 +1130,7 @@ WITH private_hits AS (
            hit.peer_id AS peer_id,
            hit.local_id AS msg_id
     FROM chat_participants AS member
+    CROSS JOIN lifetimes AS lifetime
     CROSS JOIN messages AS hit
     WHERE member.user_id = ?2
       AND hit.rowid IN (
@@ -1011,6 +1141,8 @@ WITH private_hits AS (
             AND m.peer_id = member.chat_id
             AND m.deleted = false
             AND (m.media_kinds & 48) <> 0
+            AND m.ttl_period = lifetime.ttl_period
+            AND m.date > lifetime.live_after
             AND (m.expires_at IS NULL OR m.expires_at > sqlite_now_unix_micros())
             AND (?3 = '' OR EXISTS (
                 SELECT 1 FROM messages_search_fts
@@ -1035,6 +1167,7 @@ WITH private_hits AS (
     FROM channel_participants AS member
     JOIN users AS viewer ON viewer.id = member.user_id AND viewer.deleted_at IS NULL
     JOIN channels AS channel ON channel.id = member.channel_id AND channel.deleted_at IS NULL
+    CROSS JOIN lifetimes AS lifetime
     CROSS JOIN channel_messages AS hit
     WHERE member.user_id = ?2
       AND (member.banned_until IS NULL OR member.banned_until <= sqlite_now_unix_micros())
@@ -1045,15 +1178,16 @@ WITH private_hits AS (
             AND cm.deleted = false
             AND cm.action_type = 0
             AND (cm.media_kinds & 48) <> 0
+            AND cm.ttl_period = lifetime.ttl_period
             AND cm.local_id > member.available_min_id
-            AND cm.date >= coalesce((
+            AND cm.date >= sqlite_greatest(lifetime.live_after, coalesce((
                 SELECT below.date - 3600000000
                 FROM channel_messages AS below
                 WHERE below.channel_id = member.channel_id
                   AND below.local_id <= member.available_min_id
                 ORDER BY below.local_id DESC
                 LIMIT 1
-            ), -9223372036854775808)
+            ), -9223372036854775808))
             AND (cm.expires_at IS NULL OR cm.expires_at > sqlite_now_unix_micros())
             AND (?3 = '' OR EXISTS (
                 SELECT 1 FROM channel_messages_search_fts

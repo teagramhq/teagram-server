@@ -82,7 +82,8 @@ func (n mediaPlanNode) messageScans() []mediaPlanNode {
 }
 
 // assertSQLiteSearchGlobalMediaPlans checks that SQLite reads each source of
-// each filter through its partial index, seeking by date.
+// each filter through its partial index, seeking by lifetime and date so that
+// expired rows are outside the range.
 func assertSQLiteSearchGlobalMediaPlans(t *testing.T) {
 	t.Helper()
 	ctx := context.Background()
@@ -128,9 +129,9 @@ func assertSQLiteSearchGlobalMediaPlans(t *testing.T) {
 		plan := strings.Join(details, "\n")
 		for _, kind := range kinds {
 			for _, access := range []string{
-				"messages_private_" + kind + "_idx (owner_id=? AND date<?)",
-				"messages_group_" + kind + "_idx (owner_id=? AND peer_id=? AND date<?)",
-				"channel_messages_" + kind + "_idx (channel_id=? AND date>? AND date<?)",
+				"messages_private_" + kind + "_idx (owner_id=? AND ttl_period=? AND date>? AND date<?)",
+				"messages_group_" + kind + "_idx (owner_id=? AND peer_id=? AND ttl_period=? AND date>? AND date<?)",
+				"channel_messages_" + kind + "_idx (channel_id=? AND ttl_period=? AND date>? AND date<?)",
 			} {
 				if !strings.Contains(plan, access) {
 					t.Errorf("%s does not read %q:\n%s", file, access, plan)
@@ -150,9 +151,9 @@ func assertSQLiteSearchGlobalMediaPlans(t *testing.T) {
 }
 
 // A media tab reads the rows it serves, not the account: every filter reads its
-// own partial indexes, whether the account has no match at all, has its links
-// among many messages, or follows very many channels, on the first page and on
-// a page deep behind a cursor.
+// own partial indexes, whether the account has no match at all, has only
+// expired matches, has its links among many messages, or follows very many
+// channels, on the first page and on a page deep behind a cursor.
 func TestSearchGlobalMediaPlansReadOnlyThePage(t *testing.T) {
 	t.Parallel()
 	if os.Getenv("TG_DIALECT") == "sqlite" {
@@ -176,7 +177,7 @@ func TestSearchGlobalMediaPlansReadOnlyThePage(t *testing.T) {
 
 	// A large account whose every file is a photo, with 20 links among its
 	// messages, and 500 channels of 40 photo posts each.
-	const channels, postsPerChannel, links = 500, 40, 20
+	const channels, postsPerChannel, links, liveVoices = 500, 40, 20, 5
 	for _, seed := range []struct {
 		sql  string
 		args []any
@@ -209,6 +210,31 @@ func TestSearchGlobalMediaPlansReadOnlyThePage(t *testing.T) {
 		              now() - make_interval(secs => 200000 - p * 600)
 		       FROM generate_series(1, $2::int) AS c CROSS JOIN generate_series(1, $3::int) AS p`,
 			args: []any{peer.ID, channels, postsPerChannel}},
+		// Disappearing media the sweeper has not reached yet: a large corpus of
+		// expired documents of every lifetime in the private chat, the group and
+		// every channel, and a few live voice messages.
+		{sql: `ALTER TABLE messages DISABLE TRIGGER messages_stamp_history_ttl`},
+		{sql: `ALTER TABLE channel_messages DISABLE TRIGGER channel_messages_stamp_history_ttl`},
+		{sql: `INSERT INTO files (uploader_id, access_hash, size, mime_type, file_name, stored, subtype_rights)
+		       VALUES ($1, 2, 1, 'text/plain', 'gone.txt', true, ARRAY[]::text[]),
+		              ($1, 3, 1, 'audio/ogg', 'live.ogg', true, ARRAY['send_voices'])`, args: []any{peer.ID}},
+		{sql: `INSERT INTO messages (owner_id, local_id, peer_type, peer_id, from_id, message, out, file_id, date, ttl_period, expires_at)
+		       SELECT $1, 300000 + n, 1 + n % 2, CASE WHEN n % 2 = 0 THEN $2::bigint ELSE $3::bigint END, $2, 'gone', false,
+		              (SELECT id FROM files WHERE file_name = 'gone.txt'),
+		              now() - make_interval(secs => p.period + n), p.period, now() - make_interval(secs => n)
+		       FROM generate_series(1, 30000) AS n
+		       CROSS JOIN LATERAL (SELECT (ARRAY[86400, 604800, 2592000])[1 + n % 3] AS period) AS p`,
+			args: []any{caller.ID, peer.ID, chat.ID}},
+		{sql: `INSERT INTO channel_messages (channel_id, local_id, from_id, message, file_id, date, ttl_period, expires_at)
+		       SELECT 7000000 + c, 1000 + m, $1, 'gone', (SELECT id FROM files WHERE file_name = 'gone.txt'),
+		              now() - make_interval(secs => p.period + m), p.period, now() - make_interval(secs => m)
+		       FROM generate_series(1, $2::int) AS c CROSS JOIN generate_series(1, 30) AS m
+		       CROSS JOIN LATERAL (SELECT (ARRAY[86400, 604800, 2592000])[1 + m % 3] AS period) AS p`,
+			args: []any{peer.ID, channels}},
+		{sql: `INSERT INTO messages (owner_id, local_id, peer_type, peer_id, from_id, message, out, file_id, date, ttl_period, expires_at)
+		       SELECT $1, 400000 + n, 1, $2, $2, 'live', false, (SELECT id FROM files WHERE file_name = 'live.ogg'),
+		              now() - make_interval(secs => n), 604800, now() - make_interval(secs => n - 604800)
+		       FROM generate_series(1, $3::int) AS n`, args: []any{caller.ID, peer.ID, liveVoices}},
 		{sql: `ANALYZE`},
 	} {
 		if _, err := conn.Exec(ctx, seed.sql, seed.args...); err != nil {
@@ -253,11 +279,13 @@ func TestSearchGlobalMediaPlansReadOnlyThePage(t *testing.T) {
 			return err
 		},
 	}
-	// Rows of the two message tables a page may read. A filter without a match
-	// reads none. Each source that has matches reads at most its limit, and the
+	// Rows of the two message tables a page may read. A filter without a live
+	// match reads none, however many expired rows of its kind are waiting for
+	// the sweeper. Each source that has matches reads at most its limit, and the
 	// channels one limit each.
 	maxRows := map[string]float64{
-		"document": 0, "gif": 0, "voice": 0, "music": 0,
+		// The live voice messages are documents too.
+		"document": liveVoices, "gif": 0, "voice": liveVoices, "music": 0,
 		"link":        links,
 		"photo_video": 2*limit + channels*limit,
 	}
@@ -309,6 +337,9 @@ func TestSearchGlobalMediaPlansReadOnlyThePage(t *testing.T) {
 			plans[0].Plan.messageAccess(&rows, &access)
 			t.Logf("%s %s page: %.0f message rows read, %d shared blocks\n  %s", name, page, rows,
 				plans[0].Plan.Hit+plans[0].Plan.Read, strings.Join(access, "\n  "))
+			if (name == "voice" || name == "document") && page == "first" && rows != liveVoices {
+				t.Errorf("%s first page read %.0f message rows, want the %d live ones", name, rows, liveVoices)
+			}
 			if rows > maxRows[name] {
 				t.Errorf("%s %s page read %.0f message rows, want at most %.0f", name, page, rows, maxRows[name])
 			}
