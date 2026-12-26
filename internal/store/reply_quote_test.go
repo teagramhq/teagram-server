@@ -3,6 +3,7 @@ package store_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"testing"
 	"time"
@@ -256,4 +257,38 @@ func TestStoredReplyQuoteOnPolls(t *testing.T) {
 	}
 	root := post(5, quoteTargetText, draft, 0, store.QuoteRequest{})
 	assertStoredQuote(t, post(6, "channel poll reply", ordinaryPollDraft(), root.LocalID, quote).Quote, "channel poll")
+}
+
+// A quote can take custom emoji from as many sets as an account can publish, and
+// the send holds its conversation locks while it locks them.
+func TestStickerDocumentLockQueriesDoNotGrowWithSets(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	f := newAlbumFixture(t)
+	owner := mustUser(t, f.s, "+15559186030")
+	documents := make([]int64, store.MaxUserStickerSetsPerAccount)
+	for i := range documents {
+		file := storedFileWithBytes(t, f.s, owner.ID)
+		_, err := createStickerSetWithTestFingerprints(t, ctx, f.s, store.UserStickerSet{
+			CreatorID: owner.ID, Title: "Emoji", ShortName: fmt.Sprintf("quote_lock_%d", i), Kind: "emojis",
+		}, []store.UserStickerSetItem{{
+			FileID: file.ID, AccessHash: file.AccessHash, Size: file.Size, Emoji: "⭐", Format: "TGS", Width: 100, Height: 100,
+		}}, file)
+		if err != nil {
+			t.Fatalf("create set %d: %v", i, err)
+		}
+		documents[i] = file.ID
+	}
+
+	lock := func(ids []int64) int {
+		t.Helper()
+		live, queries, err := store.LockUserStickerDocumentsForTest(ctx, f.s, ids)
+		if err != nil || live != len(ids) {
+			t.Fatalf("lock %d documents: %d live, %v", len(ids), live, err)
+		}
+		return queries
+	}
+	if one, all := lock(documents[:1]), lock(documents); all != one {
+		t.Fatalf("locking %d sets took %d queries, one set took %d", len(documents), all, one)
+	}
 }

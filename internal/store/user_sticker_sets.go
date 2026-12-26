@@ -1559,12 +1559,15 @@ func lockUserStickerDocuments(ctx context.Context, qtx Querier, required, option
 		setIDs = append(setIDs, row.SetID)
 	}
 	locked := make(map[int64]bool, len(setIDs))
-	for _, setID := range ascendingUnique(setIDs) {
-		switch _, err = qtx.LockLiveUserStickerSet(ctx, setID); {
-		case err == nil:
+	if len(setIDs) > 0 {
+		// One query takes every set lock in ascending id order: a send holds its
+		// conversation locks here, and may name as many sets as an account has.
+		liveSetIDs, err := qtx.LockLiveUserStickerSetReportTargets(ctx, ascendingUnique(setIDs))
+		if err != nil {
+			return nil, fmt.Errorf("lock live user sticker sets: %w", err)
+		}
+		for _, setID := range liveSetIDs {
 			locked[setID] = true
-		case !errors.Is(err, pgx.ErrNoRows):
-			return nil, fmt.Errorf("lock live user sticker set: %w", err)
 		}
 	}
 	// A remover can acquire the set row before this transaction and commit while

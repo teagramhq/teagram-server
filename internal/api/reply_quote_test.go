@@ -1009,3 +1009,149 @@ func TestReplyQuoteTakesPollDescriptionFormatting(t *testing.T) {
 		})
 	}
 }
+
+// stickerRequest builds a send of a catalog sticker.
+func (q *quoteRoom) stickerRequest(sender store.User, caption string, replyTo *tg.InputReplyToMessage) *tg.MessagesSendMediaRequest {
+	q.t.Helper()
+	h := fullChannelDispatcher(q.s)
+	set := getStickerSet(q.t, h, sender.ID, &tg.InputStickerSetShortName{ShortName: "twemoji_reactions"}, 0).Set
+	full := getStickerSet(q.t, h, sender.ID, &tg.InputStickerSetID{ID: set.ID, AccessHash: set.AccessHash}, 0)
+	document, ok := full.Documents[0].(*tg.Document)
+	if !ok {
+		q.t.Fatalf("sticker document = %T", full.Documents[0])
+	}
+	req := &tg.MessagesSendMediaRequest{
+		Peer:    q.peer(sender),
+		Media:   &tg.InputMediaDocument{ID: &tg.InputDocument{ID: document.ID, AccessHash: document.AccessHash}},
+		Message: caption, RandomID: q.id(),
+	}
+	if replyTo != nil {
+		req.SetReplyTo(replyTo)
+	}
+	return req
+}
+
+// fileRequest uploads a file and builds the send that carries it.
+func (q *quoteRoom) fileRequest(sender store.User, caption string, replyTo *tg.InputReplyToMessage) *tg.MessagesSendMediaRequest {
+	q.t.Helper()
+	fileID := q.id()
+	saveParts(q.t, q.s, sender.ID, fileID, []byte("quoted file"))
+	req := &tg.MessagesSendMediaRequest{
+		Peer: q.peer(sender), Media: uploadedDocument(fileID, 1, "quote.txt", "text/plain"),
+		Message: caption, RandomID: q.id(),
+	}
+	if replyTo != nil {
+		req.SetReplyTo(replyTo)
+	}
+	return req
+}
+
+func TestReplyQuoteWithoutATargetPostIsRefused(t *testing.T) {
+	t.Parallel()
+	q := newQuoteRoom(t, "channel")
+	q.mustSend(q.author, quoteOriginal, nil)
+	pts, posts := q.pts(q.replier), len(q.history(q.author))
+
+	sendMedia := func(req *tg.MessagesSendMediaRequest) error {
+		_, err := api.SendMediaForTest(q.s, q.replier.ID, q.blobs, api.TestMaxUserStorageBytes, req)
+		return err
+	}
+	for _, target := range []int{0, -1} {
+		reply := quoteOf(target, quotedPart)
+		for form, send := range map[string]func() error{
+			"text":    func() error { _, err := q.send(q.replier, "probe", reply); return err },
+			"photo":   func() error { return sendMedia(q.photoRequest(q.replier, "probe", reply)) },
+			"sticker": func() error { return sendMedia(q.stickerRequest(q.replier, "probe", reply)) },
+			"album":   func() error { _, err := q.sendAlbum(q.replier, "probe", reply); return err },
+			"poll":    func() error { return sendMedia(q.pollRequest(q.replier, "probe", reply)) },
+		} {
+			t.Logf("%s quoting post %d", form, target)
+			rpcError(t, send(), "MESSAGE_ID_INVALID")
+		}
+	}
+	if got := q.pts(q.replier); got != pts {
+		t.Errorf("channel pts = %d after refused sends, want %d", got, pts)
+	}
+	if got := len(q.history(q.author)); got != posts {
+		t.Errorf("channel holds %d posts after refused sends, want %d", got, posts)
+	}
+}
+
+// Every kind of media keeps its reply, with a quote or without one, and each
+// account reads the reply against its own id of the original.
+func TestReplyQuoteOnMediaRepliesPerAccount(t *testing.T) {
+	t.Parallel()
+	for _, kind := range []string{"private", "group"} {
+		for _, form := range []string{"sticker", "file", "photo", "album"} {
+			t.Run(kind+" "+form, func(t *testing.T) {
+				t.Parallel()
+				q := newQuoteRoom(t, kind)
+				// Shift the replier's ids, so the two accounts number the original differently.
+				if _, err := api.SendMessageForTest(q.s, q.replier.ID, &tg.MessagesSendMessageRequest{
+					Peer: &tg.InputPeerSelf{}, Message: "note", RandomID: q.id(),
+				}); err != nil {
+					t.Fatalf("send note: %v", err)
+				}
+				q.mustSend(q.author, quoteOriginal, nil)
+				original := q.find(q.replier, quoteOriginal).ID
+				authorOriginal := q.find(q.author, quoteOriginal).ID
+				if original == authorOriginal {
+					t.Fatalf("both accounts number the original %d", original)
+				}
+
+				for _, test := range []struct {
+					caption string
+					replyTo *tg.InputReplyToMessage
+					quoted  bool
+				}{
+					{caption: "quoted", replyTo: quoteOf(original, quotedPart), quoted: true},
+					{caption: "plain", replyTo: &tg.InputReplyToMessage{ReplyToMsgID: original}},
+				} {
+					captions := []string{test.caption}
+					var err error
+					switch form {
+					case "album":
+						captions = append(captions, test.caption+" second")
+						_, err = q.sendAlbum(q.replier, test.caption, test.replyTo)
+					case "photo":
+						_, err = q.sendPhoto(q.replier, test.caption, test.replyTo)
+					default:
+						req := q.stickerRequest
+						if form == "file" {
+							req = q.fileRequest
+						}
+						_, err = api.SendMediaForTest(q.s, q.replier.ID, q.blobs, api.TestMaxUserStorageBytes, req(q.replier, test.caption, test.replyTo))
+					}
+					if err != nil {
+						t.Fatalf("send %s reply: %v", test.caption, err)
+					}
+					for _, caption := range captions {
+						for _, viewer := range []struct {
+							user store.User
+							want int
+							name string
+						}{{q.replier, original, "replier"}, {q.author, authorOriginal, "author"}} {
+							where := viewer.name + " " + caption
+							stored := q.find(viewer.user, caption)
+							if form == "sticker" || form == "file" {
+								if got := hasStickerAttribute(documentOfMessage(t, stored)); got != (form == "sticker") {
+									t.Fatalf("%s: sticker = %t", where, got)
+								}
+							} else if _, ok := stored.Media.(*tg.MessageMediaPhoto); !ok {
+								t.Fatalf("%s: media = %T", where, stored.Media)
+							}
+							if test.quoted {
+								assertQuote(t, stored, viewer.want, quotedPart, quotedOffset, where)
+								continue
+							}
+							if id, ok := replyHeader(t, stored, where).GetReplyToMsgID(); !ok || id != viewer.want {
+								t.Fatalf("%s: reply_to_msg_id = %d (set=%t), want %d", where, id, ok, viewer.want)
+							}
+							assertNoQuote(t, stored, where)
+						}
+					}
+				}
+			})
+		}
+	}
+}

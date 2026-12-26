@@ -121,6 +121,9 @@ func matchQuote(request QuoteRequest, text string, entityData []byte) (quoteMatc
 // nearestOccurrence returns the UTF-16 offset of the occurrence of part in text
 // that starts closest to want, the earlier one on a tie.
 func nearestOccurrence(text, part string, want int) (nearest int, found bool) {
+	// Every negative hint means the first occurrence, and a huge one would
+	// overflow the distances below where int is 32 bits.
+	want = max(want, 0)
 	units, counted := 0, 0
 	for from := 0; ; {
 		index := strings.Index(text[from:], part)
@@ -255,11 +258,15 @@ func chatReplyIDs(ctx context.Context, qtx Querier, chatID int64, target db.Mess
 // channelReply resolves a channel reply and the quote taken from it under the
 // caller's channel_state lock. A post the sender cannot read is
 // ErrMessageInvalid whatever the quote says, without telling a deleted post from
-// an absent one. A replyToMsgID of 0 or less is no reply and returns nil.
+// an absent one. A replyToMsgID of 0 or less is no reply and returns nil, and
+// refuses a quote, which has no post to come from.
 func channelReply(
 	ctx context.Context, qtx Querier, channelID, fromID, replyToMsgID int64, request QuoteRequest,
 ) (*int32, quoteMatch, error) {
 	if replyToMsgID <= 0 {
+		if request.Text != "" {
+			return nil, quoteMatch{}, ErrReplyTargetInvalid
+		}
 		return nil, quoteMatch{}, nil
 	}
 	target, err := qtx.ChannelPostExistsActive(ctx, db.ChannelPostExistsActiveParams{
