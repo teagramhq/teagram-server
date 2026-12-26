@@ -824,9 +824,10 @@ LIMIT sqlc.arg(lim)::int;
 -- the GIN index of each message table, so it reads the rows that have every
 -- word and one of the tags, and no other message: not the caller's media
 -- without the words, not other accounts', not basic groups the caller left,
--- not messages that expired before today, and of hidden channel history at most
--- the block of 1024 posts the floor lies in. It reads every such row to order
--- them, as the text search without a filter does.
+-- not messages that expired before today, and no post below the caller's history
+-- floor. A channel joined late takes at most 120 keys, the blocks of post ids
+-- after the floor, however long it is. It reads every such row to order them, as
+-- the text search without a filter does.
 --
 -- The index expressions must stay as the index states them.
 -- name: SearchGlobalMediaText :many
@@ -875,11 +876,16 @@ WITH owned AS (
             AND (member.banned_until IS NULL OR member.banned_until <= now())
                 AND member.available_min_id = 0
               UNION ALL
-              SELECT member.channel_id::text || ':' || block.number::text
+              SELECT member.channel_id::text || ':' || level.number::text || ':' || block.number::text
               FROM channel_participants AS member
               JOIN channel_state AS state ON state.channel_id = member.channel_id
+              CROSS JOIN generate_series(0, 7) AS level (number)
               CROSS JOIN LATERAL generate_series(
-                  member.available_min_id / 1024, state.next_local_id / 1024
+                  (member.available_min_id >> (4 * level.number)) + 1,
+                  least(
+                      (member.available_min_id >> (4 * level.number)) | 15,
+                      state.next_local_id >> (4 * level.number)
+                  )
               ) AS block (number)
               WHERE member.user_id = sqlc.arg(owner_id)::bigint
                 AND (member.banned_until IS NULL OR member.banned_until <= now())

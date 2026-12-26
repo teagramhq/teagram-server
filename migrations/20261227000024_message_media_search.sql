@@ -33,15 +33,28 @@ AS $$
     SELECT ARRAY[$1::TEXT || ':' || (CASE WHEN $2 = 1 THEN 0 ELSE $3 END)::TEXT];
 $$;
 
--- A post is found by its channel, or by its channel and block of 1024 posts for
--- a member whose history starts late, so hidden blocks are never read.
+-- A post is found by its channel, and by its block of 16^level post ids at each
+-- of eight levels, which covers every id a client can address. A member whose
+-- history starts late asks for the blocks after their floor: at each level the
+-- later siblings of the floor's block, at most 15. That is every post above the
+-- floor, no post below it, and at most 120 keys however long the channel is.
 CREATE FUNCTION public.channel_media_scope(channel_id BIGINT, local_id BIGINT)
 RETURNS TEXT[]
 LANGUAGE sql
 IMMUTABLE
 PARALLEL SAFE
 AS $$
-    SELECT ARRAY[$1::TEXT, $1::TEXT || ':' || ($2 / 1024)::TEXT];
+    SELECT ARRAY[
+        $1::TEXT,
+        $1::TEXT || ':0:' || ($2 >> 0)::TEXT,
+        $1::TEXT || ':1:' || ($2 >> 4)::TEXT,
+        $1::TEXT || ':2:' || ($2 >> 8)::TEXT,
+        $1::TEXT || ':3:' || ($2 >> 12)::TEXT,
+        $1::TEXT || ':4:' || ($2 >> 16)::TEXT,
+        $1::TEXT || ':5:' || ($2 >> 20)::TEXT,
+        $1::TEXT || ':6:' || ($2 >> 24)::TEXT,
+        $1::TEXT || ':7:' || ($2 >> 28)::TEXT
+    ];
 $$;
 
 -- The UTC day a message expires on, 0 for never. Days already past are never

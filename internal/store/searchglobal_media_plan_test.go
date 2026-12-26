@@ -384,6 +384,63 @@ func TestSearchGlobalMediaPlansReadOnlyThePage(t *testing.T) {
 	}
 
 	assertMediaTextPlans(t, ctx, conn, caller.ID, peer.ID, chat.ID, base, paged)
+	assertMediaTextPlanOfALongChannel(t, ctx, conn, caller.ID, peer.ID, base)
+}
+
+// assertMediaTextPlanOfALongChannel joins the caller late to a channel of a
+// billion posts and checks that a tab without a match costs a few hundred key
+// lookups more, not one for every stretch of its history.
+func assertMediaTextPlanOfALongChannel(t *testing.T, ctx context.Context, conn *pgx.Conn, callerID, peerID int64, first db.SearchGlobalDocumentsParams) {
+	t.Helper()
+	const longChannel, floor, newest = 7999998, 1<<29 + 5, 1 << 30
+	// 8 levels of at most 15 keys, a few pages each.
+	const extraBlocks = 8 * 15 * 4
+	explain := func() (float64, int) {
+		capture := &statementCapture{}
+		_, err := db.New(capture).SearchGlobalMediaText(ctx, db.SearchGlobalMediaTextParams{
+			OwnerID: callerID, Query: "nowhere", Tags: []int32{int32(store.MediaSearchFilterDocument)},
+			Lim: first.Lim, TieLo: first.TieLo, TieHi: first.TieHi,
+		})
+		if !errors.Is(err, errStatementCaptured) {
+			t.Fatalf("capture text query: %v", err)
+		}
+		var raw []byte
+		if err := conn.QueryRow(ctx, "EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) "+capture.sql, capture.args...).Scan(&raw); err != nil {
+			t.Fatalf("explain text query: %v", err)
+		}
+		var plans []struct {
+			Plan mediaPlanNode `json:"Plan"`
+		}
+		if err := json.Unmarshal(raw, &plans); err != nil || len(plans) != 1 {
+			t.Fatalf("decode text plan: %v", err)
+		}
+		var rows float64
+		var access []string
+		plans[0].Plan.messageAccess(&rows, &access)
+		return rows, plans[0].Plan.Hit + plans[0].Plan.Read
+	}
+
+	_, before := explain()
+	for _, seed := range []struct {
+		sql  string
+		args []any
+	}{
+		{sql: `INSERT INTO channels (id, title, creator_id) VALUES ($1, 'Long', $2)`, args: []any{longChannel, peerID}},
+		{sql: `INSERT INTO channel_state (channel_id, next_local_id) VALUES ($1, $2)`, args: []any{longChannel, newest}},
+		{sql: `INSERT INTO channel_participants (channel_id, user_id, available_min_id) VALUES ($1, $2, $3)`,
+			args: []any{longChannel, callerID, floor}},
+		{sql: `ANALYZE channel_participants, channel_state, channels`},
+	} {
+		if _, err := conn.Exec(ctx, seed.sql, seed.args...); err != nil {
+			t.Fatalf("seed %q: %v", seed.sql, err)
+		}
+	}
+	rows, after := explain()
+	t.Logf("text no match, long channel joined late: %.0f message rows read, %d shared blocks, %d without it", rows, after, before)
+	if rows != 0 || after > before+extraBlocks {
+		t.Errorf("a long channel joined late: %.0f message rows and %d shared blocks, want 0 rows and at most %d blocks",
+			rows, after, before+extraBlocks)
+	}
 }
 
 // assertMediaTextPlans adds a rare word to the corpus and checks that a tab with
@@ -392,9 +449,9 @@ func assertMediaTextPlans(t *testing.T, ctx context.Context, conn *pgx.Conn, cal
 	t.Helper()
 	// Three live documents with the word in each kind of chat, the word in 500
 	// photos, and a channel joined at post 1500 whose hidden history is full of
-	// it. Only the hidden posts that share the floor's block of 1024 may be read.
-	const hiddenChannel, floor, blockStart = 7999999, 1500, 1024
-	const matches, hiddenInBlock = 9, floor - blockStart + 1
+	// it. No hidden post may be read.
+	const hiddenChannel, floor = 7999999, 1500
+	const matches = 9
 	for _, seed := range []struct {
 		sql  string
 		args []any
@@ -427,7 +484,7 @@ func assertMediaTextPlans(t *testing.T, ctx context.Context, conn *pgx.Conn, cal
 		rows float64
 		hits int
 	}{
-		{word: "quokka", tag: store.MediaSearchFilterDocument, rows: matches + hiddenInBlock, hits: matches},
+		{word: "quokka", tag: store.MediaSearchFilterDocument, rows: matches, hits: matches},
 		// Every photo in the account and in 500 channels has this word.
 		{word: "plan", tag: store.MediaSearchFilterDocument},
 		// Only documents that expired days ago have this one.

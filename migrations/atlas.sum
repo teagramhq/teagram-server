@@ -1,4 +1,4 @@
-h1:jq8d/VFoNMKtLSWW4flKCspJ68muRxOYuxgWok9lLXs=
+h1:qIO38YEPVfcg9WV9Aq222gZOeDHG04kkaeuS+KC5JX4=
 20260721000001_baseline.sql h1:cnO6K1z0Uv3goEvecgJixKSio6ziaB1rF7cQLoCWOxs=
 20260721000002_auth_keys.sql h1:+vNabm6vdEAgu3H5ZGw2Wr8D/Y6i4ikAAUO3JbfZQeE=
 20260721000003_code_hardening.sql h1:8pbAqUpqcwOONUfac+qC51QjfC1JnObNCcXa1HC/dr0=
@@ -227,6 +227,6 @@ h1:jq8d/VFoNMKtLSWW4flKCspJ68muRxOYuxgWok9lLXs=
 20261227000021_messages_private_link_idx.sql h1:vYITUgmBpQiLqpqS53JdExekl75+zu7k492RCoBEpOA=
 20261227000022_messages_group_link_idx.sql h1:3+Box8zOE3uvXEbLGnG+CFS5Xc7//RTcV6rSHRfByrU=
 20261227000023_channel_messages_link_idx.sql h1:NFI0GSSRdRRrTe8RUc15k8uKZU+FcEh9asDYjRG7ERs=
-20261227000024_message_media_search.sql h1:AMRJYWWc4KpW+ytDhJQq0/w2nUrPIj2gJ5QpS6yK0/4=
-20261227000025_messages_media_text_idx.sql h1:HrW1qr4on453LlRNeaLiVwyPN0xyk6ciAcmjzcxR87A=
-20261227000026_channel_messages_media_text_idx.sql h1:/0LgCkpKCryOcAh8Iizlb0dRwLUQZn4sZyzH6nwr+6k=
+20261227000024_message_media_search.sql h1:7RJDzi/gM0CKA/G23f1Vo5clX7y7GiRFKMyJQBv/liE=
+20261227000025_messages_media_text_idx.sql h1:35DSSbXMeVx2heuahwE/Tgm+fFSHBQz1d6k0/7UKvfU=
+20261227000026_channel_messages_media_text_idx.sql h1:xurzCuYikN81OrghgrEkjue8KYplmeV9ryfHnpYJ+gM=

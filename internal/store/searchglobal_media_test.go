@@ -595,3 +595,42 @@ func TestSearchGlobalMediaHonoursALateHistoryStart(t *testing.T) {
 		t.Fatal("a text finds posts below the floor")
 	}
 }
+
+// Whatever post the history starts after, a text finds exactly the posts above
+// it, on every boundary of the blocks the floor is expressed in.
+func TestSearchGlobalMediaTextSplitsHistoryExactlyAtTheFloor(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	w := newMediaWorld(t)
+	ids := []int64{31, 32, 255, 256, 257, 4095, 4096, 65535, 65536, 1<<20 + 7}
+	for _, id := range ids {
+		if err := store.ExecStoreSQLForTest(ctx, w.s,
+			`UPDATE channel_state SET next_local_id = $1 WHERE channel_id = $2`, id, w.channel.ID); err != nil {
+			t.Fatalf("advance post ids: %v", err)
+		}
+		if got := w.post(t, "marker", w.file(t, "doc")); got != id {
+			t.Fatalf("post id = %d, want %d", got, id)
+		}
+	}
+	for _, floor := range []int64{0, 30, 31, 254, 255, 256, 4094, 4095, 65535, 65536, 1<<20 + 6, 1<<20 + 7} {
+		if err := store.ExecStoreSQLForTest(ctx, w.s,
+			`UPDATE channel_participants SET available_min_id = $1 WHERE channel_id = $2 AND user_id = $3`,
+			floor, w.channel.ID, w.caller.ID); err != nil {
+			t.Fatalf("set floor: %v", err)
+		}
+		hits := w.pages(t, store.MediaSearchFilterDocument, "marker", 3)
+		got := make([]int64, len(hits))
+		for i, hit := range hits {
+			got[i] = hitID(hit)
+		}
+		slices.Sort(got)
+		above := slices.IndexFunc(ids, func(id int64) bool { return id > floor })
+		if above < 0 {
+			above = len(ids)
+		}
+		want := ids[above:]
+		if !slices.Equal(got, want) {
+			t.Fatalf("floor %d: posts %v, want %v", floor, got, want)
+		}
+	}
+}

@@ -681,9 +681,10 @@ type SearchGlobalMediaTextRow struct {
 // the GIN index of each message table, so it reads the rows that have every
 // word and one of the tags, and no other message: not the caller's media
 // without the words, not other accounts', not basic groups the caller left,
-// not messages that expired before today, and of hidden channel history at most
-// the block of 1024 posts the floor lies in. It reads every such row to order
-// them, as the text search without a filter does.
+// not messages that expired before today, and no post below the caller's history
+// floor. A channel joined late takes at most 120 keys, the blocks of post ids
+// after the floor, however long it is. It reads every such row to order them, as
+// the text search without a filter does.
 //
 // The index expressions must stay as the index states them.
 func (q *Queries) SearchGlobalMediaText(ctx context.Context, arg SearchGlobalMediaTextParams) ([]SearchGlobalMediaTextRow, error) {
