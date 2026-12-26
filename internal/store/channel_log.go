@@ -12,21 +12,33 @@ import (
 )
 
 // ChannelLog is a stretch of a channel's event log with what its events name,
-// all as of one moment.
+// all as of one moment. Only the store builds one, so its events are in pts
+// order and the posts they name were read with them.
 type ChannelLog struct {
-	Events []ChannelEvent
-	// Messages holds the posts the new-post and edit events name.
-	Messages  map[int64]ChannelMessage
+	events []ChannelEvent
+	// messages holds the posts the new-post and edit events name.
+	messages  map[int64]ChannelMessage
 	reactions channelReactions
+}
+
+// Events returns a copy of the events, in pts order.
+func (l ChannelLog) Events() []ChannelEvent {
+	return slices.Clone(l.events)
+}
+
+// Message returns the post localID as read with the events.
+func (l ChannelLog) Message(localID int64) (ChannelMessage, bool) {
+	message, ok := l.messages[localID]
+	return message, ok
 }
 
 // After returns the log without the events up to pts.
 func (l ChannelLog) After(pts int) ChannelLog {
-	first := slices.IndexFunc(l.Events, func(ev ChannelEvent) bool { return ev.Pts > pts })
+	first := slices.IndexFunc(l.events, func(ev ChannelEvent) bool { return ev.Pts > pts })
 	if first < 0 {
-		first = len(l.Events)
+		first = len(l.events)
 	}
-	l.Events = l.Events[first:]
+	l.events = l.events[first:]
 	return l
 }
 
@@ -154,5 +166,5 @@ func readChannelLog(
 	if err != nil {
 		return ChannelLog{}, err
 	}
-	return ChannelLog{Events: events, Messages: messages, reactions: reactions}, nil
+	return ChannelLog{events: events, messages: messages, reactions: reactions}, nil
 }

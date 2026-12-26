@@ -1358,7 +1358,7 @@ type channelBatch struct {
 // response.
 func (h *handlers) buildChannelUpdates(ctx context.Context, channelID, viewerID int64, log store.ChannelLog, limit, currentPts int, broadcast bool, availableMinID int64) (channelBatch, error) {
 	// A log read for one more than the limit detects truncation.
-	events := log.Events
+	events := log.Events()
 	b := channelBatch{currentPts: currentPts}
 	if len(events) > limit {
 		events = events[:limit]
@@ -1375,7 +1375,7 @@ func (h *handlers) buildChannelUpdates(ctx context.Context, channelID, viewerID 
 	// The viewer's own copy of the posts: poll views differ between viewers.
 	msgs := make(map[int64]store.ChannelMessage, len(visibleEvents))
 	for _, ev := range visibleEvents {
-		if message, ok := log.Messages[ev.LocalID]; ok {
+		if message, ok := log.Message(ev.LocalID); ok {
 			msgs[ev.LocalID] = message
 		}
 	}

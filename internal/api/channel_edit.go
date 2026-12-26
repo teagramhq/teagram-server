@@ -49,12 +49,12 @@ func (h *handlers) editChannelMessage(r *mtproto.Request, channelID int64, req *
 		}
 	}
 
-	limits, err := h.channelEditLimits(r, channelID, text)
+	limits, newTextCharges, err := h.channelEditLimits(r, channelID, text)
 	if err != nil {
 		return nil, err
 	}
 
-	edit, err := h.store.EditChannelMessage(r.Ctx, channelID, r.UserID, int64(req.ID), text, entities, limits)
+	edit, err := h.store.EditChannelMessage(r.Ctx, channelID, r.UserID, int64(req.ID), text, entities, limits, newTextCharges...)
 	if mapped, ok := h.demoGeneralChatRateLimitError(r, err); ok {
 		return nil, mapped
 	}
@@ -86,10 +86,12 @@ func (h *handlers) editChannelMessage(r *mtproto.Request, channelID int64, req *
 
 	// The reply renders this edit's own event and the row it committed, as a
 	// difference renders them.
-	batch, err := h.buildChannelUpdates(r.Ctx, channelID, r.UserID, edit.Log, 1, edit.Pts, edit.Broadcast, 0)
+	batch, err := h.buildChannelUpdates(r.Ctx, channelID, r.UserID, edit.Log, 1, edit.Pts(), edit.Broadcast, 0)
 	if err != nil {
+		// The edit is saved, so it must not be reported as failed. The push and
+		// getChannelDifference carry it.
 		h.log.Error("render channel edit", "user_id", r.UserID, "channel_id", channelID, "err", err)
-		return nil, errInternal
+		return &tg.Updates{Date: int(h.now().Unix())}, nil
 	}
 	return &tg.Updates{Updates: batch.ups, Users: batch.users, Chats: batch.chats, Date: int(h.now().Unix())}, nil
 }

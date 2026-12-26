@@ -93,8 +93,8 @@ func TestEditChannelMessageReplacesTextInOneStep(t *testing.T) {
 		t.Fatalf("edit: %v", err)
 	}
 	after, afterPts := f.read(t, localID)
-	if edit.Pts != pts+1 || afterPts != pts+1 {
-		t.Fatalf("edit pts = %d, channel pts = %d, want %d", edit.Pts, afterPts, pts+1)
+	if edit.Pts() != pts+1 || afterPts != pts+1 {
+		t.Fatalf("edit pts = %d, channel pts = %d, want %d", edit.Pts(), afterPts, pts+1)
 	}
 	if after.Message != "narwhal news" || after.Entities == "" || after.EditDate == nil {
 		t.Fatalf("post = %q entities %q edited %v", after.Message, after.Entities, after.EditDate)
@@ -376,8 +376,9 @@ func TestReadChannelUpdatesMarksEachViewersReactions(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read: %v", err)
 	}
-	if len(read.Members) != 2 || len(read.Log.Events) != 1 || read.Log.Messages[localID].Message != "changed" {
-		t.Fatalf("read = %d members, events %#v, post %q", len(read.Members), read.Log.Events, read.Log.Messages[localID].Message)
+	post, _ := read.Log.Message(localID)
+	if len(read.Members) != 2 || len(read.Log.Events()) != 1 || post.Message != "changed" {
+		t.Fatalf("read = %d members, events %#v, post %q", len(read.Members), read.Log.Events(), post.Message)
 	}
 	for userID, want := range map[int64]string{f.member.ID: "👍", f.admin.ID: "❤", f.creator.ID: ""} {
 		counts := read.Log.ReactionsFor(userID)[localID]
@@ -391,7 +392,7 @@ func TestReadChannelUpdatesMarksEachViewersReactions(t *testing.T) {
 			t.Fatalf("viewer %d reactions = %#v, want two with %q chosen", userID, counts, want)
 		}
 	}
-	if got := read.Log.After(read.Pts).Events; len(got) != 0 {
+	if got := read.Log.After(read.Pts).Events(); len(got) != 0 {
 		t.Fatalf("events after the head = %#v", got)
 	}
 }

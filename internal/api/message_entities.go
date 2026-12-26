@@ -21,7 +21,7 @@ func (h *handlers) encodeMessageEntitiesWithURLs(ctx context.Context, viewerID i
 	if err != nil {
 		return nil, err
 	}
-	return addDetectedMessageURLs(text, encoded)
+	return h.completeMessageEntities(viewerID, text, encoded)
 }
 
 func (h *handlers) encodeMessageEntitiesWithURLsUnchecked(viewerID int64, text string, entities []tg.MessageEntityClass) ([]store.PollDescriptionEntity, error) {
@@ -29,15 +29,20 @@ func (h *handlers) encodeMessageEntitiesWithURLsUnchecked(viewerID int64, text s
 	if err != nil {
 		return nil, err
 	}
-	return addDetectedMessageURLs(text, encoded)
+	return h.completeMessageEntities(viewerID, text, encoded)
 }
 
-// addDetectedMessageURLs completes a message's formatting. It refuses first
-// what the store would not take, such as a link without a target.
-func addDetectedMessageURLs(text string, entities []store.PollDescriptionEntity) ([]store.PollDescriptionEntity, error) {
+// completeMessageEntities refuses the formatting the store would not take, such
+// as a link without a target, and marks the URLs in text.
+func (h *handlers) completeMessageEntities(viewerID int64, text string, entities []store.PollDescriptionEntity) ([]store.PollDescriptionEntity, error) {
 	if _, err := store.EncodeMessageEntities(entities); err != nil {
+		h.log.Debug("refuse message entities", "user_id", viewerID, "err", err)
 		return nil, errInputRequestInvalid
 	}
+	return addDetectedMessageURLs(text, entities)
+}
+
+func addDetectedMessageURLs(text string, entities []store.PollDescriptionEntity) ([]store.PollDescriptionEntity, error) {
 	merged := append([]store.PollDescriptionEntity(nil), entities...)
 	if len(merged) >= store.MaxPollDescriptionEntities {
 		return merged, nil

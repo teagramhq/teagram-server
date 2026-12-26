@@ -24,24 +24,28 @@ var (
 )
 
 // ChannelEditLimits bounds the new text of one edit. Only the locked row tells
-// which of the two lengths applies, and whether the text changes.
+// which of the two lengths applies.
 type ChannelEditLimits struct {
 	Text, Caption int
-	// NewText is consumed by an edit that changes the text, and by no other.
-	NewText []RateLimitCharge
 }
 
 // ChannelEdit is one committed edit of a channel post.
 type ChannelEdit struct {
-	Pts       int
 	Broadcast bool
 	// Log holds the edit's own event, the post as this edit wrote it and its
 	// reactions as the editor sees them.
 	Log ChannelLog
 }
 
+// Pts is the channel pts of the edit's event.
+func (e ChannelEdit) Pts() int {
+	return e.Log.events[0].Pts
+}
+
 // EditChannelMessage replaces the text and formatting of one live post and
-// appends one edit event.
+// appends one edit event. newTextCharges are consumed, with the edit, only when
+// the text differs from the stored one: a refused edit or a change of formatting
+// alone spends nothing.
 //
 // A broadcast channel's creator and admins may edit any post. In a supergroup
 // only the author may edit a message, under the default restrictions of a send.
@@ -49,7 +53,7 @@ type ChannelEdit struct {
 // row, then the post, the order DeleteChannelMessages takes.
 func (s *Store) EditChannelMessage(
 	ctx context.Context, channelID, userID, localID int64,
-	text string, entities []PollDescriptionEntity, limits ChannelEditLimits,
+	text string, entities []PollDescriptionEntity, limits ChannelEditLimits, newTextCharges ...RateLimitCharge,
 ) (ChannelEdit, error) {
 	entityData, err := EncodeMessageEntities(entities)
 	if err != nil {
@@ -173,7 +177,7 @@ func (s *Store) EditChannelMessage(
 		return ChannelEdit{}, fmt.Errorf("insert channel edit event %d: %w", localID, err)
 	}
 	if post.Message != text {
-		if err = s.consumeRateLimitChargesTx(ctx, qtx, userID, limits.NewText); err != nil {
+		if err = s.consumeRateLimitChargesTx(ctx, qtx, userID, newTextCharges); err != nil {
 			return ChannelEdit{}, fmt.Errorf("charge channel edit rate limits: %w", err)
 		}
 	}
@@ -181,11 +185,10 @@ func (s *Store) EditChannelMessage(
 		return ChannelEdit{}, fmt.Errorf("commit channel message edit: %w", err)
 	}
 	return ChannelEdit{
-		Pts:       int(pts),
 		Broadcast: !channel.Megagroup,
 		Log: ChannelLog{
-			Events:    []ChannelEvent{{Pts: int(pts), Type: EventEdit, LocalID: localID}},
-			Messages:  map[int64]ChannelMessage{localID: channelMessageFromFields(channelMsgFields(written))},
+			events:    []ChannelEvent{{Pts: int(pts), Type: EventEdit, LocalID: localID}},
+			messages:  map[int64]ChannelMessage{localID: channelMessageFromFields(channelMsgFields(written))},
 			reactions: reactions,
 		},
 	}, nil

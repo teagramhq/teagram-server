@@ -122,23 +122,24 @@ func (h *handlers) demoGeneralChatDuplicateCharges(
 	return charges
 }
 
-// channelEditLimits bounds an edit's new text. In demo General it is held to
-// what a send there may carry, and may not repeat the account's recent text.
-func (h *handlers) channelEditLimits(r *mtproto.Request, channelID int64, text string) (store.ChannelEditLimits, error) {
+// channelEditLimits bounds an edit's new text and returns what changing to it
+// costs. In demo General it is held to what a send there may carry, and may not
+// repeat the account's recent text.
+func (h *handlers) channelEditLimits(r *mtproto.Request, channelID int64, text string) (store.ChannelEditLimits, []store.RateLimitCharge, error) {
 	limits := store.ChannelEditLimits{Text: messageLengthMax, Caption: captionLengthMax}
 	if !h.demoGeneralChatEnabled {
-		return limits, nil
+		return limits, nil, nil
 	}
 	isGeneral, err := h.isDemoGeneralChat(r.Ctx, channelID)
 	if err != nil {
 		h.log.Error("resolve demo General chat for edit policy", "channel_id", channelID, "err", err)
-		return store.ChannelEditLimits{}, errInternal
+		return store.ChannelEditLimits{}, nil, errInternal
 	}
-	if isGeneral {
-		limits.Text, limits.Caption = demoGeneralChatMessageMax, demoGeneralChatMessageMax
-		limits.NewText = h.demoGeneralChatDuplicateCharges(r, []string{text}, nil)
+	if !isGeneral {
+		return limits, nil, nil
 	}
-	return limits, nil
+	limits.Text, limits.Caption = demoGeneralChatMessageMax, demoGeneralChatMessageMax
+	return limits, h.demoGeneralChatDuplicateCharges(r, []string{text}, nil), nil
 }
 
 func (h *handlers) preflightDemoGeneralChatRateLimits(

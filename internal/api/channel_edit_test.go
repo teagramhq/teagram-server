@@ -933,7 +933,7 @@ func TestEditChannelPostRepliesWithItsOwnEdit(t *testing.T) {
 	post := f.post(t, f.creator.ID, "original", 5649020)
 	before := f.state(t)
 
-	enc, err := api.EditMessageForTestWithAfterCommitHook(f.s, f.creator.ID,
+	enc, err := api.EditMessageForTestWithAfterCommitHook(context.Background(), f.s, f.creator.ID,
 		f.request(f.creator.ID, post.LocalID, "first edit"), func() {
 			if _, err := f.edit(f.admin.ID, post.LocalID, "second edit"); err != nil {
 				t.Errorf("second edit: %v", err)
@@ -952,6 +952,28 @@ func TestEditChannelPostRepliesWithItsOwnEdit(t *testing.T) {
 	}
 	if got := f.state(t); got != before+2 {
 		t.Fatalf("channel pts = %d, want %d with the second edit", got, before+2)
+	}
+}
+
+// A saved edit is not reported as failed when its reply cannot be built.
+func TestEditChannelPostSucceedsWhenItsReplyCannotBeBuilt(t *testing.T) {
+	t.Parallel()
+	f := newChannelEditFixture(t, false, "channel_edit_no_reply")
+	post := f.post(t, f.creator.ID, "original", 5649035)
+	before := f.state(t)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	enc, err := api.EditMessageForTestWithAfterCommitHook(ctx, f.s, f.creator.ID,
+		f.request(f.creator.ID, post.LocalID, "edited"), cancel)
+	if err != nil {
+		t.Fatalf("edit: %v", err)
+	}
+	if reply, ok := enc.(*tg.Updates); !ok || len(reply.Updates) != 0 {
+		t.Fatalf("reply = %#v, want empty updates", enc)
+	}
+	if got := f.stored(t, post.LocalID); got.Message != "edited" || f.state(t) != before+1 {
+		t.Fatalf("post = %q pts %d, want the edit at %d", got.Message, f.state(t), before+1)
 	}
 }
 

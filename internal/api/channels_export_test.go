@@ -211,6 +211,7 @@ func GetChannelDifferenceForTestWithAfterSnapshotHook(
 // EditMessageForTestWithAfterCommitHook pauses a channel edit after it commits
 // and before its reply is built.
 func EditMessageForTestWithAfterCommitHook(
+	ctx context.Context,
 	s *store.Store,
 	userID int64,
 	req *tg.MessagesEditMessageRequest,
@@ -222,7 +223,7 @@ func EditMessageForTestWithAfterCommitHook(
 	}
 	h := testHandlers(s)
 	h.channelEditAfterCommitHook = hook
-	return h.handleEditMessage(&mtproto.Request{Ctx: context.Background(), UserID: userID, Buf: &buf})
+	return h.handleEditMessage(&mtproto.Request{Ctx: ctx, UserID: userID, Buf: &buf})
 }
 
 // BuildChannelUpdatesForTest renders the next channel update batch the live
