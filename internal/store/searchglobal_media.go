@@ -36,13 +36,23 @@ func (s *Store) SearchGlobalMedia(ctx context.Context, userID int64, filter Medi
 	})
 }
 
-// searchGlobalMediaKeys reads one ordered page of media keys. Each filter has
-// its own query so that it reads its own partial indexes.
+// mediaSearchTags lists the filters whose rows a filter covers: itself, or
+// photo and video for the two together.
+func mediaSearchTags(filter MediaSearchFilter) []int32 {
+	if filter == MediaSearchFilterPhotoVideo {
+		return []int32{int32(MediaSearchFilterPhoto), int32(MediaSearchFilterVideo)}
+	}
+	return []int32{int32(filter)}
+}
+
+// searchGlobalMediaKeys reads one ordered page of media keys. Without a text
+// each filter has its own query so that it reads its own partial indexes, in
+// date order; with one, a single query looks the words and the filter up
+// together.
 func (s *Store) searchGlobalMediaKeys(ctx context.Context, userID int64, filter MediaSearchFilter, query string, bound *searchGlobalBound, limit int) ([]db.SearchGlobalPageRow, error) {
 	// The queries differ only in the filter, so their parameters are one shape.
 	params := db.SearchGlobalDocumentsParams{
 		OwnerID: userID,
-		Query:   query,
 		TieHi:   pgtype.Timestamptz{Time: searchGlobalNoCursorDate, Valid: true},
 		TieLo:   pgtype.Timestamptz{Time: searchGlobalNoCursorDate, Valid: true},
 		Lim:     int32(limit), //nolint:gosec // limit is a small validated page size
@@ -60,29 +70,36 @@ func (s *Store) searchGlobalMediaKeys(ctx context.Context, userID int64, filter 
 		keys []db.SearchGlobalPageRow
 		err  error
 	)
-	switch filter {
-	case MediaSearchFilterDocument:
+	switch {
+	case query != "":
+		rows, readErr := s.q.SearchGlobalMediaText(ctx, db.SearchGlobalMediaTextParams{
+			OwnerID: params.OwnerID, Query: query, Tags: mediaSearchTags(filter), Lim: params.Lim,
+			HasCursor: params.HasCursor, TieLo: params.TieLo, TieHi: params.TieHi,
+			OffsetPeerType: params.OffsetPeerType, OffsetPeerID: params.OffsetPeerID, OffsetID: params.OffsetID,
+		})
+		keys, err = searchGlobalRows(rows), readErr
+	case filter == MediaSearchFilterDocument:
 		rows, readErr := s.q.SearchGlobalDocuments(ctx, params)
 		keys, err = searchGlobalRows(rows), readErr
-	case MediaSearchFilterPhoto, MediaSearchFilterVideo, MediaSearchFilterPhotoVideo:
+	case filter == MediaSearchFilterPhoto, filter == MediaSearchFilterVideo, filter == MediaSearchFilterPhotoVideo:
 		rows, readErr := s.q.SearchGlobalPhotoVideos(ctx, db.SearchGlobalPhotoVideosParams{
-			OwnerID: params.OwnerID, Query: params.Query, Lim: params.Lim,
+			OwnerID: params.OwnerID, Lim: params.Lim,
 			HasCursor: params.HasCursor, TieLo: params.TieLo, TieHi: params.TieHi,
 			OffsetPeerType: params.OffsetPeerType, OffsetPeerID: params.OffsetPeerID, OffsetID: params.OffsetID,
 			WantPhoto: filter != MediaSearchFilterVideo,
 			WantVideo: filter != MediaSearchFilterPhoto,
 		})
 		keys, err = searchGlobalRows(rows), readErr
-	case MediaSearchFilterGif:
+	case filter == MediaSearchFilterGif:
 		rows, readErr := s.q.SearchGlobalGifs(ctx, db.SearchGlobalGifsParams(params))
 		keys, err = searchGlobalRows(rows), readErr
-	case MediaSearchFilterRoundVoice:
+	case filter == MediaSearchFilterRoundVoice:
 		rows, readErr := s.q.SearchGlobalVoices(ctx, db.SearchGlobalVoicesParams(params))
 		keys, err = searchGlobalRows(rows), readErr
-	case MediaSearchFilterMusic:
+	case filter == MediaSearchFilterMusic:
 		rows, readErr := s.q.SearchGlobalMusic(ctx, db.SearchGlobalMusicParams(params))
 		keys, err = searchGlobalRows(rows), readErr
-	case MediaSearchFilterURL:
+	case filter == MediaSearchFilterURL:
 		rows, readErr := s.q.SearchGlobalLinks(ctx, db.SearchGlobalLinksParams(params))
 		keys, err = searchGlobalRows(rows), readErr
 	default:

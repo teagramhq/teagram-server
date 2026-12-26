@@ -34,16 +34,12 @@ WITH lifetimes AS (
             AND m.ttl_period = lifetime.ttl_period
             AND m.date > lifetime.live_after
             AND (m.expires_at IS NULL OR m.expires_at > sqlite_now_unix_micros())
-            AND (?3 = '' OR EXISTS (
-                SELECT 1 FROM messages_search_fts
-                WHERE messages_search_fts.rowid = m.rowid AND messages_search_fts MATCH sqlite_fts5_query(?3)
-            ))
-            AND m.date <= ?4
-            AND (?5 = false
-                 OR m.date < ?6
+            AND m.date <= ?3
+            AND (?4 = false
+                 OR m.date < ?5
                  OR (1, m.peer_id, m.local_id)
-                     < (?7, ?8,
-                        ?9))
+                     < (?6, ?7,
+                        ?8))
           ORDER BY m.date DESC, m.peer_id DESC, m.local_id DESC
           LIMIT ?1
       )
@@ -69,16 +65,12 @@ WITH lifetimes AS (
             AND m.ttl_period = lifetime.ttl_period
             AND m.date > lifetime.live_after
             AND (m.expires_at IS NULL OR m.expires_at > sqlite_now_unix_micros())
-            AND (?3 = '' OR EXISTS (
-                SELECT 1 FROM messages_search_fts
-                WHERE messages_search_fts.rowid = m.rowid AND messages_search_fts MATCH sqlite_fts5_query(?3)
-            ))
-            AND m.date <= ?4
-            AND (?5 = false
-                 OR m.date < ?6
+            AND m.date <= ?3
+            AND (?4 = false
+                 OR m.date < ?5
                  OR (2, m.peer_id, m.local_id)
-                     < (?7, ?8,
-                        ?9))
+                     < (?6, ?7,
+                        ?8))
           ORDER BY m.date DESC, m.local_id DESC
           LIMIT ?1
       )
@@ -114,16 +106,12 @@ WITH lifetimes AS (
                 LIMIT 1
             ), -9223372036854775808))
             AND (cm.expires_at IS NULL OR cm.expires_at > sqlite_now_unix_micros())
-            AND (?3 = '' OR EXISTS (
-                SELECT 1 FROM channel_messages_search_fts
-                WHERE channel_messages_search_fts.rowid = cm.rowid AND channel_messages_search_fts MATCH sqlite_fts5_query(?3)
-            ))
-            AND cm.date <= ?4
-            AND (?5 = false
-                 OR cm.date < ?6
+            AND cm.date <= ?3
+            AND (?4 = false
+                 OR cm.date < ?5
                  OR (3, cm.channel_id, cm.local_id)
-                     < (?7, ?8,
-                        ?9))
+                     < (?6, ?7,
+                        ?8))
           ORDER BY cm.date DESC, cm.local_id DESC
           LIMIT ?1
       )
@@ -145,7 +133,6 @@ LIMIT ?1;
 type SearchGlobalDocumentsParams struct {
 	Lim            int32
 	OwnerID        int64
-	Query          string
 	TieHi          pgtype.Timestamptz
 	HasCursor      bool
 	TieLo          pgtype.Timestamptz
@@ -167,8 +154,7 @@ type SearchGlobalDocumentsRow struct {
 // private chats by date across the account; basic groups the caller is in now,
 // per chat; channels the caller is an unbanned member of, per channel. So a page
 // costs the page and the number of chats, not the messages that do not match.
-// With a text, matching also walks the caller's rows of that kind that lack the
-// words.
+// These queries take no text: SearchGlobalMediaText does.
 //
 // Expired rows stay in the indexes until the sweeper deletes them, so no range
 // may walk them. A message lives for one of four periods and its expires_at is
@@ -184,7 +170,6 @@ func (q *Queries) SearchGlobalDocuments(ctx context.Context, arg SearchGlobalDoc
 	rows, err := q.db.QueryContext(ctx, searchGlobalDocuments,
 		arg.Lim,
 		arg.OwnerID,
-		arg.Query,
 		arg.TieHi,
 		arg.HasCursor,
 		arg.TieLo,
@@ -238,16 +223,12 @@ WITH lifetimes AS (
             AND m.ttl_period = lifetime.ttl_period
             AND m.date > lifetime.live_after
             AND (m.expires_at IS NULL OR m.expires_at > sqlite_now_unix_micros())
-            AND (?3 = '' OR EXISTS (
-                SELECT 1 FROM messages_search_fts
-                WHERE messages_search_fts.rowid = m.rowid AND messages_search_fts MATCH sqlite_fts5_query(?3)
-            ))
-            AND m.date <= ?4
-            AND (?5 = false
-                 OR m.date < ?6
+            AND m.date <= ?3
+            AND (?4 = false
+                 OR m.date < ?5
                  OR (1, m.peer_id, m.local_id)
-                     < (?7, ?8,
-                        ?9))
+                     < (?6, ?7,
+                        ?8))
           ORDER BY m.date DESC, m.peer_id DESC, m.local_id DESC
           LIMIT ?1
       )
@@ -273,16 +254,12 @@ WITH lifetimes AS (
             AND m.ttl_period = lifetime.ttl_period
             AND m.date > lifetime.live_after
             AND (m.expires_at IS NULL OR m.expires_at > sqlite_now_unix_micros())
-            AND (?3 = '' OR EXISTS (
-                SELECT 1 FROM messages_search_fts
-                WHERE messages_search_fts.rowid = m.rowid AND messages_search_fts MATCH sqlite_fts5_query(?3)
-            ))
-            AND m.date <= ?4
-            AND (?5 = false
-                 OR m.date < ?6
+            AND m.date <= ?3
+            AND (?4 = false
+                 OR m.date < ?5
                  OR (2, m.peer_id, m.local_id)
-                     < (?7, ?8,
-                        ?9))
+                     < (?6, ?7,
+                        ?8))
           ORDER BY m.date DESC, m.local_id DESC
           LIMIT ?1
       )
@@ -318,16 +295,12 @@ WITH lifetimes AS (
                 LIMIT 1
             ), -9223372036854775808))
             AND (cm.expires_at IS NULL OR cm.expires_at > sqlite_now_unix_micros())
-            AND (?3 = '' OR EXISTS (
-                SELECT 1 FROM channel_messages_search_fts
-                WHERE channel_messages_search_fts.rowid = cm.rowid AND channel_messages_search_fts MATCH sqlite_fts5_query(?3)
-            ))
-            AND cm.date <= ?4
-            AND (?5 = false
-                 OR cm.date < ?6
+            AND cm.date <= ?3
+            AND (?4 = false
+                 OR cm.date < ?5
                  OR (3, cm.channel_id, cm.local_id)
-                     < (?7, ?8,
-                        ?9))
+                     < (?6, ?7,
+                        ?8))
           ORDER BY cm.date DESC, cm.local_id DESC
           LIMIT ?1
       )
@@ -349,7 +322,6 @@ LIMIT ?1;
 type SearchGlobalGifsParams struct {
 	Lim            int32
 	OwnerID        int64
-	Query          string
 	TieHi          pgtype.Timestamptz
 	HasCursor      bool
 	TieLo          pgtype.Timestamptz
@@ -369,7 +341,6 @@ func (q *Queries) SearchGlobalGifs(ctx context.Context, arg SearchGlobalGifsPara
 	rows, err := q.db.QueryContext(ctx, searchGlobalGifs,
 		arg.Lim,
 		arg.OwnerID,
-		arg.Query,
 		arg.TieHi,
 		arg.HasCursor,
 		arg.TieLo,
@@ -423,16 +394,12 @@ WITH lifetimes AS (
             AND m.ttl_period = lifetime.ttl_period
             AND m.date > lifetime.live_after
             AND (m.expires_at IS NULL OR m.expires_at > sqlite_now_unix_micros())
-            AND (?3 = '' OR EXISTS (
-                SELECT 1 FROM messages_search_fts
-                WHERE messages_search_fts.rowid = m.rowid AND messages_search_fts MATCH sqlite_fts5_query(?3)
-            ))
-            AND m.date <= ?4
-            AND (?5 = false
-                 OR m.date < ?6
+            AND m.date <= ?3
+            AND (?4 = false
+                 OR m.date < ?5
                  OR (1, m.peer_id, m.local_id)
-                     < (?7, ?8,
-                        ?9))
+                     < (?6, ?7,
+                        ?8))
           ORDER BY m.date DESC, m.peer_id DESC, m.local_id DESC
           LIMIT ?1
       )
@@ -458,16 +425,12 @@ WITH lifetimes AS (
             AND m.ttl_period = lifetime.ttl_period
             AND m.date > lifetime.live_after
             AND (m.expires_at IS NULL OR m.expires_at > sqlite_now_unix_micros())
-            AND (?3 = '' OR EXISTS (
-                SELECT 1 FROM messages_search_fts
-                WHERE messages_search_fts.rowid = m.rowid AND messages_search_fts MATCH sqlite_fts5_query(?3)
-            ))
-            AND m.date <= ?4
-            AND (?5 = false
-                 OR m.date < ?6
+            AND m.date <= ?3
+            AND (?4 = false
+                 OR m.date < ?5
                  OR (2, m.peer_id, m.local_id)
-                     < (?7, ?8,
-                        ?9))
+                     < (?6, ?7,
+                        ?8))
           ORDER BY m.date DESC, m.local_id DESC
           LIMIT ?1
       )
@@ -503,16 +466,12 @@ WITH lifetimes AS (
                 LIMIT 1
             ), -9223372036854775808))
             AND (cm.expires_at IS NULL OR cm.expires_at > sqlite_now_unix_micros())
-            AND (?3 = '' OR EXISTS (
-                SELECT 1 FROM channel_messages_search_fts
-                WHERE channel_messages_search_fts.rowid = cm.rowid AND channel_messages_search_fts MATCH sqlite_fts5_query(?3)
-            ))
-            AND cm.date <= ?4
-            AND (?5 = false
-                 OR cm.date < ?6
+            AND cm.date <= ?3
+            AND (?4 = false
+                 OR cm.date < ?5
                  OR (3, cm.channel_id, cm.local_id)
-                     < (?7, ?8,
-                        ?9))
+                     < (?6, ?7,
+                        ?8))
           ORDER BY cm.date DESC, cm.local_id DESC
           LIMIT ?1
       )
@@ -534,7 +493,6 @@ LIMIT ?1;
 type SearchGlobalLinksParams struct {
 	Lim            int32
 	OwnerID        int64
-	Query          string
 	TieHi          pgtype.Timestamptz
 	HasCursor      bool
 	TieLo          pgtype.Timestamptz
@@ -554,7 +512,6 @@ func (q *Queries) SearchGlobalLinks(ctx context.Context, arg SearchGlobalLinksPa
 	rows, err := q.db.QueryContext(ctx, searchGlobalLinks,
 		arg.Lim,
 		arg.OwnerID,
-		arg.Query,
 		arg.TieHi,
 		arg.HasCursor,
 		arg.TieLo,
@@ -569,6 +526,186 @@ func (q *Queries) SearchGlobalLinks(ctx context.Context, arg SearchGlobalLinksPa
 	var items []SearchGlobalLinksRow
 	for rows.Next() {
 		var i SearchGlobalLinksRow
+		if err := rows.Scan(
+			&i.Date,
+			&i.PeerType,
+			&i.PeerID,
+			&i.MsgID,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const searchGlobalMediaText = `-- name: SearchGlobalMediaText :many
+WITH query_terms AS (
+    SELECT CAST(value AS TEXT) AS lexeme
+    FROM json_each(sqlite_search_terms_json(?4))
+), anchor AS (
+    SELECT lexeme FROM query_terms ORDER BY length(lexeme) DESC, lexeme LIMIT 1
+), wanted AS (
+    SELECT CAST(value AS INTEGER) AS tag FROM json_each(?3)
+), lifetimes AS (
+    SELECT 0 AS ttl_period, -9223372036854775808 AS live_after
+    UNION ALL SELECT 86400, sqlite_now_unix_micros() - 86400000000
+    UNION ALL SELECT 604800, sqlite_now_unix_micros() - 604800000000
+    UNION ALL SELECT 2592000, sqlite_now_unix_micros() - 2592000000000
+), scopes AS (
+    SELECT 1 AS peer_type, 0 AS scope
+    UNION ALL
+    SELECT 2, cp.chat_id FROM chat_participants AS cp WHERE cp.user_id = ?2
+), owned_matches AS (
+    SELECT DISTINCT p.local_id
+    FROM anchor
+    CROSS JOIN wanted
+    CROSS JOIN scopes AS chat
+    CROSS JOIN lifetimes AS lifetime
+    CROSS JOIN _sqlite_media_search_postings AS p
+    WHERE p.owner_id = ?2
+      AND p.tag = wanted.tag
+      AND p.scope = chat.scope
+      AND p.lexeme = anchor.lexeme
+      AND p.ttl_period = lifetime.ttl_period
+      AND p.date > lifetime.live_after
+      AND p.date <= ?5
+      AND (?6 = false
+           OR p.date < ?7
+           OR (chat.peer_type, p.peer_id, p.local_id)
+               < (?8, ?9, ?10))
+      AND NOT EXISTS (
+          SELECT 1 FROM query_terms AS q
+          WHERE NOT EXISTS (
+              SELECT 1 FROM _sqlite_media_search_postings AS o
+              WHERE o.owner_id = p.owner_id AND o.tag = p.tag AND o.scope = p.scope AND o.lexeme = q.lexeme
+                AND o.ttl_period = p.ttl_period AND o.date = p.date AND o.peer_id = p.peer_id
+                AND o.local_id = p.local_id
+          )
+      )
+), owned AS (
+    SELECT m.date AS date,
+           m.peer_type AS peer_type,
+           m.peer_id AS peer_id,
+           m.local_id AS msg_id
+    FROM owned_matches AS found
+    CROSS JOIN messages AS m
+    WHERE m.owner_id = ?2
+      AND m.local_id = found.local_id
+      AND m.deleted = false
+      AND (m.expires_at IS NULL OR m.expires_at > sqlite_now_unix_micros())
+    ORDER BY m.date DESC, m.peer_type DESC, m.peer_id DESC, m.local_id DESC
+    LIMIT ?1
+), post_matches AS (
+    SELECT DISTINCT p.channel_id, p.local_id
+    FROM anchor
+    CROSS JOIN channel_participants AS member
+    CROSS JOIN wanted
+    CROSS JOIN lifetimes AS lifetime
+    CROSS JOIN _sqlite_channel_media_search_postings AS p
+    WHERE member.user_id = ?2
+      AND (member.banned_until IS NULL OR member.banned_until <= sqlite_now_unix_micros())
+      AND p.channel_id = member.channel_id
+      AND p.tag = wanted.tag
+      AND p.lexeme = anchor.lexeme
+      AND p.ttl_period = lifetime.ttl_period
+      AND p.date >= sqlite_greatest(lifetime.live_after, coalesce((
+          SELECT below.date - 3600000000
+          FROM channel_messages AS below
+          WHERE below.channel_id = member.channel_id
+            AND below.local_id <= member.available_min_id
+          ORDER BY below.local_id DESC
+          LIMIT 1
+      ), -9223372036854775808))
+      AND p.local_id > member.available_min_id
+      AND p.date <= ?5
+      AND (?6 = false
+           OR p.date < ?7
+           OR (3, p.channel_id, p.local_id)
+               < (?8, ?9, ?10))
+      AND NOT EXISTS (
+          SELECT 1 FROM query_terms AS q
+          WHERE NOT EXISTS (
+              SELECT 1 FROM _sqlite_channel_media_search_postings AS o
+              WHERE o.channel_id = p.channel_id AND o.tag = p.tag AND o.lexeme = q.lexeme
+                AND o.ttl_period = p.ttl_period AND o.date = p.date AND o.local_id = p.local_id
+          )
+      )
+), posts AS (
+    SELECT cm.date AS date,
+           3 AS peer_type,
+           cm.channel_id AS peer_id,
+           cm.local_id AS msg_id
+    FROM post_matches AS found
+    CROSS JOIN channel_messages AS cm
+    JOIN users AS viewer ON viewer.id = ?2 AND viewer.deleted_at IS NULL
+    JOIN channels AS channel ON channel.id = found.channel_id AND channel.deleted_at IS NULL
+    WHERE cm.channel_id = found.channel_id
+      AND cm.local_id = found.local_id
+      AND cm.deleted = false
+      AND (cm.expires_at IS NULL OR cm.expires_at > sqlite_now_unix_micros())
+    ORDER BY cm.date DESC, cm.channel_id DESC, cm.local_id DESC
+    LIMIT ?1
+)
+SELECT date, peer_type, peer_id, msg_id
+FROM (SELECT * FROM owned UNION ALL SELECT * FROM posts) hits
+ORDER BY date DESC, peer_type DESC, peer_id DESC, msg_id DESC
+LIMIT ?1;
+`
+
+type SearchGlobalMediaTextParams struct {
+	Lim            int32
+	OwnerID        int64
+	Tags           []int32
+	Query          string
+	TieHi          pgtype.Timestamptz
+	HasCursor      bool
+	TieLo          pgtype.Timestamptz
+	OffsetPeerType int16
+	OffsetPeerID   int64
+	OffsetID       int64
+}
+
+type SearchGlobalMediaTextRow struct {
+	Date     pgtype.Timestamptz
+	PeerType int16
+	PeerID   int64
+	MsgID    int64
+}
+
+// SearchGlobalMediaText is the media tabs' page with a text, for any filter:
+// tags holds the filter, or photo and video. It looks its keys up together in
+// the GIN index of each message table, so it reads the rows that have every
+// word and one of the tags, and no other message: not the caller's media
+// without the words, not other accounts', not basic groups the caller left,
+// not messages that expired before today, and of hidden channel history at most
+// the block of 1024 posts the floor lies in. It reads every such row to order
+// them, as the text search without a filter does.
+//
+// The index expressions must stay as the index states them.
+func (q *Queries) SearchGlobalMediaText(ctx context.Context, arg SearchGlobalMediaTextParams) ([]SearchGlobalMediaTextRow, error) {
+	rows, err := q.db.QueryContext(ctx, searchGlobalMediaText,
+		arg.Lim,
+		arg.OwnerID,
+		arg.Tags,
+		arg.Query,
+		arg.TieHi,
+		arg.HasCursor,
+		arg.TieLo,
+		arg.OffsetPeerType,
+		arg.OffsetPeerID,
+		arg.OffsetID,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []SearchGlobalMediaTextRow
+	for rows.Next() {
+		var i SearchGlobalMediaTextRow
 		if err := rows.Scan(
 			&i.Date,
 			&i.PeerType,
@@ -608,16 +745,12 @@ WITH lifetimes AS (
             AND m.ttl_period = lifetime.ttl_period
             AND m.date > lifetime.live_after
             AND (m.expires_at IS NULL OR m.expires_at > sqlite_now_unix_micros())
-            AND (?3 = '' OR EXISTS (
-                SELECT 1 FROM messages_search_fts
-                WHERE messages_search_fts.rowid = m.rowid AND messages_search_fts MATCH sqlite_fts5_query(?3)
-            ))
-            AND m.date <= ?4
-            AND (?5 = false
-                 OR m.date < ?6
+            AND m.date <= ?3
+            AND (?4 = false
+                 OR m.date < ?5
                  OR (1, m.peer_id, m.local_id)
-                     < (?7, ?8,
-                        ?9))
+                     < (?6, ?7,
+                        ?8))
           ORDER BY m.date DESC, m.peer_id DESC, m.local_id DESC
           LIMIT ?1
       )
@@ -643,16 +776,12 @@ WITH lifetimes AS (
             AND m.ttl_period = lifetime.ttl_period
             AND m.date > lifetime.live_after
             AND (m.expires_at IS NULL OR m.expires_at > sqlite_now_unix_micros())
-            AND (?3 = '' OR EXISTS (
-                SELECT 1 FROM messages_search_fts
-                WHERE messages_search_fts.rowid = m.rowid AND messages_search_fts MATCH sqlite_fts5_query(?3)
-            ))
-            AND m.date <= ?4
-            AND (?5 = false
-                 OR m.date < ?6
+            AND m.date <= ?3
+            AND (?4 = false
+                 OR m.date < ?5
                  OR (2, m.peer_id, m.local_id)
-                     < (?7, ?8,
-                        ?9))
+                     < (?6, ?7,
+                        ?8))
           ORDER BY m.date DESC, m.local_id DESC
           LIMIT ?1
       )
@@ -688,16 +817,12 @@ WITH lifetimes AS (
                 LIMIT 1
             ), -9223372036854775808))
             AND (cm.expires_at IS NULL OR cm.expires_at > sqlite_now_unix_micros())
-            AND (?3 = '' OR EXISTS (
-                SELECT 1 FROM channel_messages_search_fts
-                WHERE channel_messages_search_fts.rowid = cm.rowid AND channel_messages_search_fts MATCH sqlite_fts5_query(?3)
-            ))
-            AND cm.date <= ?4
-            AND (?5 = false
-                 OR cm.date < ?6
+            AND cm.date <= ?3
+            AND (?4 = false
+                 OR cm.date < ?5
                  OR (3, cm.channel_id, cm.local_id)
-                     < (?7, ?8,
-                        ?9))
+                     < (?6, ?7,
+                        ?8))
           ORDER BY cm.date DESC, cm.local_id DESC
           LIMIT ?1
       )
@@ -719,7 +844,6 @@ LIMIT ?1;
 type SearchGlobalMusicParams struct {
 	Lim            int32
 	OwnerID        int64
-	Query          string
 	TieHi          pgtype.Timestamptz
 	HasCursor      bool
 	TieLo          pgtype.Timestamptz
@@ -739,7 +863,6 @@ func (q *Queries) SearchGlobalMusic(ctx context.Context, arg SearchGlobalMusicPa
 	rows, err := q.db.QueryContext(ctx, searchGlobalMusic,
 		arg.Lim,
 		arg.OwnerID,
-		arg.Query,
 		arg.TieHi,
 		arg.HasCursor,
 		arg.TieLo,
@@ -794,16 +917,12 @@ WITH lifetimes AS (
             AND m.date > lifetime.live_after
             AND ?3
             AND (m.expires_at IS NULL OR m.expires_at > sqlite_now_unix_micros())
-            AND (?4 = '' OR EXISTS (
-                SELECT 1 FROM messages_search_fts
-                WHERE messages_search_fts.rowid = m.rowid AND messages_search_fts MATCH sqlite_fts5_query(?4)
-            ))
-            AND m.date <= ?5
-            AND (?6 = false
-                 OR m.date < ?7
+            AND m.date <= ?4
+            AND (?5 = false
+                 OR m.date < ?6
                  OR (1, m.peer_id, m.local_id)
-                     < (?8, ?9,
-                        ?10))
+                     < (?7, ?8,
+                        ?9))
           ORDER BY m.date DESC, m.peer_id DESC, m.local_id DESC
           LIMIT ?1
       )
@@ -830,16 +949,12 @@ WITH lifetimes AS (
             AND m.date > lifetime.live_after
             AND ?3
             AND (m.expires_at IS NULL OR m.expires_at > sqlite_now_unix_micros())
-            AND (?4 = '' OR EXISTS (
-                SELECT 1 FROM messages_search_fts
-                WHERE messages_search_fts.rowid = m.rowid AND messages_search_fts MATCH sqlite_fts5_query(?4)
-            ))
-            AND m.date <= ?5
-            AND (?6 = false
-                 OR m.date < ?7
+            AND m.date <= ?4
+            AND (?5 = false
+                 OR m.date < ?6
                  OR (2, m.peer_id, m.local_id)
-                     < (?8, ?9,
-                        ?10))
+                     < (?7, ?8,
+                        ?9))
           ORDER BY m.date DESC, m.local_id DESC
           LIMIT ?1
       )
@@ -876,16 +991,12 @@ WITH lifetimes AS (
             ), -9223372036854775808))
             AND ?3
             AND (cm.expires_at IS NULL OR cm.expires_at > sqlite_now_unix_micros())
-            AND (?4 = '' OR EXISTS (
-                SELECT 1 FROM channel_messages_search_fts
-                WHERE channel_messages_search_fts.rowid = cm.rowid AND channel_messages_search_fts MATCH sqlite_fts5_query(?4)
-            ))
-            AND cm.date <= ?5
-            AND (?6 = false
-                 OR cm.date < ?7
+            AND cm.date <= ?4
+            AND (?5 = false
+                 OR cm.date < ?6
                  OR (3, cm.channel_id, cm.local_id)
-                     < (?8, ?9,
-                        ?10))
+                     < (?7, ?8,
+                        ?9))
           ORDER BY cm.date DESC, cm.local_id DESC
           LIMIT ?1
       )
@@ -907,19 +1018,15 @@ WITH lifetimes AS (
             AND (m.media_kinds & 4) <> 0
             AND m.ttl_period = lifetime.ttl_period
             AND m.date > lifetime.live_after
-            AND ?11
+            AND ?10
             AND (?3 = false OR (m.media_kinds & 1) = 0)
             AND (m.expires_at IS NULL OR m.expires_at > sqlite_now_unix_micros())
-            AND (?4 = '' OR EXISTS (
-                SELECT 1 FROM messages_search_fts
-                WHERE messages_search_fts.rowid = m.rowid AND messages_search_fts MATCH sqlite_fts5_query(?4)
-            ))
-            AND m.date <= ?5
-            AND (?6 = false
-                 OR m.date < ?7
+            AND m.date <= ?4
+            AND (?5 = false
+                 OR m.date < ?6
                  OR (1, m.peer_id, m.local_id)
-                     < (?8, ?9,
-                        ?10))
+                     < (?7, ?8,
+                        ?9))
           ORDER BY m.date DESC, m.peer_id DESC, m.local_id DESC
           LIMIT ?1
       )
@@ -944,19 +1051,15 @@ WITH lifetimes AS (
             AND (m.media_kinds & 4) <> 0
             AND m.ttl_period = lifetime.ttl_period
             AND m.date > lifetime.live_after
-            AND ?11
+            AND ?10
             AND (?3 = false OR (m.media_kinds & 1) = 0)
             AND (m.expires_at IS NULL OR m.expires_at > sqlite_now_unix_micros())
-            AND (?4 = '' OR EXISTS (
-                SELECT 1 FROM messages_search_fts
-                WHERE messages_search_fts.rowid = m.rowid AND messages_search_fts MATCH sqlite_fts5_query(?4)
-            ))
-            AND m.date <= ?5
-            AND (?6 = false
-                 OR m.date < ?7
+            AND m.date <= ?4
+            AND (?5 = false
+                 OR m.date < ?6
                  OR (2, m.peer_id, m.local_id)
-                     < (?8, ?9,
-                        ?10))
+                     < (?7, ?8,
+                        ?9))
           ORDER BY m.date DESC, m.local_id DESC
           LIMIT ?1
       )
@@ -991,19 +1094,15 @@ WITH lifetimes AS (
                 ORDER BY below.local_id DESC
                 LIMIT 1
             ), -9223372036854775808))
-            AND ?11
+            AND ?10
             AND (?3 = false OR (cm.media_kinds & 1) = 0)
             AND (cm.expires_at IS NULL OR cm.expires_at > sqlite_now_unix_micros())
-            AND (?4 = '' OR EXISTS (
-                SELECT 1 FROM channel_messages_search_fts
-                WHERE channel_messages_search_fts.rowid = cm.rowid AND channel_messages_search_fts MATCH sqlite_fts5_query(?4)
-            ))
-            AND cm.date <= ?5
-            AND (?6 = false
-                 OR cm.date < ?7
+            AND cm.date <= ?4
+            AND (?5 = false
+                 OR cm.date < ?6
                  OR (3, cm.channel_id, cm.local_id)
-                     < (?8, ?9,
-                        ?10))
+                     < (?7, ?8,
+                        ?9))
           ORDER BY cm.date DESC, cm.local_id DESC
           LIMIT ?1
       )
@@ -1032,7 +1131,6 @@ type SearchGlobalPhotoVideosParams struct {
 	Lim            int32
 	OwnerID        int64
 	WantPhoto      bool
-	Query          string
 	TieHi          pgtype.Timestamptz
 	HasCursor      bool
 	TieLo          pgtype.Timestamptz
@@ -1054,7 +1152,6 @@ func (q *Queries) SearchGlobalPhotoVideos(ctx context.Context, arg SearchGlobalP
 		arg.Lim,
 		arg.OwnerID,
 		arg.WantPhoto,
-		arg.Query,
 		arg.TieHi,
 		arg.HasCursor,
 		arg.TieLo,
@@ -1109,16 +1206,12 @@ WITH lifetimes AS (
             AND m.ttl_period = lifetime.ttl_period
             AND m.date > lifetime.live_after
             AND (m.expires_at IS NULL OR m.expires_at > sqlite_now_unix_micros())
-            AND (?3 = '' OR EXISTS (
-                SELECT 1 FROM messages_search_fts
-                WHERE messages_search_fts.rowid = m.rowid AND messages_search_fts MATCH sqlite_fts5_query(?3)
-            ))
-            AND m.date <= ?4
-            AND (?5 = false
-                 OR m.date < ?6
+            AND m.date <= ?3
+            AND (?4 = false
+                 OR m.date < ?5
                  OR (1, m.peer_id, m.local_id)
-                     < (?7, ?8,
-                        ?9))
+                     < (?6, ?7,
+                        ?8))
           ORDER BY m.date DESC, m.peer_id DESC, m.local_id DESC
           LIMIT ?1
       )
@@ -1144,16 +1237,12 @@ WITH lifetimes AS (
             AND m.ttl_period = lifetime.ttl_period
             AND m.date > lifetime.live_after
             AND (m.expires_at IS NULL OR m.expires_at > sqlite_now_unix_micros())
-            AND (?3 = '' OR EXISTS (
-                SELECT 1 FROM messages_search_fts
-                WHERE messages_search_fts.rowid = m.rowid AND messages_search_fts MATCH sqlite_fts5_query(?3)
-            ))
-            AND m.date <= ?4
-            AND (?5 = false
-                 OR m.date < ?6
+            AND m.date <= ?3
+            AND (?4 = false
+                 OR m.date < ?5
                  OR (2, m.peer_id, m.local_id)
-                     < (?7, ?8,
-                        ?9))
+                     < (?6, ?7,
+                        ?8))
           ORDER BY m.date DESC, m.local_id DESC
           LIMIT ?1
       )
@@ -1189,16 +1278,12 @@ WITH lifetimes AS (
                 LIMIT 1
             ), -9223372036854775808))
             AND (cm.expires_at IS NULL OR cm.expires_at > sqlite_now_unix_micros())
-            AND (?3 = '' OR EXISTS (
-                SELECT 1 FROM channel_messages_search_fts
-                WHERE channel_messages_search_fts.rowid = cm.rowid AND channel_messages_search_fts MATCH sqlite_fts5_query(?3)
-            ))
-            AND cm.date <= ?4
-            AND (?5 = false
-                 OR cm.date < ?6
+            AND cm.date <= ?3
+            AND (?4 = false
+                 OR cm.date < ?5
                  OR (3, cm.channel_id, cm.local_id)
-                     < (?7, ?8,
-                        ?9))
+                     < (?6, ?7,
+                        ?8))
           ORDER BY cm.date DESC, cm.local_id DESC
           LIMIT ?1
       )
@@ -1220,7 +1305,6 @@ LIMIT ?1;
 type SearchGlobalVoicesParams struct {
 	Lim            int32
 	OwnerID        int64
-	Query          string
 	TieHi          pgtype.Timestamptz
 	HasCursor      bool
 	TieLo          pgtype.Timestamptz
@@ -1240,7 +1324,6 @@ func (q *Queries) SearchGlobalVoices(ctx context.Context, arg SearchGlobalVoices
 	rows, err := q.db.QueryContext(ctx, searchGlobalVoices,
 		arg.Lim,
 		arg.OwnerID,
-		arg.Query,
 		arg.TieHi,
 		arg.HasCursor,
 		arg.TieLo,

@@ -12217,6 +12217,28 @@ func (q *sqliteQuerier) SearchGlobalLinks(ctx context.Context, arg db.SearchGlob
 	return convertedResult, nil
 }
 
+func (q *sqliteQuerier) SearchGlobalMediaText(ctx context.Context, arg db.SearchGlobalMediaTextParams) ([]db.SearchGlobalMediaTextRow, error) {
+	sqliteArg0, err := sqliteConvert[dbsqlite.SearchGlobalMediaTextParams](arg)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []db.SearchGlobalMediaTextRow
+		return zero, err
+	}
+	sqliteResult, err := q.queries.SearchGlobalMediaText(ctx, sqliteArg0)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []db.SearchGlobalMediaTextRow
+		return zero, err
+	}
+	convertedResult, err := sqliteConvert[[]db.SearchGlobalMediaTextRow](sqliteResult)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []db.SearchGlobalMediaTextRow
+		return zero, err
+	}
+	return convertedResult, nil
+}
+
 func (q *sqliteQuerier) SearchGlobalMusic(ctx context.Context, arg db.SearchGlobalMusicParams) ([]db.SearchGlobalMusicRow, error) {
 	sqliteArg0, err := sqliteConvert[dbsqlite.SearchGlobalMusicParams](arg)
 	if err != nil {

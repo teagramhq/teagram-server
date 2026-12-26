@@ -21,10 +21,6 @@ WITH lifetimes AS (
             AND m.ttl_period = lifetime.ttl_period
             AND m.date > lifetime.live_after
             AND (m.expires_at IS NULL OR m.expires_at > sqlite_now_unix_micros())
-            AND (sqlc.arg(query) = '' OR EXISTS (
-                SELECT 1 FROM messages_search_fts
-                WHERE messages_search_fts.rowid = m.rowid AND messages_search_fts MATCH sqlite_fts5_query(sqlc.arg(query))
-            ))
             AND m.date <= sqlc.arg(tie_hi)
             AND (sqlc.arg(has_cursor) = false
                  OR m.date < sqlc.arg(tie_lo)
@@ -56,10 +52,6 @@ WITH lifetimes AS (
             AND m.ttl_period = lifetime.ttl_period
             AND m.date > lifetime.live_after
             AND (m.expires_at IS NULL OR m.expires_at > sqlite_now_unix_micros())
-            AND (sqlc.arg(query) = '' OR EXISTS (
-                SELECT 1 FROM messages_search_fts
-                WHERE messages_search_fts.rowid = m.rowid AND messages_search_fts MATCH sqlite_fts5_query(sqlc.arg(query))
-            ))
             AND m.date <= sqlc.arg(tie_hi)
             AND (sqlc.arg(has_cursor) = false
                  OR m.date < sqlc.arg(tie_lo)
@@ -101,10 +93,6 @@ WITH lifetimes AS (
                 LIMIT 1
             ), -9223372036854775808))
             AND (cm.expires_at IS NULL OR cm.expires_at > sqlite_now_unix_micros())
-            AND (sqlc.arg(query) = '' OR EXISTS (
-                SELECT 1 FROM channel_messages_search_fts
-                WHERE channel_messages_search_fts.rowid = cm.rowid AND channel_messages_search_fts MATCH sqlite_fts5_query(sqlc.arg(query))
-            ))
             AND cm.date <= sqlc.arg(tie_hi)
             AND (sqlc.arg(has_cursor) = false
                  OR cm.date < sqlc.arg(tie_lo)

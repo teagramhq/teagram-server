@@ -34,14 +34,12 @@ WITH lifetimes (ttl_period, live_after) AS (
           AND m.ttl_period = lifetime.ttl_period
           AND m.date > lifetime.live_after
           AND (m.expires_at IS NULL OR m.expires_at > statement_timestamp())
-          AND ($3::text = ''
-               OR m.message_tsv @@ plainto_tsquery('simple', $3))
-          AND m.date <= $4::timestamptz
-          AND ($5::bool = false
-               OR m.date < $6::timestamptz
+          AND m.date <= $3::timestamptz
+          AND ($4::bool = false
+               OR m.date < $5::timestamptz
                OR (1::smallint, m.peer_id, m.local_id)
-                   < ($7::smallint, $8::bigint,
-                      $9::bigint))
+                   < ($6::smallint, $7::bigint,
+                      $8::bigint))
         ORDER BY m.date DESC, m.peer_id DESC, m.local_id DESC
         LIMIT $1::int
     ) AS hit
@@ -65,14 +63,12 @@ WITH lifetimes (ttl_period, live_after) AS (
           AND m.ttl_period = lifetime.ttl_period
           AND m.date > lifetime.live_after
           AND (m.expires_at IS NULL OR m.expires_at > statement_timestamp())
-          AND ($3::text = ''
-               OR m.message_tsv @@ plainto_tsquery('simple', $3))
-          AND m.date <= $4::timestamptz
-          AND ($5::bool = false
-               OR m.date < $6::timestamptz
+          AND m.date <= $3::timestamptz
+          AND ($4::bool = false
+               OR m.date < $5::timestamptz
                OR (2::smallint, m.peer_id, m.local_id)
-                   < ($7::smallint, $8::bigint,
-                      $9::bigint))
+                   < ($6::smallint, $7::bigint,
+                      $8::bigint))
         ORDER BY m.date DESC, m.local_id DESC
         LIMIT $1::int
     ) AS hit
@@ -106,14 +102,12 @@ WITH lifetimes (ttl_period, live_after) AS (
               LIMIT 1
           ), '-infinity'::timestamptz))
           AND (cm.expires_at IS NULL OR cm.expires_at > statement_timestamp())
-          AND ($3::text = ''
-               OR cm.message_tsv @@ plainto_tsquery('simple', $3))
-          AND cm.date <= $4::timestamptz
-          AND ($5::bool = false
-               OR cm.date < $6::timestamptz
+          AND cm.date <= $3::timestamptz
+          AND ($4::bool = false
+               OR cm.date < $5::timestamptz
                OR (3::smallint, cm.channel_id, cm.local_id)
-                   < ($7::smallint, $8::bigint,
-                      $9::bigint))
+                   < ($6::smallint, $7::bigint,
+                      $8::bigint))
         ORDER BY cm.date DESC, cm.local_id DESC
         LIMIT $1::int
     ) AS hit
@@ -137,7 +131,6 @@ LIMIT $1::int
 type SearchGlobalDocumentsParams struct {
 	Lim            int32
 	OwnerID        int64
-	Query          string
 	TieHi          pgtype.Timestamptz
 	HasCursor      bool
 	TieLo          pgtype.Timestamptz
@@ -159,8 +152,7 @@ type SearchGlobalDocumentsRow struct {
 // private chats by date across the account; basic groups the caller is in now,
 // per chat; channels the caller is an unbanned member of, per channel. So a page
 // costs the page and the number of chats, not the messages that do not match.
-// With a text, matching also walks the caller's rows of that kind that lack the
-// words.
+// These queries take no text: SearchGlobalMediaText does.
 //
 // Expired rows stay in the indexes until the sweeper deletes them, so no range
 // may walk them. A message lives for one of four periods and its expires_at is
@@ -176,7 +168,6 @@ func (q *Queries) SearchGlobalDocuments(ctx context.Context, arg SearchGlobalDoc
 	rows, err := q.db.Query(ctx, searchGlobalDocuments,
 		arg.Lim,
 		arg.OwnerID,
-		arg.Query,
 		arg.TieHi,
 		arg.HasCursor,
 		arg.TieLo,
@@ -229,14 +220,12 @@ WITH lifetimes (ttl_period, live_after) AS (
           AND m.ttl_period = lifetime.ttl_period
           AND m.date > lifetime.live_after
           AND (m.expires_at IS NULL OR m.expires_at > statement_timestamp())
-          AND ($3::text = ''
-               OR m.message_tsv @@ plainto_tsquery('simple', $3))
-          AND m.date <= $4::timestamptz
-          AND ($5::bool = false
-               OR m.date < $6::timestamptz
+          AND m.date <= $3::timestamptz
+          AND ($4::bool = false
+               OR m.date < $5::timestamptz
                OR (1::smallint, m.peer_id, m.local_id)
-                   < ($7::smallint, $8::bigint,
-                      $9::bigint))
+                   < ($6::smallint, $7::bigint,
+                      $8::bigint))
         ORDER BY m.date DESC, m.peer_id DESC, m.local_id DESC
         LIMIT $1::int
     ) AS hit
@@ -260,14 +249,12 @@ WITH lifetimes (ttl_period, live_after) AS (
           AND m.ttl_period = lifetime.ttl_period
           AND m.date > lifetime.live_after
           AND (m.expires_at IS NULL OR m.expires_at > statement_timestamp())
-          AND ($3::text = ''
-               OR m.message_tsv @@ plainto_tsquery('simple', $3))
-          AND m.date <= $4::timestamptz
-          AND ($5::bool = false
-               OR m.date < $6::timestamptz
+          AND m.date <= $3::timestamptz
+          AND ($4::bool = false
+               OR m.date < $5::timestamptz
                OR (2::smallint, m.peer_id, m.local_id)
-                   < ($7::smallint, $8::bigint,
-                      $9::bigint))
+                   < ($6::smallint, $7::bigint,
+                      $8::bigint))
         ORDER BY m.date DESC, m.local_id DESC
         LIMIT $1::int
     ) AS hit
@@ -301,14 +288,12 @@ WITH lifetimes (ttl_period, live_after) AS (
               LIMIT 1
           ), '-infinity'::timestamptz))
           AND (cm.expires_at IS NULL OR cm.expires_at > statement_timestamp())
-          AND ($3::text = ''
-               OR cm.message_tsv @@ plainto_tsquery('simple', $3))
-          AND cm.date <= $4::timestamptz
-          AND ($5::bool = false
-               OR cm.date < $6::timestamptz
+          AND cm.date <= $3::timestamptz
+          AND ($4::bool = false
+               OR cm.date < $5::timestamptz
                OR (3::smallint, cm.channel_id, cm.local_id)
-                   < ($7::smallint, $8::bigint,
-                      $9::bigint))
+                   < ($6::smallint, $7::bigint,
+                      $8::bigint))
         ORDER BY cm.date DESC, cm.local_id DESC
         LIMIT $1::int
     ) AS hit
@@ -332,7 +317,6 @@ LIMIT $1::int
 type SearchGlobalGifsParams struct {
 	Lim            int32
 	OwnerID        int64
-	Query          string
 	TieHi          pgtype.Timestamptz
 	HasCursor      bool
 	TieLo          pgtype.Timestamptz
@@ -352,7 +336,6 @@ func (q *Queries) SearchGlobalGifs(ctx context.Context, arg SearchGlobalGifsPara
 	rows, err := q.db.Query(ctx, searchGlobalGifs,
 		arg.Lim,
 		arg.OwnerID,
-		arg.Query,
 		arg.TieHi,
 		arg.HasCursor,
 		arg.TieLo,
@@ -405,14 +388,12 @@ WITH lifetimes (ttl_period, live_after) AS (
           AND m.ttl_period = lifetime.ttl_period
           AND m.date > lifetime.live_after
           AND (m.expires_at IS NULL OR m.expires_at > statement_timestamp())
-          AND ($3::text = ''
-               OR m.message_tsv @@ plainto_tsquery('simple', $3))
-          AND m.date <= $4::timestamptz
-          AND ($5::bool = false
-               OR m.date < $6::timestamptz
+          AND m.date <= $3::timestamptz
+          AND ($4::bool = false
+               OR m.date < $5::timestamptz
                OR (1::smallint, m.peer_id, m.local_id)
-                   < ($7::smallint, $8::bigint,
-                      $9::bigint))
+                   < ($6::smallint, $7::bigint,
+                      $8::bigint))
         ORDER BY m.date DESC, m.peer_id DESC, m.local_id DESC
         LIMIT $1::int
     ) AS hit
@@ -436,14 +417,12 @@ WITH lifetimes (ttl_period, live_after) AS (
           AND m.ttl_period = lifetime.ttl_period
           AND m.date > lifetime.live_after
           AND (m.expires_at IS NULL OR m.expires_at > statement_timestamp())
-          AND ($3::text = ''
-               OR m.message_tsv @@ plainto_tsquery('simple', $3))
-          AND m.date <= $4::timestamptz
-          AND ($5::bool = false
-               OR m.date < $6::timestamptz
+          AND m.date <= $3::timestamptz
+          AND ($4::bool = false
+               OR m.date < $5::timestamptz
                OR (2::smallint, m.peer_id, m.local_id)
-                   < ($7::smallint, $8::bigint,
-                      $9::bigint))
+                   < ($6::smallint, $7::bigint,
+                      $8::bigint))
         ORDER BY m.date DESC, m.local_id DESC
         LIMIT $1::int
     ) AS hit
@@ -477,14 +456,12 @@ WITH lifetimes (ttl_period, live_after) AS (
               LIMIT 1
           ), '-infinity'::timestamptz))
           AND (cm.expires_at IS NULL OR cm.expires_at > statement_timestamp())
-          AND ($3::text = ''
-               OR cm.message_tsv @@ plainto_tsquery('simple', $3))
-          AND cm.date <= $4::timestamptz
-          AND ($5::bool = false
-               OR cm.date < $6::timestamptz
+          AND cm.date <= $3::timestamptz
+          AND ($4::bool = false
+               OR cm.date < $5::timestamptz
                OR (3::smallint, cm.channel_id, cm.local_id)
-                   < ($7::smallint, $8::bigint,
-                      $9::bigint))
+                   < ($6::smallint, $7::bigint,
+                      $8::bigint))
         ORDER BY cm.date DESC, cm.local_id DESC
         LIMIT $1::int
     ) AS hit
@@ -508,7 +485,6 @@ LIMIT $1::int
 type SearchGlobalLinksParams struct {
 	Lim            int32
 	OwnerID        int64
-	Query          string
 	TieHi          pgtype.Timestamptz
 	HasCursor      bool
 	TieLo          pgtype.Timestamptz
@@ -528,7 +504,6 @@ func (q *Queries) SearchGlobalLinks(ctx context.Context, arg SearchGlobalLinksPa
 	rows, err := q.db.Query(ctx, searchGlobalLinks,
 		arg.Lim,
 		arg.OwnerID,
-		arg.Query,
 		arg.TieHi,
 		arg.HasCursor,
 		arg.TieLo,
@@ -543,6 +518,168 @@ func (q *Queries) SearchGlobalLinks(ctx context.Context, arg SearchGlobalLinksPa
 	var items []SearchGlobalLinksRow
 	for rows.Next() {
 		var i SearchGlobalLinksRow
+		if err := rows.Scan(
+			&i.Date,
+			&i.PeerType,
+			&i.PeerID,
+			&i.MsgID,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const searchGlobalMediaText = `-- name: SearchGlobalMediaText :many
+WITH owned AS (
+    SELECT m.date AS date,
+           m.peer_type AS peer_type,
+           m.peer_id AS peer_id,
+           m.local_id AS msg_id
+    FROM messages AS m
+    WHERE message_media_scope(m.owner_id, m.peer_type, m.peer_id) && ARRAY(
+              SELECT $2::bigint::text || ':0'
+              UNION ALL
+              SELECT $2::bigint::text || ':' || cp.chat_id::text
+              FROM chat_participants AS cp
+              WHERE cp.user_id = $2::bigint
+          )
+      AND message_media_tags(m.media_kinds, m.message) && $3::int[]
+      AND message_media_expiry_day(m.expires_at) && ARRAY(
+          SELECT 0
+          UNION ALL
+          SELECT generate_series(today.day, today.day + 31)
+          FROM (SELECT floor(extract(EPOCH FROM statement_timestamp()) / 86400)::int AS day) AS today
+      )
+      AND tsvector_to_array(m.message_tsv) @> tsvector_to_array(to_tsvector('simple', $4::text))
+      AND cardinality(tsvector_to_array(to_tsvector('simple', $4::text))) > 0
+      AND m.deleted = false
+      AND (m.media_kinds <> 0 OR m.message ~* '(^|[^[:alnum:]_@])(([[:alpha:]][[:alnum:]+.-]*://|www[.])[^[:space:]]+|[[:alnum:]-]+[.][[:alpha:]]{2,}(:[0-9]{1,5})?(/[[:graph:]]*)?)') -- noqa: LT05
+      -- Not indexable: the scope key above is what finds the owner's rows.
+      AND m.owner_id + 0 = $2::bigint
+      AND (m.expires_at IS NULL OR m.expires_at > statement_timestamp())
+      AND m.date <= $5::timestamptz
+      AND ($6::bool = false
+           OR m.date < $7::timestamptz
+           OR (m.peer_type, m.peer_id, m.local_id)
+               < ($8::smallint, $9::bigint,
+                  $10::bigint))
+    ORDER BY m.date DESC, m.peer_type DESC, m.peer_id DESC, m.local_id DESC
+    LIMIT $1::int
+), post_matches AS MATERIALIZED (
+    SELECT cm.date, cm.channel_id, cm.local_id
+    FROM channel_messages AS cm
+    WHERE channel_media_scope(cm.channel_id, cm.local_id) && ARRAY(
+              SELECT member.channel_id::text
+              FROM channel_participants AS member
+          WHERE member.user_id = $2::bigint
+            AND (member.banned_until IS NULL OR member.banned_until <= now())
+                AND member.available_min_id = 0
+              UNION ALL
+              SELECT member.channel_id::text || ':' || block.number::text
+              FROM channel_participants AS member
+              JOIN channel_state AS state ON state.channel_id = member.channel_id
+              CROSS JOIN LATERAL generate_series(
+                  member.available_min_id / 1024, state.next_local_id / 1024
+              ) AS block (number)
+              WHERE member.user_id = $2::bigint
+                AND (member.banned_until IS NULL OR member.banned_until <= now())
+                AND member.available_min_id > 0
+          )
+      AND message_media_tags(cm.media_kinds, cm.message) && $3::int[]
+      AND message_media_expiry_day(cm.expires_at) && ARRAY(
+          SELECT 0
+          UNION ALL
+          SELECT generate_series(today.day, today.day + 31)
+          FROM (SELECT floor(extract(EPOCH FROM statement_timestamp()) / 86400)::int AS day) AS today
+      )
+      AND tsvector_to_array(cm.message_tsv) @> tsvector_to_array(to_tsvector('simple', $4::text))
+      AND cardinality(tsvector_to_array(to_tsvector('simple', $4::text))) > 0
+      AND cm.deleted = false
+      AND cm.action_type = 0
+      AND (cm.media_kinds <> 0 OR cm.message ~* '(^|[^[:alnum:]_@])(([[:alpha:]][[:alnum:]+.-]*://|www[.])[^[:space:]]+|[[:alnum:]-]+[.][[:alpha:]]{2,}(:[0-9]{1,5})?(/[[:graph:]]*)?)') -- noqa: LT05
+      AND (cm.expires_at IS NULL OR cm.expires_at > statement_timestamp())
+      AND cm.date <= $5::timestamptz
+      AND ($6::bool = false
+           OR cm.date < $7::timestamptz
+           OR (3::smallint, cm.channel_id, cm.local_id)
+               < ($8::smallint, $9::bigint,
+                  $10::bigint))
+), posts AS (
+    SELECT pm.date AS date,
+           3::smallint AS peer_type,
+           pm.channel_id AS peer_id,
+           pm.local_id AS msg_id
+    FROM post_matches AS pm
+    JOIN channel_participants AS member
+      ON member.channel_id = pm.channel_id AND member.user_id = $2::bigint
+    JOIN users AS viewer ON viewer.id = member.user_id AND viewer.deleted_at IS NULL
+    JOIN channels AS channel ON channel.id = member.channel_id AND channel.deleted_at IS NULL
+    WHERE pm.local_id > member.available_min_id
+      AND (member.banned_until IS NULL OR member.banned_until <= now())
+    ORDER BY pm.date DESC, pm.channel_id DESC, pm.local_id DESC
+    LIMIT $1::int
+)
+SELECT date, peer_type, peer_id, msg_id
+FROM (SELECT date, peer_type, peer_id, msg_id FROM owned UNION ALL SELECT date, peer_type, peer_id, msg_id FROM posts) AS hits
+ORDER BY date DESC, peer_type DESC, peer_id DESC, msg_id DESC
+LIMIT $1::int
+`
+
+type SearchGlobalMediaTextParams struct {
+	Lim            int32
+	OwnerID        int64
+	Tags           []int32
+	Query          string
+	TieHi          pgtype.Timestamptz
+	HasCursor      bool
+	TieLo          pgtype.Timestamptz
+	OffsetPeerType int16
+	OffsetPeerID   int64
+	OffsetID       int64
+}
+
+type SearchGlobalMediaTextRow struct {
+	Date     pgtype.Timestamptz
+	PeerType int16
+	PeerID   int64
+	MsgID    int64
+}
+
+// SearchGlobalMediaText is the media tabs' page with a text, for any filter:
+// tags holds the filter, or photo and video. It looks its keys up together in
+// the GIN index of each message table, so it reads the rows that have every
+// word and one of the tags, and no other message: not the caller's media
+// without the words, not other accounts', not basic groups the caller left,
+// not messages that expired before today, and of hidden channel history at most
+// the block of 1024 posts the floor lies in. It reads every such row to order
+// them, as the text search without a filter does.
+//
+// The index expressions must stay as the index states them.
+func (q *Queries) SearchGlobalMediaText(ctx context.Context, arg SearchGlobalMediaTextParams) ([]SearchGlobalMediaTextRow, error) {
+	rows, err := q.db.Query(ctx, searchGlobalMediaText,
+		arg.Lim,
+		arg.OwnerID,
+		arg.Tags,
+		arg.Query,
+		arg.TieHi,
+		arg.HasCursor,
+		arg.TieLo,
+		arg.OffsetPeerType,
+		arg.OffsetPeerID,
+		arg.OffsetID,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []SearchGlobalMediaTextRow
+	for rows.Next() {
+		var i SearchGlobalMediaTextRow
 		if err := rows.Scan(
 			&i.Date,
 			&i.PeerType,
@@ -581,14 +718,12 @@ WITH lifetimes (ttl_period, live_after) AS (
           AND m.ttl_period = lifetime.ttl_period
           AND m.date > lifetime.live_after
           AND (m.expires_at IS NULL OR m.expires_at > statement_timestamp())
-          AND ($3::text = ''
-               OR m.message_tsv @@ plainto_tsquery('simple', $3))
-          AND m.date <= $4::timestamptz
-          AND ($5::bool = false
-               OR m.date < $6::timestamptz
+          AND m.date <= $3::timestamptz
+          AND ($4::bool = false
+               OR m.date < $5::timestamptz
                OR (1::smallint, m.peer_id, m.local_id)
-                   < ($7::smallint, $8::bigint,
-                      $9::bigint))
+                   < ($6::smallint, $7::bigint,
+                      $8::bigint))
         ORDER BY m.date DESC, m.peer_id DESC, m.local_id DESC
         LIMIT $1::int
     ) AS hit
@@ -612,14 +747,12 @@ WITH lifetimes (ttl_period, live_after) AS (
           AND m.ttl_period = lifetime.ttl_period
           AND m.date > lifetime.live_after
           AND (m.expires_at IS NULL OR m.expires_at > statement_timestamp())
-          AND ($3::text = ''
-               OR m.message_tsv @@ plainto_tsquery('simple', $3))
-          AND m.date <= $4::timestamptz
-          AND ($5::bool = false
-               OR m.date < $6::timestamptz
+          AND m.date <= $3::timestamptz
+          AND ($4::bool = false
+               OR m.date < $5::timestamptz
                OR (2::smallint, m.peer_id, m.local_id)
-                   < ($7::smallint, $8::bigint,
-                      $9::bigint))
+                   < ($6::smallint, $7::bigint,
+                      $8::bigint))
         ORDER BY m.date DESC, m.local_id DESC
         LIMIT $1::int
     ) AS hit
@@ -653,14 +786,12 @@ WITH lifetimes (ttl_period, live_after) AS (
               LIMIT 1
           ), '-infinity'::timestamptz))
           AND (cm.expires_at IS NULL OR cm.expires_at > statement_timestamp())
-          AND ($3::text = ''
-               OR cm.message_tsv @@ plainto_tsquery('simple', $3))
-          AND cm.date <= $4::timestamptz
-          AND ($5::bool = false
-               OR cm.date < $6::timestamptz
+          AND cm.date <= $3::timestamptz
+          AND ($4::bool = false
+               OR cm.date < $5::timestamptz
                OR (3::smallint, cm.channel_id, cm.local_id)
-                   < ($7::smallint, $8::bigint,
-                      $9::bigint))
+                   < ($6::smallint, $7::bigint,
+                      $8::bigint))
         ORDER BY cm.date DESC, cm.local_id DESC
         LIMIT $1::int
     ) AS hit
@@ -684,7 +815,6 @@ LIMIT $1::int
 type SearchGlobalMusicParams struct {
 	Lim            int32
 	OwnerID        int64
-	Query          string
 	TieHi          pgtype.Timestamptz
 	HasCursor      bool
 	TieLo          pgtype.Timestamptz
@@ -704,7 +834,6 @@ func (q *Queries) SearchGlobalMusic(ctx context.Context, arg SearchGlobalMusicPa
 	rows, err := q.db.Query(ctx, searchGlobalMusic,
 		arg.Lim,
 		arg.OwnerID,
-		arg.Query,
 		arg.TieHi,
 		arg.HasCursor,
 		arg.TieLo,
@@ -758,14 +887,12 @@ WITH lifetimes (ttl_period, live_after) AS (
           AND m.date > lifetime.live_after
           AND $3::bool
           AND (m.expires_at IS NULL OR m.expires_at > statement_timestamp())
-          AND ($4::text = ''
-               OR m.message_tsv @@ plainto_tsquery('simple', $4))
-          AND m.date <= $5::timestamptz
-          AND ($6::bool = false
-               OR m.date < $7::timestamptz
+          AND m.date <= $4::timestamptz
+          AND ($5::bool = false
+               OR m.date < $6::timestamptz
                OR (1::smallint, m.peer_id, m.local_id)
-                   < ($8::smallint, $9::bigint,
-                      $10::bigint))
+                   < ($7::smallint, $8::bigint,
+                      $9::bigint))
         ORDER BY m.date DESC, m.peer_id DESC, m.local_id DESC
         LIMIT $1::int
     ) AS hit
@@ -790,14 +917,12 @@ WITH lifetimes (ttl_period, live_after) AS (
           AND m.date > lifetime.live_after
           AND $3::bool
           AND (m.expires_at IS NULL OR m.expires_at > statement_timestamp())
-          AND ($4::text = ''
-               OR m.message_tsv @@ plainto_tsquery('simple', $4))
-          AND m.date <= $5::timestamptz
-          AND ($6::bool = false
-               OR m.date < $7::timestamptz
+          AND m.date <= $4::timestamptz
+          AND ($5::bool = false
+               OR m.date < $6::timestamptz
                OR (2::smallint, m.peer_id, m.local_id)
-                   < ($8::smallint, $9::bigint,
-                      $10::bigint))
+                   < ($7::smallint, $8::bigint,
+                      $9::bigint))
         ORDER BY m.date DESC, m.local_id DESC
         LIMIT $1::int
     ) AS hit
@@ -832,14 +957,12 @@ WITH lifetimes (ttl_period, live_after) AS (
           ), '-infinity'::timestamptz))
           AND $3::bool
           AND (cm.expires_at IS NULL OR cm.expires_at > statement_timestamp())
-          AND ($4::text = ''
-               OR cm.message_tsv @@ plainto_tsquery('simple', $4))
-          AND cm.date <= $5::timestamptz
-          AND ($6::bool = false
-               OR cm.date < $7::timestamptz
+          AND cm.date <= $4::timestamptz
+          AND ($5::bool = false
+               OR cm.date < $6::timestamptz
                OR (3::smallint, cm.channel_id, cm.local_id)
-                   < ($8::smallint, $9::bigint,
-                      $10::bigint))
+                   < ($7::smallint, $8::bigint,
+                      $9::bigint))
         ORDER BY cm.date DESC, cm.local_id DESC
         LIMIT $1::int
     ) AS hit
@@ -862,17 +985,15 @@ WITH lifetimes (ttl_period, live_after) AS (
           AND (m.media_kinds & 4) <> 0
           AND m.ttl_period = lifetime.ttl_period
           AND m.date > lifetime.live_after
-          AND $11::bool
+          AND $10::bool
           AND ($3::bool = false OR (m.media_kinds & 1) = 0)
           AND (m.expires_at IS NULL OR m.expires_at > statement_timestamp())
-          AND ($4::text = ''
-               OR m.message_tsv @@ plainto_tsquery('simple', $4))
-          AND m.date <= $5::timestamptz
-          AND ($6::bool = false
-               OR m.date < $7::timestamptz
+          AND m.date <= $4::timestamptz
+          AND ($5::bool = false
+               OR m.date < $6::timestamptz
                OR (1::smallint, m.peer_id, m.local_id)
-                   < ($8::smallint, $9::bigint,
-                      $10::bigint))
+                   < ($7::smallint, $8::bigint,
+                      $9::bigint))
         ORDER BY m.date DESC, m.peer_id DESC, m.local_id DESC
         LIMIT $1::int
     ) AS hit
@@ -895,17 +1016,15 @@ WITH lifetimes (ttl_period, live_after) AS (
           AND (m.media_kinds & 4) <> 0
           AND m.ttl_period = lifetime.ttl_period
           AND m.date > lifetime.live_after
-          AND $11::bool
+          AND $10::bool
           AND ($3::bool = false OR (m.media_kinds & 1) = 0)
           AND (m.expires_at IS NULL OR m.expires_at > statement_timestamp())
-          AND ($4::text = ''
-               OR m.message_tsv @@ plainto_tsquery('simple', $4))
-          AND m.date <= $5::timestamptz
-          AND ($6::bool = false
-               OR m.date < $7::timestamptz
+          AND m.date <= $4::timestamptz
+          AND ($5::bool = false
+               OR m.date < $6::timestamptz
                OR (2::smallint, m.peer_id, m.local_id)
-                   < ($8::smallint, $9::bigint,
-                      $10::bigint))
+                   < ($7::smallint, $8::bigint,
+                      $9::bigint))
         ORDER BY m.date DESC, m.local_id DESC
         LIMIT $1::int
     ) AS hit
@@ -938,17 +1057,15 @@ WITH lifetimes (ttl_period, live_after) AS (
               ORDER BY below.local_id DESC
               LIMIT 1
           ), '-infinity'::timestamptz))
-          AND $11::bool
+          AND $10::bool
           AND ($3::bool = false OR (cm.media_kinds & 1) = 0)
           AND (cm.expires_at IS NULL OR cm.expires_at > statement_timestamp())
-          AND ($4::text = ''
-               OR cm.message_tsv @@ plainto_tsquery('simple', $4))
-          AND cm.date <= $5::timestamptz
-          AND ($6::bool = false
-               OR cm.date < $7::timestamptz
+          AND cm.date <= $4::timestamptz
+          AND ($5::bool = false
+               OR cm.date < $6::timestamptz
                OR (3::smallint, cm.channel_id, cm.local_id)
-                   < ($8::smallint, $9::bigint,
-                      $10::bigint))
+                   < ($7::smallint, $8::bigint,
+                      $9::bigint))
         ORDER BY cm.date DESC, cm.local_id DESC
         LIMIT $1::int
     ) AS hit
@@ -979,7 +1096,6 @@ type SearchGlobalPhotoVideosParams struct {
 	Lim            int32
 	OwnerID        int64
 	WantPhoto      bool
-	Query          string
 	TieHi          pgtype.Timestamptz
 	HasCursor      bool
 	TieLo          pgtype.Timestamptz
@@ -1001,7 +1117,6 @@ func (q *Queries) SearchGlobalPhotoVideos(ctx context.Context, arg SearchGlobalP
 		arg.Lim,
 		arg.OwnerID,
 		arg.WantPhoto,
-		arg.Query,
 		arg.TieHi,
 		arg.HasCursor,
 		arg.TieLo,
@@ -1055,14 +1170,12 @@ WITH lifetimes (ttl_period, live_after) AS (
           AND m.ttl_period = lifetime.ttl_period
           AND m.date > lifetime.live_after
           AND (m.expires_at IS NULL OR m.expires_at > statement_timestamp())
-          AND ($3::text = ''
-               OR m.message_tsv @@ plainto_tsquery('simple', $3))
-          AND m.date <= $4::timestamptz
-          AND ($5::bool = false
-               OR m.date < $6::timestamptz
+          AND m.date <= $3::timestamptz
+          AND ($4::bool = false
+               OR m.date < $5::timestamptz
                OR (1::smallint, m.peer_id, m.local_id)
-                   < ($7::smallint, $8::bigint,
-                      $9::bigint))
+                   < ($6::smallint, $7::bigint,
+                      $8::bigint))
         ORDER BY m.date DESC, m.peer_id DESC, m.local_id DESC
         LIMIT $1::int
     ) AS hit
@@ -1086,14 +1199,12 @@ WITH lifetimes (ttl_period, live_after) AS (
           AND m.ttl_period = lifetime.ttl_period
           AND m.date > lifetime.live_after
           AND (m.expires_at IS NULL OR m.expires_at > statement_timestamp())
-          AND ($3::text = ''
-               OR m.message_tsv @@ plainto_tsquery('simple', $3))
-          AND m.date <= $4::timestamptz
-          AND ($5::bool = false
-               OR m.date < $6::timestamptz
+          AND m.date <= $3::timestamptz
+          AND ($4::bool = false
+               OR m.date < $5::timestamptz
                OR (2::smallint, m.peer_id, m.local_id)
-                   < ($7::smallint, $8::bigint,
-                      $9::bigint))
+                   < ($6::smallint, $7::bigint,
+                      $8::bigint))
         ORDER BY m.date DESC, m.local_id DESC
         LIMIT $1::int
     ) AS hit
@@ -1127,14 +1238,12 @@ WITH lifetimes (ttl_period, live_after) AS (
               LIMIT 1
           ), '-infinity'::timestamptz))
           AND (cm.expires_at IS NULL OR cm.expires_at > statement_timestamp())
-          AND ($3::text = ''
-               OR cm.message_tsv @@ plainto_tsquery('simple', $3))
-          AND cm.date <= $4::timestamptz
-          AND ($5::bool = false
-               OR cm.date < $6::timestamptz
+          AND cm.date <= $3::timestamptz
+          AND ($4::bool = false
+               OR cm.date < $5::timestamptz
                OR (3::smallint, cm.channel_id, cm.local_id)
-                   < ($7::smallint, $8::bigint,
-                      $9::bigint))
+                   < ($6::smallint, $7::bigint,
+                      $8::bigint))
         ORDER BY cm.date DESC, cm.local_id DESC
         LIMIT $1::int
     ) AS hit
@@ -1158,7 +1267,6 @@ LIMIT $1::int
 type SearchGlobalVoicesParams struct {
 	Lim            int32
 	OwnerID        int64
-	Query          string
 	TieHi          pgtype.Timestamptz
 	HasCursor      bool
 	TieLo          pgtype.Timestamptz
@@ -1178,7 +1286,6 @@ func (q *Queries) SearchGlobalVoices(ctx context.Context, arg SearchGlobalVoices
 	rows, err := q.db.Query(ctx, searchGlobalVoices,
 		arg.Lim,
 		arg.OwnerID,
-		arg.Query,
 		arg.TieHi,
 		arg.HasCursor,
 		arg.TieLo,

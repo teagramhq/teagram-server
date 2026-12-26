@@ -47,6 +47,7 @@ type mediaPlanNode struct {
 	Rows         float64         `json:"Actual Rows"`
 	Loops        float64         `json:"Actual Loops"`
 	Filtered     float64         `json:"Rows Removed by Filter"`
+	Rechecked    float64         `json:"Rows Removed by Index Recheck"`
 	Hit          int             `json:"Shared Hit Blocks"`
 	Read         int             `json:"Shared Read Blocks"`
 	Plans        []mediaPlanNode `json:"Plans"`
@@ -58,7 +59,7 @@ func (n mediaPlanNode) messageAccess(rows *float64, access *[]string) {
 	// The history floor lookup is a one-row primary-key probe per channel.
 	if n.RelationName == "messages" || n.RelationName == "channel_messages" {
 		if !strings.HasSuffix(n.IndexName, "_pkey") {
-			*rows += (n.Rows + n.Filtered) * n.Loops
+			*rows += (n.Rows + n.Filtered + n.Rechecked) * n.Loops
 		}
 		if n.Loops > 0 {
 			*access = append(*access, fmt.Sprintf("%s %s %s loops=%.0f", n.NodeType, n.RelationName, n.IndexName, n.Loops))
@@ -88,44 +89,18 @@ func assertSQLiteSearchGlobalMediaPlans(t *testing.T) {
 	t.Helper()
 	ctx := context.Background()
 	s := open(t)
-	argument := regexp.MustCompile(`sqlc\.arg\(([a-z_]+)\)`)
 	values := map[string]any{
-		"owner_id": int64(1), "query": "", "has_cursor": false, "want_photo": true, "want_video": true,
+		"owner_id": int64(1), "has_cursor": false, "want_photo": true, "want_video": true,
 		"tie_lo": time.Unix(0, 0), "tie_hi": time.Now(),
 		"offset_peer_type": int16(0), "offset_peer_id": int64(0), "offset_id": int64(0), "lim": int32(20),
 	}
+	assertSQLiteSearchGlobalMediaTextPlan(t, ctx, s)
 	for file, kinds := range map[string][]string{
 		"SearchGlobalDocuments": {"document"}, "SearchGlobalPhotoVideos": {"photo", "video"},
 		"SearchGlobalGifs": {"gif"}, "SearchGlobalVoices": {"voice"},
 		"SearchGlobalMusic": {"music"}, "SearchGlobalLinks": {"link"},
 	} {
-		source, err := os.ReadFile("sqlite/queries/" + file + ".sql")
-		if err != nil {
-			t.Fatalf("read %s: %v", file, err)
-		}
-		var args []any
-		for _, match := range argument.FindAllStringSubmatch(string(source), -1) {
-			args = append(args, values[match[1]])
-		}
-		rows, err := store.QueryStoreSQLForTest(ctx, s,
-			"EXPLAIN QUERY PLAN "+argument.ReplaceAllString(string(source), "?"), args...)
-		if err != nil {
-			t.Fatalf("explain %s: %v", file, err)
-		}
-		var details []string
-		for rows.Next() {
-			var id, parent, unused int
-			var detail string
-			if err := rows.Scan(&id, &parent, &unused, &detail); err != nil {
-				rows.Close()
-				t.Fatalf("scan %s plan: %v", file, err)
-			}
-			details = append(details, detail)
-		}
-		rows.Close()
-		if err := rows.Err(); err != nil {
-			t.Fatalf("read %s plan: %v", file, err)
-		}
+		details := explainSQLiteQuery(t, ctx, s, file, values)
 		plan := strings.Join(details, "\n")
 		for _, kind := range kinds {
 			for _, access := range []string{
@@ -148,6 +123,63 @@ func assertSQLiteSearchGlobalMediaPlans(t *testing.T) {
 			}
 		}
 	}
+}
+
+// assertSQLiteSearchGlobalMediaTextPlan checks that SQLite reaches the rows of
+// a text page through the live ranges of one word's postings, never by walking a
+// message table.
+func assertSQLiteSearchGlobalMediaTextPlan(t *testing.T, ctx context.Context, s *store.Store) {
+	t.Helper()
+	details := explainSQLiteQuery(t, ctx, s, "SearchGlobalMediaText", map[string]any{
+		"owner_id": int64(1), "query": "quokka", "tags": "[1]", "has_cursor": false,
+		"tie_lo": time.Unix(0, 0), "tie_hi": time.Now(),
+		"offset_peer_type": int16(0), "offset_peer_id": int64(0), "offset_id": int64(0), "lim": int32(20),
+	})
+	plan := strings.Join(details, "\n")
+	for _, access := range []string{
+		"SEARCH p USING PRIMARY KEY (owner_id=? AND tag=? AND scope=? AND lexeme=? AND ttl_period=? AND date>? AND date<?)",
+		"SEARCH p USING PRIMARY KEY (channel_id=? AND tag=? AND lexeme=? AND ttl_period=? AND date>? AND date<?)",
+		"SEARCH m USING INDEX sqlite_autoindex_messages_1 (owner_id=? AND local_id=?)",
+		"SEARCH cm USING INDEX sqlite_autoindex_channel_messages_1 (channel_id=? AND local_id=?)",
+	} {
+		if !strings.Contains(plan, access) {
+			t.Errorf("the text query does not read %q:\n%s", access, plan)
+		}
+	}
+}
+
+// explainSQLiteQuery returns the query plan lines of a SQLite override.
+func explainSQLiteQuery(t *testing.T, ctx context.Context, s *store.Store, name string, values map[string]any) []string {
+	t.Helper()
+	source, err := os.ReadFile("sqlite/queries/" + name + ".sql")
+	if err != nil {
+		t.Fatalf("read %s: %v", name, err)
+	}
+	argument := regexp.MustCompile(`sqlc\.arg\(([a-z_]+)\)`)
+	matches := argument.FindAllStringSubmatch(string(source), -1)
+	args := make([]any, len(matches))
+	for i, match := range matches {
+		args[i] = values[match[1]]
+	}
+	rows, err := store.QueryStoreSQLForTest(ctx, s,
+		"EXPLAIN QUERY PLAN "+argument.ReplaceAllString(string(source), "?"), args...)
+	if err != nil {
+		t.Fatalf("explain %s: %v", name, err)
+	}
+	defer rows.Close()
+	var details []string
+	for rows.Next() {
+		var id, parent, unused int
+		var detail string
+		if err := rows.Scan(&id, &parent, &unused, &detail); err != nil {
+			t.Fatalf("scan %s plan: %v", name, err)
+		}
+		details = append(details, detail)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("read %s plan: %v", name, err)
+	}
+	return details
 }
 
 // A media tab reads the rows it serves, not the account: every filter reads its
@@ -221,13 +253,13 @@ func TestSearchGlobalMediaPlansReadOnlyThePage(t *testing.T) {
 		{sql: `INSERT INTO messages (owner_id, local_id, peer_type, peer_id, from_id, message, out, file_id, date, ttl_period, expires_at)
 		       SELECT $1, 300000 + n, 1 + n % 2, CASE WHEN n % 2 = 0 THEN $2::bigint ELSE $3::bigint END, $2, 'gone', false,
 		              (SELECT id FROM files WHERE file_name = 'gone.txt'),
-		              now() - make_interval(secs => p.period + n), p.period, now() - make_interval(secs => n)
+		              now() - interval '2 days' - make_interval(secs => p.period + n), p.period, now() - interval '2 days' - make_interval(secs => n)
 		       FROM generate_series(1, 30000) AS n
 		       CROSS JOIN LATERAL (SELECT (ARRAY[86400, 604800, 2592000])[1 + n % 3] AS period) AS p`,
 			args: []any{caller.ID, peer.ID, chat.ID}},
 		{sql: `INSERT INTO channel_messages (channel_id, local_id, from_id, message, file_id, date, ttl_period, expires_at)
 		       SELECT 7000000 + c, 1000 + m, $1, 'gone', (SELECT id FROM files WHERE file_name = 'gone.txt'),
-		              now() - make_interval(secs => p.period + m), p.period, now() - make_interval(secs => m)
+		              now() - interval '2 days' - make_interval(secs => p.period + m), p.period, now() - interval '2 days' - make_interval(secs => m)
 		       FROM generate_series(1, $2::int) AS c CROSS JOIN generate_series(1, 30) AS m
 		       CROSS JOIN LATERAL (SELECT (ARRAY[86400, 604800, 2592000])[1 + m % 3] AS period) AS p`,
 			args: []any{peer.ID, channels}},
@@ -347,6 +379,104 @@ func TestSearchGlobalMediaPlansReadOnlyThePage(t *testing.T) {
 				if strings.HasPrefix(line, "Seq Scan") {
 					t.Errorf("%s %s page: %s", name, page, line)
 				}
+			}
+		}
+	}
+
+	assertMediaTextPlans(t, ctx, conn, caller.ID, peer.ID, chat.ID, base, paged)
+}
+
+// assertMediaTextPlans adds a rare word to the corpus and checks that a tab with
+// a text reads only the rows that have the word and the kind.
+func assertMediaTextPlans(t *testing.T, ctx context.Context, conn *pgx.Conn, callerID, peerID, chatID int64, first, deep db.SearchGlobalDocumentsParams) {
+	t.Helper()
+	// Three live documents with the word in each kind of chat, the word in 500
+	// photos, and a channel joined at post 1500 whose hidden history is full of
+	// it. Only the hidden posts that share the floor's block of 1024 may be read.
+	const hiddenChannel, floor, blockStart = 7999999, 1500, 1024
+	const matches, hiddenInBlock = 9, floor - blockStart + 1
+	for _, seed := range []struct {
+		sql  string
+		args []any
+	}{
+		{sql: `INSERT INTO messages (owner_id, local_id, peer_type, peer_id, from_id, message, out, file_id)
+		       SELECT $1, 500000 + n, 1 + n / 4, CASE WHEN n < 4 THEN $2::bigint ELSE $3::bigint END, $2, 'a quokka file', false,
+		              (SELECT id FROM files WHERE file_name = 'gone.txt')
+		       FROM generate_series(1, 6) AS n`, args: []any{callerID, peerID, chatID}},
+		{sql: `INSERT INTO messages (owner_id, local_id, peer_type, peer_id, from_id, message, out, file_id)
+		       SELECT $1, 600000 + n, 1, $2, $2, 'a quokka photo', false, (SELECT id FROM files WHERE file_name = 'photo.jpg')
+		       FROM generate_series(1, 500) AS n`, args: []any{callerID, peerID}},
+		{sql: `INSERT INTO channels (id, title, creator_id) VALUES ($1, 'Late join', $2)`, args: []any{hiddenChannel, peerID}},
+		{sql: `INSERT INTO channel_state (channel_id, next_local_id) VALUES ($1, $2)`, args: []any{hiddenChannel, floor + 4}},
+		{sql: `INSERT INTO channel_participants (channel_id, user_id, available_min_id) VALUES ($1, $2, $3)`,
+			args: []any{hiddenChannel, callerID, floor}},
+		{sql: `INSERT INTO channel_messages (channel_id, local_id, from_id, message, file_id, date)
+		       SELECT $1, n, $2, 'a quokka post', (SELECT id FROM files WHERE file_name = 'gone.txt'),
+		              now() - make_interval(secs => 2000 - n)
+		       FROM generate_series(1, $3::int) AS n`, args: []any{hiddenChannel, peerID, floor + 3}},
+		{sql: `ANALYZE`},
+	} {
+		if _, err := conn.Exec(ctx, seed.sql, seed.args...); err != nil {
+			t.Fatalf("seed %q: %v", seed.sql, err)
+		}
+	}
+
+	for _, test := range []struct {
+		word string
+		tag  store.MediaSearchFilter
+		rows float64
+		hits int
+	}{
+		{word: "quokka", tag: store.MediaSearchFilterDocument, rows: matches + hiddenInBlock, hits: matches},
+		// Every photo in the account and in 500 channels has this word.
+		{word: "plan", tag: store.MediaSearchFilterDocument},
+		// Only documents that expired days ago have this one.
+		{word: "gone", tag: store.MediaSearchFilterDocument},
+		{word: "nowhere", tag: store.MediaSearchFilterURL},
+	} {
+		for page, p := range map[string]db.SearchGlobalDocumentsParams{"first": first, "deep": deep} {
+			capture := &statementCapture{}
+			_, err := db.New(capture).SearchGlobalMediaText(ctx, db.SearchGlobalMediaTextParams{
+				OwnerID: callerID, Query: test.word, Tags: []int32{int32(test.tag)}, Lim: p.Lim,
+				HasCursor: p.HasCursor, TieLo: p.TieLo, TieHi: p.TieHi, OffsetPeerType: p.OffsetPeerType,
+			})
+			if !errors.Is(err, errStatementCaptured) {
+				t.Fatalf("capture text query: %v", err)
+			}
+			results, err := conn.PgConn().Exec(ctx, "EXPLAIN (GENERIC_PLAN) "+capture.sql).ReadAll()
+			if err != nil || len(results) != 1 {
+				t.Fatalf("explain generic text query: %v", err)
+			}
+			var generic strings.Builder
+			for _, row := range results[0].Rows {
+				generic.Write(row[0])
+				generic.WriteByte('\n')
+			}
+			var raw []byte
+			if err := conn.QueryRow(ctx, "EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) "+capture.sql, capture.args...).Scan(&raw); err != nil {
+				t.Fatalf("explain text query: %v", err)
+			}
+			for _, index := range []string{"messages_media_text_idx", "channel_messages_media_text_idx"} {
+				if !strings.Contains(string(raw), index) || !strings.Contains(generic.String(), index) {
+					t.Errorf("%q %s page does not read %s:\n%s", test.word, page, index, generic.String())
+				}
+			}
+			var plans []struct {
+				Plan mediaPlanNode `json:"Plan"`
+			}
+			if err := json.Unmarshal(raw, &plans); err != nil || len(plans) != 1 {
+				t.Fatalf("decode text plan: %v", err)
+			}
+			var rows float64
+			var access []string
+			plans[0].Plan.messageAccess(&rows, &access)
+			t.Logf("text %q %s page: %.0f message rows read, %.0f returned, %d shared blocks\n  %s", test.word, page, rows,
+				plans[0].Plan.Rows, plans[0].Plan.Hit+plans[0].Plan.Read, strings.Join(access, "\n  "))
+			if rows > test.rows {
+				t.Errorf("text %q %s page read %.0f message rows, want at most %.0f", test.word, page, rows, test.rows)
+			}
+			if page == "first" && int(plans[0].Plan.Rows) != test.hits {
+				t.Errorf("text %q returned %.0f hits, want %d", test.word, plans[0].Plan.Rows, test.hits)
 			}
 		}
 	}

@@ -358,44 +358,46 @@ func TestSearchGlobalMediaHidesWhatTheCallerCanNoLongerRead(t *testing.T) {
 		}},
 	}
 	for _, test := range cases {
-		t.Run(test.name, func(t *testing.T) {
-			t.Parallel()
-			w := newMediaWorld(t)
-			ctx := context.Background()
-			before := w.pages(t, store.MediaSearchFilterDocument, "", 100)
-			if len(before) != 18 {
-				t.Fatalf("before: %d hits, want 18", len(before))
-			}
-			newest := before[0]
-			cursor := &store.GlobalSearchCursor{Rate: newest.Rate, PeerType: newest.PeerType, PeerID: newest.PeerID, MsgID: hitID(newest)}
-
-			lost := test.lose(t, w)
-
-			first := w.pages(t, store.MediaSearchFilterDocument, "", 100)
-			next, err := w.s.SearchGlobalMedia(ctx, w.caller.ID, store.MediaSearchFilterDocument, "", cursor, 100)
-			if err != nil {
-				t.Fatalf("page by cursor: %v", err)
-			}
-			for name, hits := range map[string][]store.GlobalSearchHit{"first page": first, "cursor page": next} {
-				if len(hits) == 0 {
-					t.Fatalf("%s is empty, want the other chats", name)
+		for name, query := range map[string]string{test.name: "", test.name + " with a text": "item"} {
+			t.Run(name, func(t *testing.T) {
+				t.Parallel()
+				w := newMediaWorld(t)
+				ctx := context.Background()
+				before := w.pages(t, store.MediaSearchFilterDocument, query, 100)
+				if len(before) != 18 {
+					t.Fatalf("before: %d hits, want 18", len(before))
 				}
-				for _, hit := range hits {
-					if hit.PeerType == lost {
-						t.Fatalf("%s serves %+v after access was lost", name, keysOf([]store.GlobalSearchHit{hit}))
+				newest := before[0]
+				cursor := &store.GlobalSearchCursor{Rate: newest.Rate, PeerType: newest.PeerType, PeerID: newest.PeerID, MsgID: hitID(newest)}
+
+				lost := test.lose(t, w)
+
+				first := w.pages(t, store.MediaSearchFilterDocument, query, 100)
+				next, err := w.s.SearchGlobalMedia(ctx, w.caller.ID, store.MediaSearchFilterDocument, query, cursor, 100)
+				if err != nil {
+					t.Fatalf("page by cursor: %v", err)
+				}
+				for name, hits := range map[string][]store.GlobalSearchHit{"first page": first, "cursor page": next} {
+					if len(hits) == 0 {
+						t.Fatalf("%s is empty, want the other chats", name)
+					}
+					for _, hit := range hits {
+						if hit.PeerType == lost {
+							t.Fatalf("%s serves %+v after access was lost", name, keysOf([]store.GlobalSearchHit{hit}))
+						}
 					}
 				}
-			}
-			if len(first) != 12 {
-				t.Fatalf("first page = %d hits, want the 12 of the other chats", len(first))
-			}
-			// The page query itself leaves the lost rows out: were it to pick them
-			// and leave the body read to drop them, this page would come up short.
-			full, err := w.s.SearchGlobalMedia(ctx, w.caller.ID, store.MediaSearchFilterDocument, "", nil, 12)
-			if err != nil || len(full) != 12 {
-				t.Fatalf("page of 12 = %d hits, err %v, want it full", len(full), err)
-			}
-		})
+				if len(first) != 12 {
+					t.Fatalf("first page = %d hits, want the 12 of the other chats", len(first))
+				}
+				// The page query itself leaves the lost rows out: were it to pick them
+				// and leave the body read to drop them, this page would come up short.
+				full, err := w.s.SearchGlobalMedia(ctx, w.caller.ID, store.MediaSearchFilterDocument, query, nil, 12)
+				if err != nil || len(full) != 12 {
+					t.Fatalf("page of 12 = %d hits, err %v, want it full", len(full), err)
+				}
+			})
+		}
 	}
 }
 
@@ -503,6 +505,9 @@ func TestSearchGlobalMediaFollowsEveryMessageLifetime(t *testing.T) {
 			if got := len(w.pages(t, store.MediaSearchFilterDocument, "", 2)); got != 21 {
 				t.Fatalf("live: %d hits, want the 18 lasting ones and the 3 disappearing ones", got)
 			}
+			if got := len(w.pages(t, store.MediaSearchFilterDocument, "lasting while", 2)); got != 3 {
+				t.Fatalf("live with a text: %d hits, want the 3 disappearing ones", got)
+			}
 
 			// Move the disappearing rows a lifetime and a second into the past.
 			age := time.Duration(period+1) * time.Second
@@ -514,6 +519,79 @@ func TestSearchGlobalMediaFollowsEveryMessageLifetime(t *testing.T) {
 			if got := len(w.pages(t, store.MediaSearchFilterDocument, "", 2)); got != 18 {
 				t.Fatalf("expired: %d hits, want only the 18 lasting ones", got)
 			}
+			if got := len(w.pages(t, store.MediaSearchFilterDocument, "lasting while", 2)); got != 0 {
+				t.Fatalf("expired with a text: %d hits, want none", got)
+			}
 		})
+	}
+}
+
+// A tab with a text follows an edit of a caption and wants every word.
+func TestSearchGlobalMediaTextFollowsAnEdit(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	w := newMediaWorld(t)
+	sent, _, _, _, err := w.s.SendMessage(ctx, w.other.ID, w.caller.ID, "first draft", w.next(), w.file(t, "doc"), 0) //nolint:dogsled // only the message matters
+	if err != nil {
+		t.Fatalf("send: %v", err)
+	}
+	count := func(query string) int {
+		t.Helper()
+		return len(w.pages(t, store.MediaSearchFilterDocument, query, 10))
+	}
+	if got := count("draft first"); got != 1 {
+		t.Fatalf("before edit: %d hits, want 1", got)
+	}
+	if got := count("first missing"); got != 0 {
+		t.Fatalf("one word of two: %d hits, want 0", got)
+	}
+	if got := count("!!!"); got != 0 {
+		t.Fatalf("a text without a word: %d hits, want 0", got)
+	}
+	if _, _, err := w.s.EditMessage(ctx, w.other.ID, sent.LocalID, "final version"); err != nil {
+		t.Fatalf("edit: %v", err)
+	}
+	if got, want := count("draft"), 0; got != want {
+		t.Fatalf("old word after edit: %d hits, want %d", got, want)
+	}
+	if got := count("final version"); got != 1 {
+		t.Fatalf("new words after edit: %d hits, want 1", got)
+	}
+}
+
+// A member whose history starts late in a long channel finds the posts after
+// their floor and none before it, with and without a text.
+func TestSearchGlobalMediaHonoursALateHistoryStart(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	w := newMediaWorld(t)
+	const floor = 2500
+	if err := store.ExecStoreSQLForTest(ctx, w.s,
+		`UPDATE channel_state SET next_local_id = $1 WHERE channel_id = $2`, floor, w.channel.ID); err != nil {
+		t.Fatalf("advance post ids: %v", err)
+	}
+	for range 3 {
+		w.post(t, "after the floor", w.file(t, "doc"))
+	}
+	if err := store.ExecStoreSQLForTest(ctx, w.s,
+		`UPDATE channel_participants SET available_min_id = $1 WHERE channel_id = $2 AND user_id = $3`,
+		floor-1, w.channel.ID, w.caller.ID); err != nil {
+		t.Fatalf("set floor: %v", err)
+	}
+	for _, query := range []string{"", "floor"} {
+		posts := 0
+		for _, hit := range w.pages(t, store.MediaSearchFilterDocument, query, 2) {
+			if hit.PeerType == store.PeerTypeChannel {
+				posts++
+			}
+		}
+		if posts != 3 {
+			t.Fatalf("query %q: %d posts, want the 3 after the floor", query, posts)
+		}
+	}
+	if hits := w.pages(t, store.MediaSearchFilterDocument, "item", 100); slices.ContainsFunc(hits, func(h store.GlobalSearchHit) bool {
+		return h.PeerType == store.PeerTypeChannel
+	}) {
+		t.Fatal("a text finds posts below the floor")
 	}
 }

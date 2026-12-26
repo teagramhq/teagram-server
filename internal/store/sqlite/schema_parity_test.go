@@ -64,10 +64,12 @@ type schemaShape struct {
 var postgresOnlyIndexes = map[string]string{
 	"channel_messages_channel_custom_emoji_document_ids_gin_idx":      "GIN custom-emoji array search; search query port is deferred",
 	"channel_messages_message_tsv_idx":                                "PostgreSQL GIN full-text index is replaced by the SQLite FTS5 index and triggers",
+	"channel_messages_media_text_idx":                                 "GIN media-and-text index is replaced by ordered SQLite posting tables and triggers",
 	"channel_messages_visible_channels_custom_emoji_gist_idx":         "GiST trigram search; search query port is deferred",
 	"channel_poll_messages_channel_custom_emoji_document_ids_gin_idx": "GIN custom-emoji array search; search query port is deferred",
 	"channels_public_title_tsv_idx":                                   "PostgreSQL GIN full-text index is replaced by the SQLite FTS5 index and triggers",
 	"messages_message_tsv_idx":                                        "PostgreSQL GIN full-text index is replaced by the SQLite FTS5 index and triggers",
+	"messages_media_text_idx":                                         "GIN media-and-text index is replaced by ordered SQLite posting tables and triggers",
 	"messages_owner_custom_emoji_document_ids_gin_idx":                "GIN custom-emoji array search; search query port is deferred",
 	"poll_message_copies_owner_custom_emoji_document_ids_gin_idx":     "GIN custom-emoji array search; search query port is deferred",
 	"user_created_sticker_sets_live_short_name_literal_trgm_idx":      "GIN trigram search; search query port is deferred",

@@ -4,8 +4,7 @@
 -- private chats by date across the account; basic groups the caller is in now,
 -- per chat; channels the caller is an unbanned member of, per channel. So a page
 -- costs the page and the number of chats, not the messages that do not match.
--- With a text, matching also walks the caller's rows of that kind that lack the
--- words.
+-- These queries take no text: SearchGlobalMediaText does.
 --
 -- Expired rows stay in the indexes until the sweeper deletes them, so no range
 -- may walk them. A message lives for one of four periods and its expires_at is
@@ -40,8 +39,6 @@ WITH lifetimes (ttl_period, live_after) AS (
           AND m.ttl_period = lifetime.ttl_period
           AND m.date > lifetime.live_after
           AND (m.expires_at IS NULL OR m.expires_at > statement_timestamp())
-          AND (sqlc.arg(query)::text = ''
-               OR m.message_tsv @@ plainto_tsquery('simple', sqlc.arg(query)))
           AND m.date <= sqlc.arg(tie_hi)::timestamptz
           AND (sqlc.arg(has_cursor)::bool = false
                OR m.date < sqlc.arg(tie_lo)::timestamptz
@@ -71,8 +68,6 @@ WITH lifetimes (ttl_period, live_after) AS (
           AND m.ttl_period = lifetime.ttl_period
           AND m.date > lifetime.live_after
           AND (m.expires_at IS NULL OR m.expires_at > statement_timestamp())
-          AND (sqlc.arg(query)::text = ''
-               OR m.message_tsv @@ plainto_tsquery('simple', sqlc.arg(query)))
           AND m.date <= sqlc.arg(tie_hi)::timestamptz
           AND (sqlc.arg(has_cursor)::bool = false
                OR m.date < sqlc.arg(tie_lo)::timestamptz
@@ -112,8 +107,6 @@ WITH lifetimes (ttl_period, live_after) AS (
               LIMIT 1
           ), '-infinity'::timestamptz))
           AND (cm.expires_at IS NULL OR cm.expires_at > statement_timestamp())
-          AND (sqlc.arg(query)::text = ''
-               OR cm.message_tsv @@ plainto_tsquery('simple', sqlc.arg(query)))
           AND cm.date <= sqlc.arg(tie_hi)::timestamptz
           AND (sqlc.arg(has_cursor)::bool = false
                OR cm.date < sqlc.arg(tie_lo)::timestamptz
@@ -162,8 +155,6 @@ WITH lifetimes (ttl_period, live_after) AS (
           AND m.date > lifetime.live_after
           AND sqlc.arg(want_photo)::bool
           AND (m.expires_at IS NULL OR m.expires_at > statement_timestamp())
-          AND (sqlc.arg(query)::text = ''
-               OR m.message_tsv @@ plainto_tsquery('simple', sqlc.arg(query)))
           AND m.date <= sqlc.arg(tie_hi)::timestamptz
           AND (sqlc.arg(has_cursor)::bool = false
                OR m.date < sqlc.arg(tie_lo)::timestamptz
@@ -194,8 +185,6 @@ WITH lifetimes (ttl_period, live_after) AS (
           AND m.date > lifetime.live_after
           AND sqlc.arg(want_photo)::bool
           AND (m.expires_at IS NULL OR m.expires_at > statement_timestamp())
-          AND (sqlc.arg(query)::text = ''
-               OR m.message_tsv @@ plainto_tsquery('simple', sqlc.arg(query)))
           AND m.date <= sqlc.arg(tie_hi)::timestamptz
           AND (sqlc.arg(has_cursor)::bool = false
                OR m.date < sqlc.arg(tie_lo)::timestamptz
@@ -236,8 +225,6 @@ WITH lifetimes (ttl_period, live_after) AS (
           ), '-infinity'::timestamptz))
           AND sqlc.arg(want_photo)::bool
           AND (cm.expires_at IS NULL OR cm.expires_at > statement_timestamp())
-          AND (sqlc.arg(query)::text = ''
-               OR cm.message_tsv @@ plainto_tsquery('simple', sqlc.arg(query)))
           AND cm.date <= sqlc.arg(tie_hi)::timestamptz
           AND (sqlc.arg(has_cursor)::bool = false
                OR cm.date < sqlc.arg(tie_lo)::timestamptz
@@ -269,8 +256,6 @@ WITH lifetimes (ttl_period, live_after) AS (
           AND sqlc.arg(want_video)::bool
           AND (sqlc.arg(want_photo)::bool = false OR (m.media_kinds & 1) = 0)
           AND (m.expires_at IS NULL OR m.expires_at > statement_timestamp())
-          AND (sqlc.arg(query)::text = ''
-               OR m.message_tsv @@ plainto_tsquery('simple', sqlc.arg(query)))
           AND m.date <= sqlc.arg(tie_hi)::timestamptz
           AND (sqlc.arg(has_cursor)::bool = false
                OR m.date < sqlc.arg(tie_lo)::timestamptz
@@ -302,8 +287,6 @@ WITH lifetimes (ttl_period, live_after) AS (
           AND sqlc.arg(want_video)::bool
           AND (sqlc.arg(want_photo)::bool = false OR (m.media_kinds & 1) = 0)
           AND (m.expires_at IS NULL OR m.expires_at > statement_timestamp())
-          AND (sqlc.arg(query)::text = ''
-               OR m.message_tsv @@ plainto_tsquery('simple', sqlc.arg(query)))
           AND m.date <= sqlc.arg(tie_hi)::timestamptz
           AND (sqlc.arg(has_cursor)::bool = false
                OR m.date < sqlc.arg(tie_lo)::timestamptz
@@ -345,8 +328,6 @@ WITH lifetimes (ttl_period, live_after) AS (
           AND sqlc.arg(want_video)::bool
           AND (sqlc.arg(want_photo)::bool = false OR (cm.media_kinds & 1) = 0)
           AND (cm.expires_at IS NULL OR cm.expires_at > statement_timestamp())
-          AND (sqlc.arg(query)::text = ''
-               OR cm.message_tsv @@ plainto_tsquery('simple', sqlc.arg(query)))
           AND cm.date <= sqlc.arg(tie_hi)::timestamptz
           AND (sqlc.arg(has_cursor)::bool = false
                OR cm.date < sqlc.arg(tie_lo)::timestamptz
@@ -400,8 +381,6 @@ WITH lifetimes (ttl_period, live_after) AS (
           AND m.ttl_period = lifetime.ttl_period
           AND m.date > lifetime.live_after
           AND (m.expires_at IS NULL OR m.expires_at > statement_timestamp())
-          AND (sqlc.arg(query)::text = ''
-               OR m.message_tsv @@ plainto_tsquery('simple', sqlc.arg(query)))
           AND m.date <= sqlc.arg(tie_hi)::timestamptz
           AND (sqlc.arg(has_cursor)::bool = false
                OR m.date < sqlc.arg(tie_lo)::timestamptz
@@ -431,8 +410,6 @@ WITH lifetimes (ttl_period, live_after) AS (
           AND m.ttl_period = lifetime.ttl_period
           AND m.date > lifetime.live_after
           AND (m.expires_at IS NULL OR m.expires_at > statement_timestamp())
-          AND (sqlc.arg(query)::text = ''
-               OR m.message_tsv @@ plainto_tsquery('simple', sqlc.arg(query)))
           AND m.date <= sqlc.arg(tie_hi)::timestamptz
           AND (sqlc.arg(has_cursor)::bool = false
                OR m.date < sqlc.arg(tie_lo)::timestamptz
@@ -472,8 +449,6 @@ WITH lifetimes (ttl_period, live_after) AS (
               LIMIT 1
           ), '-infinity'::timestamptz))
           AND (cm.expires_at IS NULL OR cm.expires_at > statement_timestamp())
-          AND (sqlc.arg(query)::text = ''
-               OR cm.message_tsv @@ plainto_tsquery('simple', sqlc.arg(query)))
           AND cm.date <= sqlc.arg(tie_hi)::timestamptz
           AND (sqlc.arg(has_cursor)::bool = false
                OR cm.date < sqlc.arg(tie_lo)::timestamptz
@@ -521,8 +496,6 @@ WITH lifetimes (ttl_period, live_after) AS (
           AND m.ttl_period = lifetime.ttl_period
           AND m.date > lifetime.live_after
           AND (m.expires_at IS NULL OR m.expires_at > statement_timestamp())
-          AND (sqlc.arg(query)::text = ''
-               OR m.message_tsv @@ plainto_tsquery('simple', sqlc.arg(query)))
           AND m.date <= sqlc.arg(tie_hi)::timestamptz
           AND (sqlc.arg(has_cursor)::bool = false
                OR m.date < sqlc.arg(tie_lo)::timestamptz
@@ -552,8 +525,6 @@ WITH lifetimes (ttl_period, live_after) AS (
           AND m.ttl_period = lifetime.ttl_period
           AND m.date > lifetime.live_after
           AND (m.expires_at IS NULL OR m.expires_at > statement_timestamp())
-          AND (sqlc.arg(query)::text = ''
-               OR m.message_tsv @@ plainto_tsquery('simple', sqlc.arg(query)))
           AND m.date <= sqlc.arg(tie_hi)::timestamptz
           AND (sqlc.arg(has_cursor)::bool = false
                OR m.date < sqlc.arg(tie_lo)::timestamptz
@@ -593,8 +564,6 @@ WITH lifetimes (ttl_period, live_after) AS (
               LIMIT 1
           ), '-infinity'::timestamptz))
           AND (cm.expires_at IS NULL OR cm.expires_at > statement_timestamp())
-          AND (sqlc.arg(query)::text = ''
-               OR cm.message_tsv @@ plainto_tsquery('simple', sqlc.arg(query)))
           AND cm.date <= sqlc.arg(tie_hi)::timestamptz
           AND (sqlc.arg(has_cursor)::bool = false
                OR cm.date < sqlc.arg(tie_lo)::timestamptz
@@ -642,8 +611,6 @@ WITH lifetimes (ttl_period, live_after) AS (
           AND m.ttl_period = lifetime.ttl_period
           AND m.date > lifetime.live_after
           AND (m.expires_at IS NULL OR m.expires_at > statement_timestamp())
-          AND (sqlc.arg(query)::text = ''
-               OR m.message_tsv @@ plainto_tsquery('simple', sqlc.arg(query)))
           AND m.date <= sqlc.arg(tie_hi)::timestamptz
           AND (sqlc.arg(has_cursor)::bool = false
                OR m.date < sqlc.arg(tie_lo)::timestamptz
@@ -673,8 +640,6 @@ WITH lifetimes (ttl_period, live_after) AS (
           AND m.ttl_period = lifetime.ttl_period
           AND m.date > lifetime.live_after
           AND (m.expires_at IS NULL OR m.expires_at > statement_timestamp())
-          AND (sqlc.arg(query)::text = ''
-               OR m.message_tsv @@ plainto_tsquery('simple', sqlc.arg(query)))
           AND m.date <= sqlc.arg(tie_hi)::timestamptz
           AND (sqlc.arg(has_cursor)::bool = false
                OR m.date < sqlc.arg(tie_lo)::timestamptz
@@ -714,8 +679,6 @@ WITH lifetimes (ttl_period, live_after) AS (
               LIMIT 1
           ), '-infinity'::timestamptz))
           AND (cm.expires_at IS NULL OR cm.expires_at > statement_timestamp())
-          AND (sqlc.arg(query)::text = ''
-               OR cm.message_tsv @@ plainto_tsquery('simple', sqlc.arg(query)))
           AND cm.date <= sqlc.arg(tie_hi)::timestamptz
           AND (sqlc.arg(has_cursor)::bool = false
                OR cm.date < sqlc.arg(tie_lo)::timestamptz
@@ -763,8 +726,6 @@ WITH lifetimes (ttl_period, live_after) AS (
           AND m.ttl_period = lifetime.ttl_period
           AND m.date > lifetime.live_after
           AND (m.expires_at IS NULL OR m.expires_at > statement_timestamp())
-          AND (sqlc.arg(query)::text = ''
-               OR m.message_tsv @@ plainto_tsquery('simple', sqlc.arg(query)))
           AND m.date <= sqlc.arg(tie_hi)::timestamptz
           AND (sqlc.arg(has_cursor)::bool = false
                OR m.date < sqlc.arg(tie_lo)::timestamptz
@@ -794,8 +755,6 @@ WITH lifetimes (ttl_period, live_after) AS (
           AND m.ttl_period = lifetime.ttl_period
           AND m.date > lifetime.live_after
           AND (m.expires_at IS NULL OR m.expires_at > statement_timestamp())
-          AND (sqlc.arg(query)::text = ''
-               OR m.message_tsv @@ plainto_tsquery('simple', sqlc.arg(query)))
           AND m.date <= sqlc.arg(tie_hi)::timestamptz
           AND (sqlc.arg(has_cursor)::bool = false
                OR m.date < sqlc.arg(tie_lo)::timestamptz
@@ -835,8 +794,6 @@ WITH lifetimes (ttl_period, live_after) AS (
               LIMIT 1
           ), '-infinity'::timestamptz))
           AND (cm.expires_at IS NULL OR cm.expires_at > statement_timestamp())
-          AND (sqlc.arg(query)::text = ''
-               OR cm.message_tsv @@ plainto_tsquery('simple', sqlc.arg(query)))
           AND cm.date <= sqlc.arg(tie_hi)::timestamptz
           AND (sqlc.arg(has_cursor)::bool = false
                OR cm.date < sqlc.arg(tie_lo)::timestamptz
@@ -859,5 +816,110 @@ FROM (
     UNION ALL
     SELECT * FROM post_hits
 ) AS hits
+ORDER BY date DESC, peer_type DESC, peer_id DESC, msg_id DESC
+LIMIT sqlc.arg(lim)::int;
+
+-- SearchGlobalMediaText is the media tabs' page with a text, for any filter:
+-- tags holds the filter, or photo and video. It looks its keys up together in
+-- the GIN index of each message table, so it reads the rows that have every
+-- word and one of the tags, and no other message: not the caller's media
+-- without the words, not other accounts', not basic groups the caller left,
+-- not messages that expired before today, and of hidden channel history at most
+-- the block of 1024 posts the floor lies in. It reads every such row to order
+-- them, as the text search without a filter does.
+--
+-- The index expressions must stay as the index states them.
+-- name: SearchGlobalMediaText :many
+WITH owned AS (
+    SELECT m.date AS date,
+           m.peer_type AS peer_type,
+           m.peer_id AS peer_id,
+           m.local_id AS msg_id
+    FROM messages AS m
+    WHERE message_media_scope(m.owner_id, m.peer_type, m.peer_id) && ARRAY(
+              SELECT sqlc.arg(owner_id)::bigint::text || ':0'
+              UNION ALL
+              SELECT sqlc.arg(owner_id)::bigint::text || ':' || cp.chat_id::text
+              FROM chat_participants AS cp
+              WHERE cp.user_id = sqlc.arg(owner_id)::bigint
+          )
+      AND message_media_tags(m.media_kinds, m.message) && sqlc.arg(tags)::int[]
+      AND message_media_expiry_day(m.expires_at) && ARRAY(
+          SELECT 0
+          UNION ALL
+          SELECT generate_series(today.day, today.day + 31)
+          FROM (SELECT floor(extract(EPOCH FROM statement_timestamp()) / 86400)::int AS day) AS today
+      )
+      AND tsvector_to_array(m.message_tsv) @> tsvector_to_array(to_tsvector('simple', sqlc.arg(query)::text))
+      AND cardinality(tsvector_to_array(to_tsvector('simple', sqlc.arg(query)::text))) > 0
+      AND m.deleted = false
+      AND (m.media_kinds <> 0 OR m.message ~* '(^|[^[:alnum:]_@])(([[:alpha:]][[:alnum:]+.-]*://|www[.])[^[:space:]]+|[[:alnum:]-]+[.][[:alpha:]]{2,}(:[0-9]{1,5})?(/[[:graph:]]*)?)') -- noqa: LT05
+      -- Not indexable: the scope key above is what finds the owner's rows.
+      AND m.owner_id + 0 = sqlc.arg(owner_id)::bigint
+      AND (m.expires_at IS NULL OR m.expires_at > statement_timestamp())
+      AND m.date <= sqlc.arg(tie_hi)::timestamptz
+      AND (sqlc.arg(has_cursor)::bool = false
+           OR m.date < sqlc.arg(tie_lo)::timestamptz
+           OR (m.peer_type, m.peer_id, m.local_id)
+               < (sqlc.arg(offset_peer_type)::smallint, sqlc.arg(offset_peer_id)::bigint,
+                  sqlc.arg(offset_id)::bigint))
+    ORDER BY m.date DESC, m.peer_type DESC, m.peer_id DESC, m.local_id DESC
+    LIMIT sqlc.arg(lim)::int
+), post_matches AS MATERIALIZED (
+    SELECT cm.date, cm.channel_id, cm.local_id
+    FROM channel_messages AS cm
+    WHERE channel_media_scope(cm.channel_id, cm.local_id) && ARRAY(
+              SELECT member.channel_id::text
+              FROM channel_participants AS member
+          WHERE member.user_id = sqlc.arg(owner_id)::bigint
+            AND (member.banned_until IS NULL OR member.banned_until <= now())
+                AND member.available_min_id = 0
+              UNION ALL
+              SELECT member.channel_id::text || ':' || block.number::text
+              FROM channel_participants AS member
+              JOIN channel_state AS state ON state.channel_id = member.channel_id
+              CROSS JOIN LATERAL generate_series(
+                  member.available_min_id / 1024, state.next_local_id / 1024
+              ) AS block (number)
+              WHERE member.user_id = sqlc.arg(owner_id)::bigint
+                AND (member.banned_until IS NULL OR member.banned_until <= now())
+                AND member.available_min_id > 0
+          )
+      AND message_media_tags(cm.media_kinds, cm.message) && sqlc.arg(tags)::int[]
+      AND message_media_expiry_day(cm.expires_at) && ARRAY(
+          SELECT 0
+          UNION ALL
+          SELECT generate_series(today.day, today.day + 31)
+          FROM (SELECT floor(extract(EPOCH FROM statement_timestamp()) / 86400)::int AS day) AS today
+      )
+      AND tsvector_to_array(cm.message_tsv) @> tsvector_to_array(to_tsvector('simple', sqlc.arg(query)::text))
+      AND cardinality(tsvector_to_array(to_tsvector('simple', sqlc.arg(query)::text))) > 0
+      AND cm.deleted = false
+      AND cm.action_type = 0
+      AND (cm.media_kinds <> 0 OR cm.message ~* '(^|[^[:alnum:]_@])(([[:alpha:]][[:alnum:]+.-]*://|www[.])[^[:space:]]+|[[:alnum:]-]+[.][[:alpha:]]{2,}(:[0-9]{1,5})?(/[[:graph:]]*)?)') -- noqa: LT05
+      AND (cm.expires_at IS NULL OR cm.expires_at > statement_timestamp())
+      AND cm.date <= sqlc.arg(tie_hi)::timestamptz
+      AND (sqlc.arg(has_cursor)::bool = false
+           OR cm.date < sqlc.arg(tie_lo)::timestamptz
+           OR (3::smallint, cm.channel_id, cm.local_id)
+               < (sqlc.arg(offset_peer_type)::smallint, sqlc.arg(offset_peer_id)::bigint,
+                  sqlc.arg(offset_id)::bigint))
+), posts AS (
+    SELECT pm.date AS date,
+           3::smallint AS peer_type,
+           pm.channel_id AS peer_id,
+           pm.local_id AS msg_id
+    FROM post_matches AS pm
+    JOIN channel_participants AS member
+      ON member.channel_id = pm.channel_id AND member.user_id = sqlc.arg(owner_id)::bigint
+    JOIN users AS viewer ON viewer.id = member.user_id AND viewer.deleted_at IS NULL
+    JOIN channels AS channel ON channel.id = member.channel_id AND channel.deleted_at IS NULL
+    WHERE pm.local_id > member.available_min_id
+      AND (member.banned_until IS NULL OR member.banned_until <= now())
+    ORDER BY pm.date DESC, pm.channel_id DESC, pm.local_id DESC
+    LIMIT sqlc.arg(lim)::int
+)
+SELECT date, peer_type, peer_id, msg_id
+FROM (SELECT * FROM owned UNION ALL SELECT * FROM posts) AS hits
 ORDER BY date DESC, peer_type DESC, peer_id DESC, msg_id DESC
 LIMIT sqlc.arg(lim)::int;

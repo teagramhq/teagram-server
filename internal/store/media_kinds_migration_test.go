@@ -142,4 +142,8 @@ func TestMessageMediaKindsMigrationFillsOlderMessages(t *testing.T) {
 	if len(hits) != 100 {
 		t.Fatalf("hits = %d, want a full page of old messages", len(hits))
 	}
+	hits, err = s.SearchGlobalMedia(ctx, ownerID, store.MediaSearchFilterGif, "post", nil, 100)
+	if err != nil || len(hits) != 1 {
+		t.Fatalf("old post by text: hits = %d, err = %v, want 1", len(hits), err)
+	}
 }

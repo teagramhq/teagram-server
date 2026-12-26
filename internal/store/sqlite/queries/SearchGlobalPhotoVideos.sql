@@ -22,10 +22,6 @@ WITH lifetimes AS (
             AND m.date > lifetime.live_after
             AND sqlc.arg(want_photo)
             AND (m.expires_at IS NULL OR m.expires_at > sqlite_now_unix_micros())
-            AND (sqlc.arg(query) = '' OR EXISTS (
-                SELECT 1 FROM messages_search_fts
-                WHERE messages_search_fts.rowid = m.rowid AND messages_search_fts MATCH sqlite_fts5_query(sqlc.arg(query))
-            ))
             AND m.date <= sqlc.arg(tie_hi)
             AND (sqlc.arg(has_cursor) = false
                  OR m.date < sqlc.arg(tie_lo)
@@ -58,10 +54,6 @@ WITH lifetimes AS (
             AND m.date > lifetime.live_after
             AND sqlc.arg(want_photo)
             AND (m.expires_at IS NULL OR m.expires_at > sqlite_now_unix_micros())
-            AND (sqlc.arg(query) = '' OR EXISTS (
-                SELECT 1 FROM messages_search_fts
-                WHERE messages_search_fts.rowid = m.rowid AND messages_search_fts MATCH sqlite_fts5_query(sqlc.arg(query))
-            ))
             AND m.date <= sqlc.arg(tie_hi)
             AND (sqlc.arg(has_cursor) = false
                  OR m.date < sqlc.arg(tie_lo)
@@ -104,10 +96,6 @@ WITH lifetimes AS (
             ), -9223372036854775808))
             AND sqlc.arg(want_photo)
             AND (cm.expires_at IS NULL OR cm.expires_at > sqlite_now_unix_micros())
-            AND (sqlc.arg(query) = '' OR EXISTS (
-                SELECT 1 FROM channel_messages_search_fts
-                WHERE channel_messages_search_fts.rowid = cm.rowid AND channel_messages_search_fts MATCH sqlite_fts5_query(sqlc.arg(query))
-            ))
             AND cm.date <= sqlc.arg(tie_hi)
             AND (sqlc.arg(has_cursor) = false
                  OR cm.date < sqlc.arg(tie_lo)
@@ -138,10 +126,6 @@ WITH lifetimes AS (
             AND sqlc.arg(want_video)
             AND (sqlc.arg(want_photo) = false OR (m.media_kinds & 1) = 0)
             AND (m.expires_at IS NULL OR m.expires_at > sqlite_now_unix_micros())
-            AND (sqlc.arg(query) = '' OR EXISTS (
-                SELECT 1 FROM messages_search_fts
-                WHERE messages_search_fts.rowid = m.rowid AND messages_search_fts MATCH sqlite_fts5_query(sqlc.arg(query))
-            ))
             AND m.date <= sqlc.arg(tie_hi)
             AND (sqlc.arg(has_cursor) = false
                  OR m.date < sqlc.arg(tie_lo)
@@ -175,10 +159,6 @@ WITH lifetimes AS (
             AND sqlc.arg(want_video)
             AND (sqlc.arg(want_photo) = false OR (m.media_kinds & 1) = 0)
             AND (m.expires_at IS NULL OR m.expires_at > sqlite_now_unix_micros())
-            AND (sqlc.arg(query) = '' OR EXISTS (
-                SELECT 1 FROM messages_search_fts
-                WHERE messages_search_fts.rowid = m.rowid AND messages_search_fts MATCH sqlite_fts5_query(sqlc.arg(query))
-            ))
             AND m.date <= sqlc.arg(tie_hi)
             AND (sqlc.arg(has_cursor) = false
                  OR m.date < sqlc.arg(tie_lo)
@@ -222,10 +202,6 @@ WITH lifetimes AS (
             AND sqlc.arg(want_video)
             AND (sqlc.arg(want_photo) = false OR (cm.media_kinds & 1) = 0)
             AND (cm.expires_at IS NULL OR cm.expires_at > sqlite_now_unix_micros())
-            AND (sqlc.arg(query) = '' OR EXISTS (
-                SELECT 1 FROM channel_messages_search_fts
-                WHERE channel_messages_search_fts.rowid = cm.rowid AND channel_messages_search_fts MATCH sqlite_fts5_query(sqlc.arg(query))
-            ))
             AND cm.date <= sqlc.arg(tie_hi)
             AND (sqlc.arg(has_cursor) = false
                  OR cm.date < sqlc.arg(tie_lo)

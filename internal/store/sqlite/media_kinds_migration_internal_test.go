@@ -45,4 +45,12 @@ func TestMessageMediaKindsMigrationFillsOlderMessages(t *testing.T) {
 	if file != int64(14) || text != nil {
 		t.Fatalf("media kinds = %v and %v, want 14 and NULL", file, text)
 	}
+	// Document, video and GIF, each under both words.
+	var postings int
+	if err := db.QueryRowContext(ctx, `SELECT count(*) FROM _sqlite_media_search_postings`).Scan(&postings); err != nil {
+		t.Fatalf("count filled postings: %v", err)
+	}
+	if postings != 6 {
+		t.Fatalf("media postings = %d, want 6", postings)
+	}
 }
