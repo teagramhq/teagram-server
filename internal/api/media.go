@@ -381,6 +381,7 @@ func (h *handlers) handleSendMediaAfterReplyOnConn(c *mtproto.Conn, r *mtproto.R
 		return nil, nil, nil, err
 	}
 
+	h.rememberSentDraft(r, req.ClearDraft, peerType, toID)
 	if isPoll {
 		return h.handleSendPollAfterReplyOnConn(c, r, &req, pollMedia, descriptionEntities, peerType, toID, replyToMsgID)
 	}
@@ -825,7 +826,7 @@ func (h *handlers) handleSendMediaAfterReplyOnConn(c *mtproto.Conn, r *mtproto.R
 	if toID != r.UserID && recipientPts > 0 {
 		h.notify(r.Ctx, toID)
 	}
-	h.clearSentDraft(r, req.ClearDraft && !duplicate, peerType, toID)
+	h.clearSentDraft(r, !duplicate)
 
 	users, err := h.twoUsers(r.Ctx, r.UserID, toID)
 	if err != nil {
@@ -930,7 +931,7 @@ func (h *handlers) sendChatMedia(
 		clearSenderRPC(attempt)
 		h.notifyOwners(r.Ctx, perOwner, 0)
 	}
-	h.clearSentDraft(r, req.ClearDraft && !duplicate, store.PeerTypeChat, chatID)
+	h.clearSentDraft(r, !duplicate)
 
 	recipients := make(map[int64]bool, len(perOwner))
 	for uid := range perOwner {
@@ -1011,7 +1012,7 @@ func (h *handlers) sendChannelSticker(
 	if !duplicate {
 		h.notifyChannelPost(r.Ctx, channelID)
 	}
-	h.clearSentDraft(r, req.ClearDraft && !duplicate, store.PeerTypeChannel, channelID)
+	h.clearSentDraft(r, !duplicate)
 	return h.channelPhotoSendResponse(r, req, channelID, message, pts)
 }
 
@@ -1074,7 +1075,7 @@ func (h *handlers) sendChannelPhoto(
 	if !duplicate {
 		h.notifyChannelPost(r.Ctx, channelID)
 	}
-	h.clearSentDraft(r, req.ClearDraft && !duplicate, store.PeerTypeChannel, channelID)
+	h.clearSentDraft(r, !duplicate)
 	return h.channelPhotoSendResponse(r, req, channelID, message, pts)
 }
 

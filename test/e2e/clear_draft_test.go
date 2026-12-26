@@ -375,3 +375,95 @@ func storedDraftPhoto(t *testing.T, ctx context.Context, client *smokeClient, pe
 	}
 	return &tg.InputMediaPhoto{ID: &tg.InputPhoto{ID: photo.ID, AccessHash: photo.AccessHash, FileReference: photo.FileReference}}
 }
+
+// TestSendKeepsDraftSavedWhileSending rewrites the draft as the message is
+// stored, standing in for another device that saves while the send is finishing.
+// One case per send method.
+func TestSendKeepsDraftSavedWhileSending(t *testing.T) {
+	t.Parallel()
+	f := newSmokeFixture(t)
+	const phoneA, phoneB = "+15551056301", "+15551056302"
+	seedSmokeUsers(t, f, phoneA, phoneB)
+	a1 := newSmokeClient(t, f, "racing draft sender", phoneA)
+	a2 := newSmokeClient(t, f, "racing draft sender second session", phoneA)
+	b := dialogPinUser(t, f, phoneB)
+	seedDialogPinDM(t, f, a1.id, b.ID, 1056300001)
+	group, err := f.store.CreateChat(f.ctx, a1.id, "racing draft group", []int64{b.ID})
+	if err != nil {
+		t.Fatalf("create group: %v", err)
+	}
+	if _, _, _, err = f.store.SendChatMessage(f.ctx, store.FanOut{
+		ChatID: group.ID, FromID: a1.id, Text: "group seed", RandomID: 1056300002,
+	}); err != nil {
+		t.Fatalf("seed group: %v", err)
+	}
+	channel, err := f.store.CreateChannel(f.ctx, a1.id, "racing draft channel", "", false)
+	if err != nil {
+		t.Fatalf("create channel: %v", err)
+	}
+	conn, err := pgx.Connect(f.ctx, f.dsn)
+	if err != nil {
+		t.Fatalf("connect: %v", err)
+	}
+	defer func() {
+		if err := conn.Close(f.ctx); err != nil {
+			t.Errorf("close: %v", err)
+		}
+	}()
+	if _, err := conn.Exec(f.ctx, `
+		CREATE FUNCTION rewrite_draft() RETURNS trigger LANGUAGE plpgsql
+		AS $$ BEGIN
+			UPDATE cloud_drafts SET message = 'saved while sending', updated_at = clock_timestamp();
+			RETURN NEW;
+		END $$;
+		CREATE TRIGGER rewrite_draft AFTER INSERT ON messages FOR EACH ROW EXECUTE FUNCTION rewrite_draft();
+		CREATE TRIGGER rewrite_draft AFTER INSERT ON channel_messages FOR EACH ROW EXECUTE FUNCTION rewrite_draft();
+	`); err != nil {
+		t.Fatalf("rewrite drafts on send: %v", err)
+	}
+
+	cases := []struct {
+		chat    draftChat
+		request func() bin.Encoder
+	}{
+		{
+			chat: draftChat{name: "sendMessage private", input: peerUser(a1.id, b.ID), peer: &tg.PeerUser{UserID: b.ID}},
+			request: func() bin.Encoder {
+				return &tg.MessagesSendMessageRequest{Peer: peerUser(a1.id, b.ID), Message: "hello", RandomID: 1056300003, ClearDraft: true}
+			},
+		},
+		{
+			chat: draftChat{name: "sendMedia group", input: &tg.InputPeerChat{ChatID: group.ID}, peer: &tg.PeerChat{ChatID: group.ID}},
+			request: func() bin.Encoder {
+				return &tg.MessagesSendMediaRequest{
+					Peer: &tg.InputPeerChat{ChatID: group.ID}, Media: uploadedDraftPhoto(t, f.ctx, a1, 1056300004),
+					Message: "photo", RandomID: 1056300005, ClearDraft: true,
+				}
+			},
+		},
+		{
+			chat: draftChat{name: "sendMultiMedia channel", input: peerChannel(a1.id, channel.ID), peer: &tg.PeerChannel{ChannelID: channel.ID}},
+			request: func() bin.Encoder {
+				peer := peerChannel(a1.id, channel.ID)
+				return &tg.MessagesSendMultiMediaRequest{Peer: peer, ClearDraft: true, MultiMedia: []tg.InputSingleMedia{
+					{Media: storedDraftPhoto(t, f.ctx, a1, peer, 1056300006), RandomID: 1056300007},
+					{Media: storedDraftPhoto(t, f.ctx, a1, peer, 1056300008), RandomID: 1056300009},
+				}}
+			},
+		},
+	}
+	for _, tc := range cases {
+		request := tc.request()
+		saveDraftOnBothSessions(t, f.ctx, a1, a2, tc.chat, "hello")
+		if err := a1.call(f.ctx, func(ctx context.Context, api *tg.Client) error {
+			var result tg.UpdatesBox
+			return api.Invoker().Invoke(ctx, request, &result)
+		}); err != nil {
+			t.Fatalf("%s: %v", tc.chat.name, err)
+		}
+		if message, ok := allDraftMessage(t, f.ctx, a2, tc.chat.peer); !ok || message != "saved while sending" {
+			t.Errorf("%s: draft after send = %q (present %v), want %q", tc.chat.name, message, ok, "saved while sending")
+		}
+		assertNoCloudDraftPush(t, f.ctx, a1, a2, tc.chat.name)
+	}
+}

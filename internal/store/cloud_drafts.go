@@ -41,16 +41,23 @@ type CloudDraftChange struct {
 // peer. Membership is rechecked while holding the same locks as removal, and
 // rate-limit admission, the value, and its recovery marker commit together.
 func (s *Store) SaveCloudDraft(ctx context.Context, ownerID int64, peerType PeerType, peerID int64, message string, noWebpage bool, replyToMsgID int64) (bool, time.Time, error) {
-	return s.saveCloudDraft(ctx, ownerID, peerType, peerID, message, noWebpage, replyToMsgID, true)
+	return s.saveCloudDraft(ctx, ownerID, peerType, peerID, message, noWebpage, replyToMsgID, true, nil)
 }
 
 // SaveCloudDraftUnmetered performs the same mutation without the per-owner
 // request rate limit. Listener policy decides when this is allowed.
 func (s *Store) SaveCloudDraftUnmetered(ctx context.Context, ownerID int64, peerType PeerType, peerID int64, message string, noWebpage bool, replyToMsgID int64) (bool, time.Time, error) {
-	return s.saveCloudDraft(ctx, ownerID, peerType, peerID, message, noWebpage, replyToMsgID, false)
+	return s.saveCloudDraft(ctx, ownerID, peerType, peerID, message, noWebpage, replyToMsgID, false, nil)
 }
 
-func (s *Store) saveCloudDraft(ctx context.Context, ownerID int64, peerType PeerType, peerID int64, message string, noWebpage bool, replyToMsgID int64, rateLimited bool) (bool, time.Time, error) {
+// ClearCloudDraftVersion erases the draft only while it is still the one last
+// saved at version, so a later save survives. It is not rate limited.
+func (s *Store) ClearCloudDraftVersion(ctx context.Context, ownerID int64, peerType PeerType, peerID int64, version time.Time) (bool, error) {
+	changed, _, err := s.saveCloudDraft(ctx, ownerID, peerType, peerID, "", false, 0, false, &version)
+	return changed, err
+}
+
+func (s *Store) saveCloudDraft(ctx context.Context, ownerID int64, peerType PeerType, peerID int64, message string, noWebpage bool, replyToMsgID int64, rateLimited bool, onlyVersion *time.Time) (bool, time.Time, error) {
 	if ownerID <= 0 || peerID <= 0 || peerType < PeerTypeUser || peerType > PeerTypeChannel {
 		return false, time.Time{}, ErrNotMember
 	}
@@ -140,6 +147,19 @@ func (s *Store) saveCloudDraft(ctx context.Context, ownerID int64, peerType Peer
 			return false, time.Time{}, ErrCloudDraftRateLimited
 		} else if err != nil {
 			return false, time.Time{}, fmt.Errorf("consume cloud draft rate limit: %w", err)
+		}
+	}
+
+	// Every draft write holds the owner lock taken above, so the version cannot
+	// change between this read and the delete.
+	if onlyVersion != nil {
+		key := PeerDialogKey{PeerType: peerType, PeerID: peerID}
+		drafts, e := cloudDraftsForPeers(ctx, qtx, ownerID, []PeerDialogKey{key})
+		if e != nil {
+			return false, time.Time{}, e
+		}
+		if current, ok := drafts[key]; !ok || !current.UpdatedAt.Equal(*onlyVersion) {
+			return false, time.Time{}, nil
 		}
 	}
 
