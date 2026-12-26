@@ -103,27 +103,19 @@ WHERE owner_id = $1
   AND local_id = ANY($2::bigint[])
   AND deleted = false
   AND (expires_at IS NULL OR expires_at > statement_timestamp())
-  AND ($3::bool = false
-       OR peer_type <> 2
-       OR EXISTS (
-           SELECT 1 FROM chat_participants AS cp
-           WHERE cp.chat_id = messages.peer_id AND cp.user_id = messages.owner_id
-       ))
 `
 
 type OwnedMessagesByLocalIDsParams struct {
-	OwnerID          int64
-	LocalIds         []int64
-	CurrentChatsOnly bool
+	OwnerID  int64
+	LocalIds []int64
 }
 
 // OwnedMessagesByLocalIDs hydrates the owned arm of a search page. The owner_id
 // predicate is repeated here rather than trusted from the page query: this is
 // the query that reads message bodies, so it carries the predicate that decides
-// who may read them. A media search also leaves out basic groups the caller is
-// no longer in, so it asks for current_chats_only.
+// who may read them.
 func (q *Queries) OwnedMessagesByLocalIDs(ctx context.Context, arg OwnedMessagesByLocalIDsParams) ([]Message, error) {
-	rows, err := q.db.Query(ctx, ownedMessagesByLocalIDs, arg.OwnerID, arg.LocalIds, arg.CurrentChatsOnly)
+	rows, err := q.db.Query(ctx, ownedMessagesByLocalIDs, arg.OwnerID, arg.LocalIds)
 	if err != nil {
 		return nil, err
 	}

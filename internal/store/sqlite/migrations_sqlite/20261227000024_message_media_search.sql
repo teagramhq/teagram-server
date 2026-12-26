@@ -24,7 +24,7 @@ CREATE TABLE _sqlite_channel_media_search_postings (
     ttl_period INTEGER NOT NULL,
     date INTEGER NOT NULL,
     local_id INTEGER NOT NULL,
-    PRIMARY KEY (channel_id, tag, lexeme, ttl_period, date, local_id)
+    PRIMARY KEY (channel_id, tag, lexeme, ttl_period, local_id)
 ) WITHOUT ROWID;
 
 CREATE TABLE _sqlite_media_search_counts (

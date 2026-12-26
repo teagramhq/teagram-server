@@ -12217,6 +12217,50 @@ func (q *sqliteQuerier) SearchGlobalLinks(ctx context.Context, arg db.SearchGlob
 	return convertedResult, nil
 }
 
+func (q *sqliteQuerier) SearchGlobalMediaMessages(ctx context.Context, arg db.SearchGlobalMediaMessagesParams) ([]db.Message, error) {
+	sqliteArg0, err := sqliteConvert[dbsqlite.SearchGlobalMediaMessagesParams](arg)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []db.Message
+		return zero, err
+	}
+	sqliteResult, err := q.queries.SearchGlobalMediaMessages(ctx, sqliteArg0)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []db.Message
+		return zero, err
+	}
+	convertedResult, err := sqliteConvert[[]db.Message](sqliteResult)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []db.Message
+		return zero, err
+	}
+	return convertedResult, nil
+}
+
+func (q *sqliteQuerier) SearchGlobalMediaPosts(ctx context.Context, arg db.SearchGlobalMediaPostsParams) ([]db.SearchGlobalMediaPostsRow, error) {
+	sqliteArg0, err := sqliteConvert[dbsqlite.SearchGlobalMediaPostsParams](arg)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []db.SearchGlobalMediaPostsRow
+		return zero, err
+	}
+	sqliteResult, err := q.queries.SearchGlobalMediaPosts(ctx, sqliteArg0)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []db.SearchGlobalMediaPostsRow
+		return zero, err
+	}
+	convertedResult, err := sqliteConvert[[]db.SearchGlobalMediaPostsRow](sqliteResult)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []db.SearchGlobalMediaPostsRow
+		return zero, err
+	}
+	return convertedResult, nil
+}
+
 func (q *sqliteQuerier) SearchGlobalMediaText(ctx context.Context, arg db.SearchGlobalMediaTextParams) ([]db.SearchGlobalMediaTextRow, error) {
 	sqliteArg0, err := sqliteConvert[dbsqlite.SearchGlobalMediaTextParams](arg)
 	if err != nil {

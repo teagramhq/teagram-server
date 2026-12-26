@@ -84,14 +84,24 @@ WITH lifetimes AS (
             AND (cm.media_kinds & 8) <> 0
             AND cm.ttl_period = lifetime.ttl_period
             AND cm.local_id > member.available_min_id
-            AND cm.date >= sqlite_greatest(lifetime.live_after, coalesce((
-                SELECT below.date - 3600000000
-                FROM channel_messages AS below
-                WHERE below.channel_id = member.channel_id
-                  AND below.local_id <= member.available_min_id
-                ORDER BY below.local_id DESC
-                LIMIT 1
-            ), -9223372036854775808))
+            AND cm.date >= sqlite_greatest(lifetime.live_after, CASE
+                WHEN member.available_min_id = 0 THEN -9223372036854775808
+                ELSE coalesce((
+                    SELECT min(above.date)
+                    FROM channel_messages AS above
+                    WHERE above.channel_id = member.channel_id
+                      AND above.local_id > member.available_min_id
+                      AND above.local_id <= member.available_min_id + 128
+                      AND above.local_id > 0
+                ), (
+                    SELECT CASE
+                        WHEN state.next_local_id > member.available_min_id + 129 THEN -9223372036854775808
+                        ELSE 9223372036854775807
+                    END
+                    FROM channel_state AS state
+                    WHERE state.channel_id = member.channel_id
+                ))
+            END)
             AND (cm.expires_at IS NULL OR cm.expires_at > sqlite_now_unix_micros())
             AND cm.date <= sqlc.arg(tie_hi)
             AND (sqlc.arg(has_cursor) = false

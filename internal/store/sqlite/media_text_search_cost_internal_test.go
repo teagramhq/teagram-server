@@ -8,8 +8,22 @@ import (
 	"testing"
 )
 
-//go:embed queries/SearchGlobalMediaText.sql
-var searchGlobalMediaTextSQL string
+var (
+	//go:embed queries/SearchGlobalMediaText.sql
+	searchGlobalMediaTextSQL string
+	//go:embed queries/SearchGlobalDocuments.sql
+	searchGlobalDocumentsSQL string
+	//go:embed queries/SearchGlobalPhotoVideos.sql
+	searchGlobalPhotoVideosSQL string
+	//go:embed queries/SearchGlobalGifs.sql
+	searchGlobalGifsSQL string
+	//go:embed queries/SearchGlobalVoices.sql
+	searchGlobalVoicesSQL string
+	//go:embed queries/SearchGlobalMusic.sql
+	searchGlobalMusicSQL string
+	//go:embed queries/SearchGlobalLinks.sql
+	searchGlobalLinksSQL string
+)
 
 // A tab with several words walks the postings of the rarest one in each chat and
 // channel: a word the account does not have, or has far less often than another,
@@ -139,5 +153,67 @@ func TestMediaSearchPostingCountsFollowTheMessages(t *testing.T) {
 	}
 	if owned != 2 || posts != 2 {
 		t.Fatalf("count rows = %d owned and %d channel, want 2 and 2", owned, posts)
+	}
+}
+
+// A member who joins right after a channel filled with files pays nothing for
+// them: no filter's steps grow with the hidden posts, and a text no post has
+// looks up no message.
+func TestMediaSearchCostDoesNotGrowWithHiddenHistory(t *testing.T) {
+	ctx := t.Context()
+	steps := func(hidden int) map[string]int {
+		db, err := Open(filepath.Join(t.TempDir(), "media-hidden-cost.db"), testKey(), Options{})
+		if err != nil {
+			t.Fatalf("open database: %v", err)
+		}
+		t.Cleanup(func() { closeTestDB(t, db) })
+		// Hidden posts match every filter; the three visible ones match none.
+		for _, seed := range []string{
+			`UPDATE server_administration SET election_closed = 1 WHERE singleton_id = 1`,
+			`INSERT INTO users (id, kind) VALUES (1, 'human'), (2, 'human')`,
+			`INSERT INTO files (id, uploader_id, access_hash, size, mime_type, file_name, stored, subtype_rights, media_kind, width, height)
+			 VALUES (7, 2, 1, 1, 'video/mp4', 'all.mp4', true,
+			         '["send_videos","send_gifs","send_voices","send_audios"]', 'document', NULL, NULL),
+			        (8, 2, 2, 1, 'image/jpeg', 'photo.jpg', true, '["send_photos"]', 'photo', 16, 16)`,
+			`INSERT INTO channels (id, title, creator_id, megagroup) VALUES (9, 'Hidden', 2, false)`,
+			`INSERT INTO channel_state (channel_id, pts, next_local_id) VALUES (9, 1, 1)`,
+			fmt.Sprintf(`WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < %d)
+			 INSERT INTO channel_messages (channel_id, local_id, from_id, message, file_id)
+			 SELECT 9, i, 2, 'www.example.org', 7 + (i %% 2) FROM n`, hidden),
+			fmt.Sprintf(`INSERT INTO channel_participants (channel_id, user_id, role, join_pts, available_min_id)
+			 VALUES (9, 1, 0, 1, %d)`, hidden),
+			fmt.Sprintf(`INSERT INTO channel_messages (channel_id, local_id, from_id, message)
+			 VALUES (9, %d, 2, 'hello'), (9, %d, 2, 'hello'), (9, %d, 2, 'hello')`, hidden+1, hidden+2, hidden+3),
+		} {
+			if _, err := db.ExecContext(ctx, seed); err != nil {
+				t.Fatalf("seed: %v", err)
+			}
+		}
+		values := map[string]any{
+			"owner_id": int64(1), "query": "zzz", "tags": "[1,2,3,4,5,7,8]", "want_photo": int64(1), "want_video": int64(1),
+			"has_cursor": int64(0), "tie_lo": int64(math.MaxInt64), "tie_hi": int64(math.MaxInt64),
+			"offset_peer_type": int64(0), "offset_peer_id": int64(0), "offset_id": int64(0), "lim": int64(20),
+		}
+		out := map[string]int{}
+		for name, query := range map[string]string{
+			"document": searchGlobalDocumentsSQL, "photo_video": searchGlobalPhotoVideosSQL,
+			"gif": searchGlobalGifsSQL, "voice": searchGlobalVoicesSQL, "music": searchGlobalMusicSQL,
+			"link": searchGlobalLinksSQL, "absent word": searchGlobalMediaTextSQL,
+		} {
+			rows, used := pairingSteps(t, db, query, values)
+			if rows != 0 {
+				t.Fatalf("%s with %d hidden posts returns %d rows, want none", name, hidden, rows)
+			}
+			out[name] = used
+		}
+		return out
+	}
+
+	few, many := steps(300), steps(1500)
+	t.Logf("VM steps with 300 and 1,500 hidden posts: %v and %v", few, many)
+	for name, used := range many {
+		if used > few[name]+200 {
+			t.Errorf("%s takes %d VM steps past 300 hidden posts and %d past 1,500", name, few[name], used)
+		}
 	}
 }

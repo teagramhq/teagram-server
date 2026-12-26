@@ -83,6 +83,30 @@ WITH lifetimes (ttl_period, live_after) AS (
     FROM channel_participants AS member
     JOIN users AS viewer ON viewer.id = member.user_id AND viewer.deleted_at IS NULL
     JOIN channels AS channel ON channel.id = member.channel_id AND channel.deleted_at IS NULL
+    CROSS JOIN LATERAL (
+        SELECT CASE
+            WHEN member.available_min_id = 0 THEN '-infinity'::timestamptz
+            ELSE coalesce((
+                SELECT min(oldest.date)
+                FROM (
+                    SELECT above.date
+                    FROM channel_messages AS above
+                    WHERE above.channel_id = member.channel_id
+                      AND above.local_id > member.available_min_id
+                      AND above.local_id <= member.available_min_id + 128
+                      AND above.local_id > 0
+                    OFFSET 0
+                ) AS oldest
+            ), (
+                SELECT CASE
+                    WHEN state.next_local_id > member.available_min_id + 129 THEN '-infinity'::timestamptz
+                    ELSE 'infinity'::timestamptz
+                END
+                FROM channel_state AS state
+                WHERE state.channel_id = member.channel_id
+            ))
+        END AS since
+    ) AS visible
     CROSS JOIN lifetimes AS lifetime
     CROSS JOIN LATERAL (
         SELECT cm.date, cm.local_id
@@ -93,14 +117,7 @@ WITH lifetimes (ttl_period, live_after) AS (
           AND (cm.media_kinds & 2) <> 0
           AND cm.ttl_period = lifetime.ttl_period
           AND cm.local_id > member.available_min_id
-          AND cm.date >= greatest(lifetime.live_after, coalesce((
-              SELECT below.date - interval '1 hour'
-              FROM channel_messages AS below
-              WHERE below.channel_id = member.channel_id
-                AND below.local_id <= member.available_min_id
-              ORDER BY below.local_id DESC
-              LIMIT 1
-          ), '-infinity'::timestamptz))
+          AND cm.date >= greatest(lifetime.live_after, visible.since)
           AND (cm.expires_at IS NULL OR cm.expires_at > statement_timestamp())
           AND cm.date <= $3::timestamptz
           AND ($4::bool = false
@@ -161,9 +178,15 @@ type SearchGlobalDocumentsRow struct {
 // expiry, and they have neither a file nor a text to find.
 //
 // tie_hi is an index bound, not only a tie break: without a cursor the caller
-// passes a date past every row. A channel range also stops an hour before the
-// newest post under the caller's history floor, so hidden history is never
-// walked; the hour covers a post dated by a transaction that waited for its id.
+// passes a date past every row. A channel range of a member whose history starts
+// late also stops at the oldest of the 128 post ids after their floor, so hidden
+// history is not walked. A post's date is when its transaction began, so dates
+// run slightly out of id order: only a transaction that waited for the channel
+// behind 128 others could be older than those, and only hidden posts sent while
+// the first visible ones were waiting are newer. The range of ids, not a LIMIT,
+// bounds that lookup under any plan. No path removes a live channel's rows, so
+// an empty range means no post above the floor; were there a gap, the date bound
+// is dropped rather than a post.
 func (q *Queries) SearchGlobalDocuments(ctx context.Context, arg SearchGlobalDocumentsParams) ([]SearchGlobalDocumentsRow, error) {
 	rows, err := q.db.Query(ctx, searchGlobalDocuments,
 		arg.Lim,
@@ -269,6 +292,30 @@ WITH lifetimes (ttl_period, live_after) AS (
     FROM channel_participants AS member
     JOIN users AS viewer ON viewer.id = member.user_id AND viewer.deleted_at IS NULL
     JOIN channels AS channel ON channel.id = member.channel_id AND channel.deleted_at IS NULL
+    CROSS JOIN LATERAL (
+        SELECT CASE
+            WHEN member.available_min_id = 0 THEN '-infinity'::timestamptz
+            ELSE coalesce((
+                SELECT min(oldest.date)
+                FROM (
+                    SELECT above.date
+                    FROM channel_messages AS above
+                    WHERE above.channel_id = member.channel_id
+                      AND above.local_id > member.available_min_id
+                      AND above.local_id <= member.available_min_id + 128
+                      AND above.local_id > 0
+                    OFFSET 0
+                ) AS oldest
+            ), (
+                SELECT CASE
+                    WHEN state.next_local_id > member.available_min_id + 129 THEN '-infinity'::timestamptz
+                    ELSE 'infinity'::timestamptz
+                END
+                FROM channel_state AS state
+                WHERE state.channel_id = member.channel_id
+            ))
+        END AS since
+    ) AS visible
     CROSS JOIN lifetimes AS lifetime
     CROSS JOIN LATERAL (
         SELECT cm.date, cm.local_id
@@ -279,14 +326,7 @@ WITH lifetimes (ttl_period, live_after) AS (
           AND (cm.media_kinds & 8) <> 0
           AND cm.ttl_period = lifetime.ttl_period
           AND cm.local_id > member.available_min_id
-          AND cm.date >= greatest(lifetime.live_after, coalesce((
-              SELECT below.date - interval '1 hour'
-              FROM channel_messages AS below
-              WHERE below.channel_id = member.channel_id
-                AND below.local_id <= member.available_min_id
-              ORDER BY below.local_id DESC
-              LIMIT 1
-          ), '-infinity'::timestamptz))
+          AND cm.date >= greatest(lifetime.live_after, visible.since)
           AND (cm.expires_at IS NULL OR cm.expires_at > statement_timestamp())
           AND cm.date <= $3::timestamptz
           AND ($4::bool = false
@@ -437,6 +477,30 @@ WITH lifetimes (ttl_period, live_after) AS (
     FROM channel_participants AS member
     JOIN users AS viewer ON viewer.id = member.user_id AND viewer.deleted_at IS NULL
     JOIN channels AS channel ON channel.id = member.channel_id AND channel.deleted_at IS NULL
+    CROSS JOIN LATERAL (
+        SELECT CASE
+            WHEN member.available_min_id = 0 THEN '-infinity'::timestamptz
+            ELSE coalesce((
+                SELECT min(oldest.date)
+                FROM (
+                    SELECT above.date
+                    FROM channel_messages AS above
+                    WHERE above.channel_id = member.channel_id
+                      AND above.local_id > member.available_min_id
+                      AND above.local_id <= member.available_min_id + 128
+                      AND above.local_id > 0
+                    OFFSET 0
+                ) AS oldest
+            ), (
+                SELECT CASE
+                    WHEN state.next_local_id > member.available_min_id + 129 THEN '-infinity'::timestamptz
+                    ELSE 'infinity'::timestamptz
+                END
+                FROM channel_state AS state
+                WHERE state.channel_id = member.channel_id
+            ))
+        END AS since
+    ) AS visible
     CROSS JOIN lifetimes AS lifetime
     CROSS JOIN LATERAL (
         SELECT cm.date, cm.local_id
@@ -447,14 +511,7 @@ WITH lifetimes (ttl_period, live_after) AS (
           AND cm.message ~* '(^|[^[:alnum:]_@])(([[:alpha:]][[:alnum:]+.-]*://|www[.])[^[:space:]]+|[[:alnum:]-]+[.][[:alpha:]]{2,}(:[0-9]{1,5})?(/[[:graph:]]*)?)' -- noqa: LT05
           AND cm.ttl_period = lifetime.ttl_period
           AND cm.local_id > member.available_min_id
-          AND cm.date >= greatest(lifetime.live_after, coalesce((
-              SELECT below.date - interval '1 hour'
-              FROM channel_messages AS below
-              WHERE below.channel_id = member.channel_id
-                AND below.local_id <= member.available_min_id
-              ORDER BY below.local_id DESC
-              LIMIT 1
-          ), '-infinity'::timestamptz))
+          AND cm.date >= greatest(lifetime.live_after, visible.since)
           AND (cm.expires_at IS NULL OR cm.expires_at > statement_timestamp())
           AND cm.date <= $3::timestamptz
           AND ($4::bool = false
@@ -523,6 +580,192 @@ func (q *Queries) SearchGlobalLinks(ctx context.Context, arg SearchGlobalLinksPa
 			&i.PeerType,
 			&i.PeerID,
 			&i.MsgID,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const searchGlobalMediaMessages = `-- name: SearchGlobalMediaMessages :many
+SELECT owner_id, local_id, peer_id, from_id, date, message, out, edit_date, deleted, random_id, peer_local_id, peer_type, fanout_id, action_type, action_user_id, file_id, reply_to_msg_id, fwd_from_id, fwd_date, fwd_channel_id, fwd_channel_post, message_tsv, reply_to_trusted, grouped_id, fwd_post_author, ttl_period, expires_at, entities, sticker_document_id, quote_text, quote_entities, quote_offset, media_kinds FROM messages AS m
+WHERE m.owner_id = $1::bigint
+  AND m.local_id = ANY($2::bigint[])
+  AND m.deleted = false
+  AND (m.expires_at IS NULL OR m.expires_at > statement_timestamp())
+  AND (m.peer_type <> 2 OR EXISTS (
+      SELECT 1 FROM chat_participants AS cp
+      WHERE cp.chat_id = m.peer_id AND cp.user_id = m.owner_id
+  ))
+  AND message_media_tags(m.media_kinds, m.message) && $3::int[]
+  AND ($4::text = ''
+       OR m.message_tsv @@ plainto_tsquery('simple', $4::text))
+`
+
+type SearchGlobalMediaMessagesParams struct {
+	OwnerID  int64
+	LocalIds []int64
+	Tags     []int32
+	Query    string
+}
+
+// SearchGlobalMediaMessages reads the bodies behind the owned keys of a media
+// page. Who may read them, and whether they still match, is settled again here:
+// an edit between the two reads can take away the link or a word.
+func (q *Queries) SearchGlobalMediaMessages(ctx context.Context, arg SearchGlobalMediaMessagesParams) ([]Message, error) {
+	rows, err := q.db.Query(ctx, searchGlobalMediaMessages,
+		arg.OwnerID,
+		arg.LocalIds,
+		arg.Tags,
+		arg.Query,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []Message
+	for rows.Next() {
+		var i Message
+		if err := rows.Scan(
+			&i.OwnerID,
+			&i.LocalID,
+			&i.PeerID,
+			&i.FromID,
+			&i.Date,
+			&i.Message,
+			&i.Out,
+			&i.EditDate,
+			&i.Deleted,
+			&i.RandomID,
+			&i.PeerLocalID,
+			&i.PeerType,
+			&i.FanoutID,
+			&i.ActionType,
+			&i.ActionUserID,
+			&i.FileID,
+			&i.ReplyToMsgID,
+			&i.FwdFromID,
+			&i.FwdDate,
+			&i.FwdChannelID,
+			&i.FwdChannelPost,
+			&i.MessageTsv,
+			&i.ReplyToTrusted,
+			&i.GroupedID,
+			&i.FwdPostAuthor,
+			&i.TtlPeriod,
+			&i.ExpiresAt,
+			&i.Entities,
+			&i.StickerDocumentID,
+			&i.QuoteText,
+			&i.QuoteEntities,
+			&i.QuoteOffset,
+			&i.MediaKinds,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const searchGlobalMediaPosts = `-- name: SearchGlobalMediaPosts :many
+SELECT cm.channel_id, cm.local_id, cm.from_id, cm.date, cm.message, cm.edit_date, cm.deleted,
+       cm.random_id, cm.grouped_id, cm.file_id, cm.sticker_document_id, cm.reply_to_msg_id,
+       cm.action_type, cm.ttl_period,
+       cm.post_author, cm.entities, cm.quote_text, cm.quote_entities, cm.quote_offset
+FROM channel_messages AS cm
+JOIN channel_participants AS cp ON cp.channel_id = cm.channel_id AND cp.user_id = $1::bigint
+JOIN users AS viewer ON viewer.id = cp.user_id AND viewer.deleted_at IS NULL
+WHERE cm.channel_id = $2::bigint
+  AND cm.local_id = ANY($3::bigint[])
+  AND cm.deleted = false
+  AND cm.action_type = 0
+  AND (cm.expires_at IS NULL OR cm.expires_at > statement_timestamp())
+  AND cm.local_id > cp.available_min_id
+  AND (cp.banned_until IS NULL OR cp.banned_until <= now())
+  AND EXISTS (
+      SELECT 1 FROM channels AS c
+      WHERE c.id = cm.channel_id AND c.deleted_at IS NULL
+  )
+  AND message_media_tags(cm.media_kinds, cm.message) && $4::int[]
+  AND ($5::text = ''
+       OR cm.message_tsv @@ plainto_tsquery('simple', $5::text))
+`
+
+type SearchGlobalMediaPostsParams struct {
+	UserID    int64
+	ChannelID int64
+	LocalIds  []int64
+	Tags      []int32
+	Query     string
+}
+
+type SearchGlobalMediaPostsRow struct {
+	ChannelID         int64
+	LocalID           int64
+	FromID            int64
+	Date              pgtype.Timestamptz
+	Message           string
+	EditDate          pgtype.Timestamptz
+	Deleted           bool
+	RandomID          int64
+	GroupedID         *int64
+	FileID            *int64
+	StickerDocumentID *int64
+	ReplyToMsgID      *int32
+	ActionType        int16
+	TtlPeriod         int32
+	PostAuthor        *string
+	Entities          []byte
+	QuoteText         *string
+	QuoteEntities     []byte
+	QuoteOffset       *int32
+}
+
+// SearchGlobalMediaPosts is ChannelMessagesForMember for a media page: the same
+// gate, and the filter and the words checked again on the row it reads.
+func (q *Queries) SearchGlobalMediaPosts(ctx context.Context, arg SearchGlobalMediaPostsParams) ([]SearchGlobalMediaPostsRow, error) {
+	rows, err := q.db.Query(ctx, searchGlobalMediaPosts,
+		arg.UserID,
+		arg.ChannelID,
+		arg.LocalIds,
+		arg.Tags,
+		arg.Query,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []SearchGlobalMediaPostsRow
+	for rows.Next() {
+		var i SearchGlobalMediaPostsRow
+		if err := rows.Scan(
+			&i.ChannelID,
+			&i.LocalID,
+			&i.FromID,
+			&i.Date,
+			&i.Message,
+			&i.EditDate,
+			&i.Deleted,
+			&i.RandomID,
+			&i.GroupedID,
+			&i.FileID,
+			&i.StickerDocumentID,
+			&i.ReplyToMsgID,
+			&i.ActionType,
+			&i.TtlPeriod,
+			&i.PostAuthor,
+			&i.Entities,
+			&i.QuoteText,
+			&i.QuoteEntities,
+			&i.QuoteOffset,
 		); err != nil {
 			return nil, err
 		}
@@ -773,6 +1016,30 @@ WITH lifetimes (ttl_period, live_after) AS (
     FROM channel_participants AS member
     JOIN users AS viewer ON viewer.id = member.user_id AND viewer.deleted_at IS NULL
     JOIN channels AS channel ON channel.id = member.channel_id AND channel.deleted_at IS NULL
+    CROSS JOIN LATERAL (
+        SELECT CASE
+            WHEN member.available_min_id = 0 THEN '-infinity'::timestamptz
+            ELSE coalesce((
+                SELECT min(oldest.date)
+                FROM (
+                    SELECT above.date
+                    FROM channel_messages AS above
+                    WHERE above.channel_id = member.channel_id
+                      AND above.local_id > member.available_min_id
+                      AND above.local_id <= member.available_min_id + 128
+                      AND above.local_id > 0
+                    OFFSET 0
+                ) AS oldest
+            ), (
+                SELECT CASE
+                    WHEN state.next_local_id > member.available_min_id + 129 THEN '-infinity'::timestamptz
+                    ELSE 'infinity'::timestamptz
+                END
+                FROM channel_state AS state
+                WHERE state.channel_id = member.channel_id
+            ))
+        END AS since
+    ) AS visible
     CROSS JOIN lifetimes AS lifetime
     CROSS JOIN LATERAL (
         SELECT cm.date, cm.local_id
@@ -783,14 +1050,7 @@ WITH lifetimes (ttl_period, live_after) AS (
           AND (cm.media_kinds & 64) <> 0
           AND cm.ttl_period = lifetime.ttl_period
           AND cm.local_id > member.available_min_id
-          AND cm.date >= greatest(lifetime.live_after, coalesce((
-              SELECT below.date - interval '1 hour'
-              FROM channel_messages AS below
-              WHERE below.channel_id = member.channel_id
-                AND below.local_id <= member.available_min_id
-              ORDER BY below.local_id DESC
-              LIMIT 1
-          ), '-infinity'::timestamptz))
+          AND cm.date >= greatest(lifetime.live_after, visible.since)
           AND (cm.expires_at IS NULL OR cm.expires_at > statement_timestamp())
           AND cm.date <= $3::timestamptz
           AND ($4::bool = false
@@ -943,6 +1203,30 @@ WITH lifetimes (ttl_period, live_after) AS (
     FROM channel_participants AS member
     JOIN users AS viewer ON viewer.id = member.user_id AND viewer.deleted_at IS NULL
     JOIN channels AS channel ON channel.id = member.channel_id AND channel.deleted_at IS NULL
+    CROSS JOIN LATERAL (
+        SELECT CASE
+            WHEN member.available_min_id = 0 THEN '-infinity'::timestamptz
+            ELSE coalesce((
+                SELECT min(oldest.date)
+                FROM (
+                    SELECT above.date
+                    FROM channel_messages AS above
+                    WHERE above.channel_id = member.channel_id
+                      AND above.local_id > member.available_min_id
+                      AND above.local_id <= member.available_min_id + 128
+                      AND above.local_id > 0
+                    OFFSET 0
+                ) AS oldest
+            ), (
+                SELECT CASE
+                    WHEN state.next_local_id > member.available_min_id + 129 THEN '-infinity'::timestamptz
+                    ELSE 'infinity'::timestamptz
+                END
+                FROM channel_state AS state
+                WHERE state.channel_id = member.channel_id
+            ))
+        END AS since
+    ) AS visible
     CROSS JOIN lifetimes AS lifetime
     CROSS JOIN LATERAL (
         SELECT cm.date, cm.local_id
@@ -953,14 +1237,7 @@ WITH lifetimes (ttl_period, live_after) AS (
           AND (cm.media_kinds & 1) <> 0
           AND cm.ttl_period = lifetime.ttl_period
           AND cm.local_id > member.available_min_id
-          AND cm.date >= greatest(lifetime.live_after, coalesce((
-              SELECT below.date - interval '1 hour'
-              FROM channel_messages AS below
-              WHERE below.channel_id = member.channel_id
-                AND below.local_id <= member.available_min_id
-              ORDER BY below.local_id DESC
-              LIMIT 1
-          ), '-infinity'::timestamptz))
+          AND cm.date >= greatest(lifetime.live_after, visible.since)
           AND $3::bool
           AND (cm.expires_at IS NULL OR cm.expires_at > statement_timestamp())
           AND cm.date <= $4::timestamptz
@@ -1045,6 +1322,30 @@ WITH lifetimes (ttl_period, live_after) AS (
     FROM channel_participants AS member
     JOIN users AS viewer ON viewer.id = member.user_id AND viewer.deleted_at IS NULL
     JOIN channels AS channel ON channel.id = member.channel_id AND channel.deleted_at IS NULL
+    CROSS JOIN LATERAL (
+        SELECT CASE
+            WHEN member.available_min_id = 0 THEN '-infinity'::timestamptz
+            ELSE coalesce((
+                SELECT min(oldest.date)
+                FROM (
+                    SELECT above.date
+                    FROM channel_messages AS above
+                    WHERE above.channel_id = member.channel_id
+                      AND above.local_id > member.available_min_id
+                      AND above.local_id <= member.available_min_id + 128
+                      AND above.local_id > 0
+                    OFFSET 0
+                ) AS oldest
+            ), (
+                SELECT CASE
+                    WHEN state.next_local_id > member.available_min_id + 129 THEN '-infinity'::timestamptz
+                    ELSE 'infinity'::timestamptz
+                END
+                FROM channel_state AS state
+                WHERE state.channel_id = member.channel_id
+            ))
+        END AS since
+    ) AS visible
     CROSS JOIN lifetimes AS lifetime
     CROSS JOIN LATERAL (
         SELECT cm.date, cm.local_id
@@ -1055,14 +1356,7 @@ WITH lifetimes (ttl_period, live_after) AS (
           AND (cm.media_kinds & 4) <> 0
           AND cm.ttl_period = lifetime.ttl_period
           AND cm.local_id > member.available_min_id
-          AND cm.date >= greatest(lifetime.live_after, coalesce((
-              SELECT below.date - interval '1 hour'
-              FROM channel_messages AS below
-              WHERE below.channel_id = member.channel_id
-                AND below.local_id <= member.available_min_id
-              ORDER BY below.local_id DESC
-              LIMIT 1
-          ), '-infinity'::timestamptz))
+          AND cm.date >= greatest(lifetime.live_after, visible.since)
           AND $10::bool
           AND ($3::bool = false OR (cm.media_kinds & 1) = 0)
           AND (cm.expires_at IS NULL OR cm.expires_at > statement_timestamp())
@@ -1225,6 +1519,30 @@ WITH lifetimes (ttl_period, live_after) AS (
     FROM channel_participants AS member
     JOIN users AS viewer ON viewer.id = member.user_id AND viewer.deleted_at IS NULL
     JOIN channels AS channel ON channel.id = member.channel_id AND channel.deleted_at IS NULL
+    CROSS JOIN LATERAL (
+        SELECT CASE
+            WHEN member.available_min_id = 0 THEN '-infinity'::timestamptz
+            ELSE coalesce((
+                SELECT min(oldest.date)
+                FROM (
+                    SELECT above.date
+                    FROM channel_messages AS above
+                    WHERE above.channel_id = member.channel_id
+                      AND above.local_id > member.available_min_id
+                      AND above.local_id <= member.available_min_id + 128
+                      AND above.local_id > 0
+                    OFFSET 0
+                ) AS oldest
+            ), (
+                SELECT CASE
+                    WHEN state.next_local_id > member.available_min_id + 129 THEN '-infinity'::timestamptz
+                    ELSE 'infinity'::timestamptz
+                END
+                FROM channel_state AS state
+                WHERE state.channel_id = member.channel_id
+            ))
+        END AS since
+    ) AS visible
     CROSS JOIN lifetimes AS lifetime
     CROSS JOIN LATERAL (
         SELECT cm.date, cm.local_id
@@ -1235,14 +1553,7 @@ WITH lifetimes (ttl_period, live_after) AS (
           AND (cm.media_kinds & 48) <> 0
           AND cm.ttl_period = lifetime.ttl_period
           AND cm.local_id > member.available_min_id
-          AND cm.date >= greatest(lifetime.live_after, coalesce((
-              SELECT below.date - interval '1 hour'
-              FROM channel_messages AS below
-              WHERE below.channel_id = member.channel_id
-                AND below.local_id <= member.available_min_id
-              ORDER BY below.local_id DESC
-              LIMIT 1
-          ), '-infinity'::timestamptz))
+          AND cm.date >= greatest(lifetime.live_after, visible.since)
           AND (cm.expires_at IS NULL OR cm.expires_at > statement_timestamp())
           AND cm.date <= $3::timestamptz
           AND ($4::bool = false

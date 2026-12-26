@@ -596,9 +596,9 @@ func TestSearchGlobalMediaHonoursALateHistoryStart(t *testing.T) {
 	}
 }
 
-// Whatever post the history starts after, a text finds exactly the posts above
-// it, on every boundary of the blocks the floor is expressed in.
-func TestSearchGlobalMediaTextSplitsHistoryExactlyAtTheFloor(t *testing.T) {
+// Whatever post the history starts after, a tab finds exactly the posts above
+// it, with and without a text.
+func TestSearchGlobalMediaSplitsHistoryExactlyAtTheFloor(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 	w := newMediaWorld(t)
@@ -618,19 +618,74 @@ func TestSearchGlobalMediaTextSplitsHistoryExactlyAtTheFloor(t *testing.T) {
 			floor, w.channel.ID, w.caller.ID); err != nil {
 			t.Fatalf("set floor: %v", err)
 		}
-		hits := w.pages(t, store.MediaSearchFilterDocument, "marker", 3)
-		got := make([]int64, len(hits))
-		for i, hit := range hits {
-			got[i] = hitID(hit)
+		// Without a text the posts are found by date from the floor, over gaps in
+		// their ids too; with one, by the keys of the blocks above it.
+		for _, query := range []string{"", "marker"} {
+			hits := w.pages(t, store.MediaSearchFilterDocument, query, 3)
+			var got []int64
+			for _, hit := range hits {
+				if hit.PeerType == store.PeerTypeChannel && (query != "" || hitID(hit) >= ids[0]) {
+					got = append(got, hitID(hit))
+				}
+			}
+			slices.Sort(got)
+			above := slices.IndexFunc(ids, func(id int64) bool { return id > floor })
+			if above < 0 {
+				above = len(ids)
+			}
+			if want := ids[above:]; !slices.Equal(got, want) {
+				t.Fatalf("floor %d, query %q: posts %v, want %v", floor, query, got, want)
+			}
 		}
-		slices.Sort(got)
-		above := slices.IndexFunc(ids, func(id int64) bool { return id > floor })
-		if above < 0 {
-			above = len(ids)
-		}
-		want := ids[above:]
-		if !slices.Equal(got, want) {
-			t.Fatalf("floor %d: posts %v, want %v", floor, got, want)
-		}
+	}
+}
+
+// An edit that lands between the key read and the body read takes the row out:
+// the body is checked against the filter and the words again.
+func TestSearchGlobalMediaRechecksTheMatchWhenReadingBodies(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	for _, test := range []struct {
+		name   string
+		filter store.MediaSearchFilter
+		query  string
+		// like picks the matching messages the edit rewrites.
+		like string
+	}{
+		{name: "link removed", filter: store.MediaSearchFilterURL, like: "%example.org%"},
+		{name: "link removed with a text", filter: store.MediaSearchFilterURL, query: "see", like: "%example.org%"},
+		{name: "word removed", filter: store.MediaSearchFilterDocument, query: "doc", like: "doc item"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			w := newMediaWorld(t)
+			search := func() []store.GlobalSearchHit {
+				t.Helper()
+				hits, err := w.s.SearchGlobalMedia(ctx, w.caller.ID, test.filter, test.query, nil, 100)
+				if err != nil {
+					t.Fatalf("search: %v", err)
+				}
+				return hits
+			}
+			if got := len(search()); got != 3 {
+				t.Fatalf("before the edit: %d hits, want one in each chat", got)
+			}
+			var once sync.Once
+			store.SetSearchPageHook(w.s, func() {
+				once.Do(func() {
+					for _, edit := range []string{
+						`UPDATE messages SET message = 'changed' WHERE message LIKE $1`,
+						`UPDATE channel_messages SET message = 'changed' WHERE message LIKE $1`,
+					} {
+						if err := store.ExecStoreSQLForTest(ctx, w.s, edit, test.like); err != nil {
+							t.Errorf("edit: %v", err)
+						}
+					}
+				})
+			})
+			if hits := search(); len(hits) != 0 {
+				t.Fatalf("served %v after the edit", keysOf(hits))
+			}
+		})
 	}
 }

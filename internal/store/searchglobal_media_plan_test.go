@@ -44,6 +44,7 @@ type mediaPlanNode struct {
 	NodeType     string          `json:"Node Type"`
 	RelationName string          `json:"Relation Name"`
 	IndexName    string          `json:"Index Name"`
+	Alias        string          `json:"Alias"`
 	Rows         float64         `json:"Actual Rows"`
 	Loops        float64         `json:"Actual Loops"`
 	Filtered     float64         `json:"Rows Removed by Filter"`
@@ -56,9 +57,14 @@ type mediaPlanNode struct {
 // messageAccess sums what a plan read from the two message tables, and lists
 // how it read them.
 func (n mediaPlanNode) messageAccess(rows *float64, access *[]string) {
-	// The history floor lookup is a one-row primary-key probe per channel.
+	// The history floor lookup (alias above) is bounded on its own: it reads at
+	// most 128 ids, however the planner reads them.
 	if n.RelationName == "messages" || n.RelationName == "channel_messages" {
-		if !strings.HasSuffix(n.IndexName, "_pkey") {
+		if strings.HasPrefix(n.Alias, "above") {
+			if read := n.Rows + n.Filtered + n.Rechecked; read > 128 {
+				*rows += read * n.Loops
+			}
+		} else if !strings.HasSuffix(n.IndexName, "_pkey") {
 			*rows += (n.Rows + n.Filtered + n.Rechecked) * n.Loops
 		}
 		if n.Loops > 0 {
@@ -138,7 +144,7 @@ func assertSQLiteSearchGlobalMediaTextPlan(t *testing.T, ctx context.Context, s 
 	plan := strings.Join(details, "\n")
 	for _, access := range []string{
 		"SEARCH p USING PRIMARY KEY (owner_id=? AND tag=? AND lexeme=? AND scope=? AND ttl_period=? AND date>? AND date<?)",
-		"SEARCH p USING PRIMARY KEY (channel_id=? AND tag=? AND lexeme=? AND ttl_period=? AND date>? AND date<?)",
+		"SEARCH p USING PRIMARY KEY (channel_id=? AND tag=? AND lexeme=? AND ttl_period=? AND local_id>?)",
 		"SEARCH m USING INDEX sqlite_autoindex_messages_1 (owner_id=? AND local_id=?)",
 		"SEARCH cm USING INDEX sqlite_autoindex_channel_messages_1 (channel_id=? AND local_id=?)",
 	} {
@@ -282,35 +288,7 @@ func TestSearchGlobalMediaPlansReadOnlyThePage(t *testing.T) {
 	paged := base
 	paged.HasCursor, paged.TieLo, paged.TieHi, paged.OffsetPeerType = true, deep, deep, 1
 
-	queries := map[string]func(*db.Queries, db.SearchGlobalDocumentsParams) error{
-		"document": func(q *db.Queries, p db.SearchGlobalDocumentsParams) error {
-			_, err := q.SearchGlobalDocuments(ctx, p)
-			return err
-		},
-		"photo_video": func(q *db.Queries, p db.SearchGlobalDocumentsParams) error {
-			_, err := q.SearchGlobalPhotoVideos(ctx, db.SearchGlobalPhotoVideosParams{
-				OwnerID: p.OwnerID, TieLo: p.TieLo, TieHi: p.TieHi, Lim: p.Lim, HasCursor: p.HasCursor,
-				OffsetPeerType: p.OffsetPeerType, WantPhoto: true, WantVideo: true,
-			})
-			return err
-		},
-		"gif": func(q *db.Queries, p db.SearchGlobalDocumentsParams) error {
-			_, err := q.SearchGlobalGifs(ctx, db.SearchGlobalGifsParams(p))
-			return err
-		},
-		"voice": func(q *db.Queries, p db.SearchGlobalDocumentsParams) error {
-			_, err := q.SearchGlobalVoices(ctx, db.SearchGlobalVoicesParams(p))
-			return err
-		},
-		"music": func(q *db.Queries, p db.SearchGlobalDocumentsParams) error {
-			_, err := q.SearchGlobalMusic(ctx, db.SearchGlobalMusicParams(p))
-			return err
-		},
-		"link": func(q *db.Queries, p db.SearchGlobalDocumentsParams) error {
-			_, err := q.SearchGlobalLinks(ctx, db.SearchGlobalLinksParams(p))
-			return err
-		},
-	}
+	queries := mediaPageQueries(ctx)
 	// Rows of the two message tables a page may read. A filter without a live
 	// match reads none, however many expired rows of its kind are waiting for
 	// the sweeper. Each source that has matches reads at most its limit, and the
@@ -360,7 +338,7 @@ func TestSearchGlobalMediaPlansReadOnlyThePage(t *testing.T) {
 				t.Fatalf("decode %s generic plan: %v", name, err)
 			}
 			for _, node := range genericPlans[0].Plan.messageScans() {
-				if !strings.HasSuffix(node.IndexName, "_idx") && !strings.HasSuffix(node.IndexName, "_pkey") {
+				if node.NodeType != "Bitmap Heap Scan" && !strings.HasSuffix(node.IndexName, "_idx") && !strings.HasSuffix(node.IndexName, "_pkey") {
 					t.Errorf("%s generic plan: %s of %s without an index", name, node.NodeType, node.RelationName)
 				}
 			}
@@ -536,6 +514,148 @@ func assertMediaTextPlans(t *testing.T, ctx context.Context, conn *pgx.Conn, cal
 			}
 			if page == "first" && int(plans[0].Plan.Rows) != test.hits {
 				t.Errorf("text %q returned %.0f hits, want %d", test.word, plans[0].Plan.Rows, test.hits)
+			}
+		}
+	}
+}
+
+// mediaPageQueries is the page query of each filter without a text.
+func mediaPageQueries(ctx context.Context) map[string]func(*db.Queries, db.SearchGlobalDocumentsParams) error {
+	return map[string]func(*db.Queries, db.SearchGlobalDocumentsParams) error{
+		"document": func(q *db.Queries, p db.SearchGlobalDocumentsParams) error {
+			_, err := q.SearchGlobalDocuments(ctx, p)
+			return err
+		},
+		"photo_video": func(q *db.Queries, p db.SearchGlobalDocumentsParams) error {
+			_, err := q.SearchGlobalPhotoVideos(ctx, db.SearchGlobalPhotoVideosParams{
+				OwnerID: p.OwnerID, TieLo: p.TieLo, TieHi: p.TieHi, Lim: p.Lim, HasCursor: p.HasCursor,
+				OffsetPeerType: p.OffsetPeerType, WantPhoto: true, WantVideo: true,
+			})
+			return err
+		},
+		"gif": func(q *db.Queries, p db.SearchGlobalDocumentsParams) error {
+			_, err := q.SearchGlobalGifs(ctx, db.SearchGlobalGifsParams(p))
+			return err
+		},
+		"voice": func(q *db.Queries, p db.SearchGlobalDocumentsParams) error {
+			_, err := q.SearchGlobalVoices(ctx, db.SearchGlobalVoicesParams(p))
+			return err
+		},
+		"music": func(q *db.Queries, p db.SearchGlobalDocumentsParams) error {
+			_, err := q.SearchGlobalMusic(ctx, db.SearchGlobalMusicParams(p))
+			return err
+		},
+		"link": func(q *db.Queries, p db.SearchGlobalDocumentsParams) error {
+			_, err := q.SearchGlobalLinks(ctx, db.SearchGlobalLinksParams(p))
+			return err
+		},
+	}
+}
+
+// A member who joins right after a channel filled with files reads none of them:
+// no filter's cost grows with the hidden posts. SQLite's VM steps are counted
+// in the sqlite package; here it only has to seek the visible posts.
+func TestSearchGlobalMediaCostDoesNotGrowWithHiddenHistory(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	if os.Getenv("TG_DIALECT") == "sqlite" {
+		details := explainSQLiteQuery(t, ctx, open(t), "SearchGlobalDocuments", map[string]any{
+			"owner_id": int64(1), "has_cursor": false, "tie_lo": time.Unix(0, 0), "tie_hi": time.Now(),
+			"offset_peer_type": int16(0), "offset_peer_id": int64(0), "offset_id": int64(0), "lim": int32(20),
+		})
+		if plan := strings.Join(details, "\n"); !strings.Contains(plan, "USING COVERING INDEX channel_messages_local_date_idx (channel_id=? AND local_id>? AND local_id<?)") {
+			t.Errorf("the channel ranges do not start from the visible posts:\n%s", plan)
+		}
+		return
+	}
+
+	// cost seeds a channel with hidden posts that match every filter, then three
+	// visible posts that match none, and explains each filter's first page.
+	cost := func(hidden int, bitmaps bool) map[string]int {
+		dsn := pgtest.DSN(t)
+		s := openStore(t, dsn)
+		caller := mustUser(t, s, "+15551348401")
+		peer := mustUser(t, s, "+15551348402")
+		conn, err := pgx.Connect(ctx, dsn)
+		if err != nil {
+			t.Fatalf("connect: %v", err)
+		}
+		t.Cleanup(func() { _ = conn.Close(context.Background()) }) //nolint:errcheck // best-effort close
+		const channelID = 7999997
+		for _, seed := range []struct {
+			sql  string
+			args []any
+		}{
+			{sql: `ALTER TABLE channel_messages DISABLE TRIGGER channel_messages_summary_maintain`},
+			{sql: `INSERT INTO files (uploader_id, access_hash, size, mime_type, file_name, stored, media_kind, width, height, subtype_rights)
+			       VALUES ($1, 1, 1, 'image/jpeg', 'photo.jpg', true, 'photo', 16, 16, ARRAY['send_photos']),
+			              ($1, 2, 1, 'video/mp4', 'all.mp4', true, 'document', NULL, NULL,
+			               ARRAY['send_videos', 'send_gifs', 'send_voices', 'send_audios'])`, args: []any{peer.ID}},
+			{sql: `INSERT INTO channels (id, title, creator_id) VALUES ($1, 'Hidden', $2)`, args: []any{channelID, peer.ID}},
+			{sql: `INSERT INTO channel_state (channel_id, next_local_id) VALUES ($1, $2)`, args: []any{channelID, hidden + 4}},
+			{sql: `INSERT INTO channel_messages (channel_id, local_id, from_id, message, file_id)
+			       SELECT $1, n, $2, 'see www.example.org',
+			              (SELECT id FROM files WHERE file_name = CASE WHEN n % 2 = 0 THEN 'photo.jpg' ELSE 'all.mp4' END)
+			       FROM generate_series(1, $3::int) AS n`, args: []any{channelID, peer.ID, hidden}},
+			{sql: `INSERT INTO channel_participants (channel_id, user_id, available_min_id) VALUES ($1, $2, $3)`,
+				args: []any{channelID, caller.ID, hidden}},
+			{sql: `INSERT INTO channel_messages (channel_id, local_id, from_id, message)
+			       SELECT $1, $3::int + n, $2, 'hello' FROM generate_series(1, 3) AS n`, args: []any{channelID, peer.ID, hidden}},
+			{sql: `ANALYZE`},
+		} {
+			if _, err := conn.Exec(ctx, seed.sql, seed.args...); err != nil {
+				t.Fatalf("seed %q: %v", seed.sql, err)
+			}
+		}
+		if bitmaps {
+			if _, err := conn.Exec(ctx, `SET enable_indexscan = off; SET enable_indexonlyscan = off; SET enable_seqscan = off`); err != nil {
+				t.Fatalf("leave only bitmap scans: %v", err)
+			}
+		}
+		end := pgtype.Timestamptz{Time: time.Date(9999, 1, 1, 0, 0, 0, 0, time.UTC), Valid: true}
+		blocks := map[string]int{}
+		for name, query := range mediaPageQueries(ctx) {
+			capture := &statementCapture{}
+			params := db.SearchGlobalDocumentsParams{OwnerID: caller.ID, TieLo: end, TieHi: end, Lim: 20}
+			if err := query(db.New(capture), params); !errors.Is(err, errStatementCaptured) {
+				t.Fatalf("capture %s: %v", name, err)
+			}
+			var raw []byte
+			if err := conn.QueryRow(ctx, "EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) "+capture.sql, capture.args...).Scan(&raw); err != nil {
+				t.Fatalf("explain %s: %v", name, err)
+			}
+			var plans []struct {
+				Plan mediaPlanNode `json:"Plan"`
+			}
+			if err := json.Unmarshal(raw, &plans); err != nil || len(plans) != 1 {
+				t.Fatalf("decode %s plan: %v", name, err)
+			}
+			// Posts the media ranges read, the floor lookup aside.
+			var rows float64
+			var access []string
+			for _, node := range plans[0].Plan.messageScans() {
+				if node.RelationName == "channel_messages" {
+					node.messageAccess(&rows, &access)
+				}
+			}
+			// At most the three visible posts for each lifetime range and kind: on a
+			// channel this small the planner may walk them by date instead.
+			if rows > 8 || plans[0].Plan.Rows != 0 {
+				t.Errorf("%s with %d hidden posts: read %.0f posts, returned %.0f, want only the visible ones and none\n%s",
+					name, hidden, rows, plans[0].Plan.Rows, strings.Join(access, "\n"))
+			}
+			blocks[name] = plans[0].Plan.Hit + plans[0].Plan.Read
+		}
+		return blocks
+	}
+
+	for _, bitmaps := range []bool{false, true} {
+		few, many := cost(500, bitmaps), cost(8000, bitmaps)
+		t.Logf("shared blocks with 500 and 8,000 hidden posts, bitmap scans %t: %v and %v", bitmaps, few, many)
+		for name, blocks := range many {
+			if blocks > few[name]+16 {
+				t.Errorf("%s reads %d shared blocks past 500 hidden posts and %d past 8,000 (bitmap scans %t)",
+					name, few[name], blocks, bitmaps)
 			}
 		}
 	}

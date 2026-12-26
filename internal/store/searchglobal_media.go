@@ -31,7 +31,8 @@ func (s *Store) SearchGlobalMedia(ctx context.Context, userID int64, filter Medi
 	default:
 		return nil, fmt.Errorf("unsupported global media search filter %d", filter)
 	}
-	return s.searchGlobalPages(ctx, userID, cursor, limit, true, func(bound *searchGlobalBound) ([]db.SearchGlobalPageRow, error) {
+	media := &mediaMatch{tags: mediaSearchTags(filter), query: query}
+	return s.searchGlobalPages(ctx, userID, cursor, limit, media, func(bound *searchGlobalBound) ([]db.SearchGlobalPageRow, error) {
 		return s.searchGlobalMediaKeys(ctx, userID, filter, query, bound, limit)
 	})
 }
@@ -43,6 +44,32 @@ func mediaSearchTags(filter MediaSearchFilter) []int32 {
 		return []int32{int32(MediaSearchFilterPhoto), int32(MediaSearchFilterVideo)}
 	}
 	return []int32{int32(filter)}
+}
+
+// mediaMatch is what a row of a media page must still be when its body is read.
+type mediaMatch struct {
+	tags  []int32
+	query string
+}
+
+// searchPostBodies reads the posts of one channel behind a page of keys through
+// the active-member and floor predicate, and for a media page only those that
+// still match.
+func (s *Store) searchPostBodies(ctx context.Context, channelID, userID int64, localIDs []int64, media *mediaMatch) (map[int64]ChannelMessage, error) {
+	if media == nil {
+		return s.ChannelMessagesForMember(ctx, channelID, userID, localIDs)
+	}
+	rows, err := s.q.SearchGlobalMediaPosts(ctx, db.SearchGlobalMediaPostsParams{
+		ChannelID: channelID, UserID: userID, LocalIds: localIDs, Tags: media.tags, Query: media.query,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("search global media posts: %w", err)
+	}
+	out := make(map[int64]ChannelMessage, len(rows))
+	for _, row := range rows {
+		out[row.LocalID] = channelMessageFromFields(channelMsgFields(row))
+	}
+	return out, nil
 }
 
 // searchGlobalMediaKeys reads one ordered page of media keys. Without a text

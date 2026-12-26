@@ -90,15 +90,8 @@ WITH query_terms AS (
       AND p.tag = anchor.tag
       AND p.lexeme = anchor.lexeme
       AND p.ttl_period = lifetime.ttl_period
-      AND p.date >= sqlite_greatest(lifetime.live_after, coalesce((
-          SELECT below.date - 3600000000
-          FROM channel_messages AS below
-          WHERE below.channel_id = anchor.channel_id
-            AND below.local_id <= anchor.available_min_id
-          ORDER BY below.local_id DESC
-          LIMIT 1
-      ), -9223372036854775808))
       AND p.local_id > anchor.available_min_id
+      AND p.date > lifetime.live_after
       AND p.date <= sqlc.arg(tie_hi)
       AND (sqlc.arg(has_cursor) = false
            OR p.date < sqlc.arg(tie_lo)
@@ -109,7 +102,7 @@ WITH query_terms AS (
           WHERE NOT EXISTS (
               SELECT 1 FROM _sqlite_channel_media_search_postings AS o
               WHERE o.channel_id = p.channel_id AND o.tag = p.tag AND o.lexeme = q.lexeme
-                AND o.ttl_period = p.ttl_period AND o.date = p.date AND o.local_id = p.local_id
+                AND o.ttl_period = p.ttl_period AND o.local_id = p.local_id
           )
       )
 ), posts AS (

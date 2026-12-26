@@ -684,6 +684,8 @@ type Querier interface {
 	SearchGlobalDocuments(ctx context.Context, arg db.SearchGlobalDocumentsParams) ([]db.SearchGlobalDocumentsRow, error)
 	SearchGlobalGifs(ctx context.Context, arg db.SearchGlobalGifsParams) ([]db.SearchGlobalGifsRow, error)
 	SearchGlobalLinks(ctx context.Context, arg db.SearchGlobalLinksParams) ([]db.SearchGlobalLinksRow, error)
+	SearchGlobalMediaMessages(ctx context.Context, arg db.SearchGlobalMediaMessagesParams) ([]db.Message, error)
+	SearchGlobalMediaPosts(ctx context.Context, arg db.SearchGlobalMediaPostsParams) ([]db.SearchGlobalMediaPostsRow, error)
 	SearchGlobalMediaText(ctx context.Context, arg db.SearchGlobalMediaTextParams) ([]db.SearchGlobalMediaTextRow, error)
 	SearchGlobalMusic(ctx context.Context, arg db.SearchGlobalMusicParams) ([]db.SearchGlobalMusicRow, error)
 	SearchGlobalPage(ctx context.Context, arg db.SearchGlobalPageParams) ([]db.SearchGlobalPageRow, error)

@@ -97,14 +97,24 @@ WITH lifetimes AS (
             AND (cm.media_kinds & 2) <> 0
             AND cm.ttl_period = lifetime.ttl_period
             AND cm.local_id > member.available_min_id
-            AND cm.date >= sqlite_greatest(lifetime.live_after, coalesce((
-                SELECT below.date - 3600000000
-                FROM channel_messages AS below
-                WHERE below.channel_id = member.channel_id
-                  AND below.local_id <= member.available_min_id
-                ORDER BY below.local_id DESC
-                LIMIT 1
-            ), -9223372036854775808))
+            AND cm.date >= sqlite_greatest(lifetime.live_after, CASE
+                WHEN member.available_min_id = 0 THEN -9223372036854775808
+                ELSE coalesce((
+                    SELECT min(above.date)
+                    FROM channel_messages AS above
+                    WHERE above.channel_id = member.channel_id
+                      AND above.local_id > member.available_min_id
+                      AND above.local_id <= member.available_min_id + 128
+                      AND above.local_id > 0
+                ), (
+                    SELECT CASE
+                        WHEN state.next_local_id > member.available_min_id + 129 THEN -9223372036854775808
+                        ELSE 9223372036854775807
+                    END
+                    FROM channel_state AS state
+                    WHERE state.channel_id = member.channel_id
+                ))
+            END)
             AND (cm.expires_at IS NULL OR cm.expires_at > sqlite_now_unix_micros())
             AND cm.date <= ?3
             AND (?4 = false
@@ -163,9 +173,15 @@ type SearchGlobalDocumentsRow struct {
 // expiry, and they have neither a file nor a text to find.
 //
 // tie_hi is an index bound, not only a tie break: without a cursor the caller
-// passes a date past every row. A channel range also stops an hour before the
-// newest post under the caller's history floor, so hidden history is never
-// walked; the hour covers a post dated by a transaction that waited for its id.
+// passes a date past every row. A channel range of a member whose history starts
+// late also stops at the oldest of the 128 post ids after their floor, so hidden
+// history is not walked. A post's date is when its transaction began, so dates
+// run slightly out of id order: only a transaction that waited for the channel
+// behind 128 others could be older than those, and only hidden posts sent while
+// the first visible ones were waiting are newer. The range of ids, not a LIMIT,
+// bounds that lookup under any plan. No path removes a live channel's rows, so
+// an empty range means no post above the floor; were there a gap, the date bound
+// is dropped rather than a post.
 func (q *Queries) SearchGlobalDocuments(ctx context.Context, arg SearchGlobalDocumentsParams) ([]SearchGlobalDocumentsRow, error) {
 	rows, err := q.db.QueryContext(ctx, searchGlobalDocuments,
 		arg.Lim,
@@ -286,14 +302,24 @@ WITH lifetimes AS (
             AND (cm.media_kinds & 8) <> 0
             AND cm.ttl_period = lifetime.ttl_period
             AND cm.local_id > member.available_min_id
-            AND cm.date >= sqlite_greatest(lifetime.live_after, coalesce((
-                SELECT below.date - 3600000000
-                FROM channel_messages AS below
-                WHERE below.channel_id = member.channel_id
-                  AND below.local_id <= member.available_min_id
-                ORDER BY below.local_id DESC
-                LIMIT 1
-            ), -9223372036854775808))
+            AND cm.date >= sqlite_greatest(lifetime.live_after, CASE
+                WHEN member.available_min_id = 0 THEN -9223372036854775808
+                ELSE coalesce((
+                    SELECT min(above.date)
+                    FROM channel_messages AS above
+                    WHERE above.channel_id = member.channel_id
+                      AND above.local_id > member.available_min_id
+                      AND above.local_id <= member.available_min_id + 128
+                      AND above.local_id > 0
+                ), (
+                    SELECT CASE
+                        WHEN state.next_local_id > member.available_min_id + 129 THEN -9223372036854775808
+                        ELSE 9223372036854775807
+                    END
+                    FROM channel_state AS state
+                    WHERE state.channel_id = member.channel_id
+                ))
+            END)
             AND (cm.expires_at IS NULL OR cm.expires_at > sqlite_now_unix_micros())
             AND cm.date <= ?3
             AND (?4 = false
@@ -457,14 +483,24 @@ WITH lifetimes AS (
             AND sqlite_message_has_url(cm.message)
             AND cm.ttl_period = lifetime.ttl_period
             AND cm.local_id > member.available_min_id
-            AND cm.date >= sqlite_greatest(lifetime.live_after, coalesce((
-                SELECT below.date - 3600000000
-                FROM channel_messages AS below
-                WHERE below.channel_id = member.channel_id
-                  AND below.local_id <= member.available_min_id
-                ORDER BY below.local_id DESC
-                LIMIT 1
-            ), -9223372036854775808))
+            AND cm.date >= sqlite_greatest(lifetime.live_after, CASE
+                WHEN member.available_min_id = 0 THEN -9223372036854775808
+                ELSE coalesce((
+                    SELECT min(above.date)
+                    FROM channel_messages AS above
+                    WHERE above.channel_id = member.channel_id
+                      AND above.local_id > member.available_min_id
+                      AND above.local_id <= member.available_min_id + 128
+                      AND above.local_id > 0
+                ), (
+                    SELECT CASE
+                        WHEN state.next_local_id > member.available_min_id + 129 THEN -9223372036854775808
+                        ELSE 9223372036854775807
+                    END
+                    FROM channel_state AS state
+                    WHERE state.channel_id = member.channel_id
+                ))
+            END)
             AND (cm.expires_at IS NULL OR cm.expires_at > sqlite_now_unix_micros())
             AND cm.date <= ?3
             AND (?4 = false
@@ -531,6 +567,216 @@ func (q *Queries) SearchGlobalLinks(ctx context.Context, arg SearchGlobalLinksPa
 			&i.PeerType,
 			&i.PeerID,
 			&i.MsgID,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const searchGlobalMediaMessages = `-- name: SearchGlobalMediaMessages :many
+SELECT * FROM messages AS m
+WHERE m.owner_id = ?1
+  AND m.local_id IN (SELECT CAST(value AS INTEGER) FROM json_each(?2))
+  AND m.deleted = false
+  AND (m.expires_at IS NULL OR m.expires_at > sqlite_now_unix_micros())
+  AND (m.peer_type <> 2 OR EXISTS (
+      SELECT 1 FROM chat_participants AS cp
+      WHERE cp.chat_id = m.peer_id AND cp.user_id = m.owner_id
+  ))
+  AND EXISTS (
+      SELECT 1 FROM json_each(?3) AS wanted
+      WHERE CASE CAST(wanted.value AS INTEGER)
+          WHEN 3 THEN sqlite_message_has_url(m.message)
+          ELSE (m.media_kinds & CASE CAST(wanted.value AS INTEGER)
+              WHEN 1 THEN 2 WHEN 2 THEN 1 WHEN 4 THEN 4 WHEN 5 THEN 8 WHEN 7 THEN 48 WHEN 8 THEN 64
+          END) <> 0
+      END
+  )
+  AND NOT EXISTS (
+      SELECT 1 FROM json_each(sqlite_search_terms_json(?4)) AS word
+      WHERE word.value NOT IN (
+          SELECT have.value FROM json_each(sqlite_search_terms_json(m.message)) AS have
+      )
+  );
+`
+
+type SearchGlobalMediaMessagesParams struct {
+	OwnerID  int64
+	LocalIds []int64
+	Tags     []int32
+	Query    string
+}
+
+// SearchGlobalMediaMessages reads the bodies behind the owned keys of a media
+// page. Who may read them, and whether they still match, is settled again here:
+// an edit between the two reads can take away the link or a word.
+func (q *Queries) SearchGlobalMediaMessages(ctx context.Context, arg SearchGlobalMediaMessagesParams) ([]Message, error) {
+	rows, err := q.db.QueryContext(ctx, searchGlobalMediaMessages,
+		arg.OwnerID,
+		arg.LocalIds,
+		arg.Tags,
+		arg.Query,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []Message
+	for rows.Next() {
+		var i Message
+		if err := rows.Scan(
+			&i.OwnerID,
+			&i.LocalID,
+			&i.PeerID,
+			&i.FromID,
+			&i.Date,
+			&i.Message,
+			&i.Out,
+			&i.EditDate,
+			&i.Deleted,
+			&i.RandomID,
+			&i.PeerLocalID,
+			&i.PeerType,
+			&i.FanoutID,
+			&i.ActionType,
+			&i.ActionUserID,
+			&i.FileID,
+			&i.ReplyToMsgID,
+			&i.FwdFromID,
+			&i.FwdDate,
+			&i.FwdChannelID,
+			&i.FwdChannelPost,
+			&i.MessageTsv,
+			&i.ReplyToTrusted,
+			&i.GroupedID,
+			&i.FwdPostAuthor,
+			&i.TtlPeriod,
+			&i.ExpiresAt,
+			&i.Entities,
+			&i.StickerDocumentID,
+			&i.QuoteText,
+			&i.QuoteEntities,
+			&i.QuoteOffset,
+			&i.MediaKinds,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const searchGlobalMediaPosts = `-- name: SearchGlobalMediaPosts :many
+SELECT cm.channel_id, cm.local_id, cm.from_id, cm.date, cm.message, cm.edit_date, cm.deleted,
+       cm.random_id, cm.grouped_id, cm.file_id, cm.sticker_document_id, cm.reply_to_msg_id,
+       cm.action_type, cm.ttl_period,
+       cm.post_author, cm.entities, cm.quote_text, cm.quote_entities, cm.quote_offset
+FROM channel_messages AS cm
+JOIN channel_participants AS cp ON cp.channel_id = cm.channel_id AND cp.user_id = ?1
+JOIN users AS viewer ON viewer.id = cp.user_id AND viewer.deleted_at IS NULL
+WHERE cm.channel_id = ?2
+  AND cm.local_id IN (SELECT CAST(value AS INTEGER) FROM json_each(?3))
+  AND cm.deleted = false
+  AND cm.action_type = 0
+  AND (cm.expires_at IS NULL OR cm.expires_at > sqlite_now_unix_micros())
+  AND cm.local_id > cp.available_min_id
+  AND (cp.banned_until IS NULL OR cp.banned_until <= sqlite_now_unix_micros())
+  AND EXISTS (
+      SELECT 1 FROM channels AS c
+      WHERE c.id = cm.channel_id AND c.deleted_at IS NULL
+  )
+  AND EXISTS (
+      SELECT 1 FROM json_each(?4) AS wanted
+      WHERE CASE CAST(wanted.value AS INTEGER)
+          WHEN 3 THEN sqlite_message_has_url(cm.message)
+          ELSE (cm.media_kinds & CASE CAST(wanted.value AS INTEGER)
+              WHEN 1 THEN 2 WHEN 2 THEN 1 WHEN 4 THEN 4 WHEN 5 THEN 8 WHEN 7 THEN 48 WHEN 8 THEN 64
+          END) <> 0
+      END
+  )
+  AND NOT EXISTS (
+      SELECT 1 FROM json_each(sqlite_search_terms_json(?5)) AS word
+      WHERE word.value NOT IN (
+          SELECT have.value FROM json_each(sqlite_search_terms_json(cm.message)) AS have
+      )
+  );
+`
+
+type SearchGlobalMediaPostsParams struct {
+	UserID    int64
+	ChannelID int64
+	LocalIds  []int64
+	Tags      []int32
+	Query     string
+}
+
+type SearchGlobalMediaPostsRow struct {
+	ChannelID         int64
+	LocalID           int64
+	FromID            int64
+	Date              pgtype.Timestamptz
+	Message           string
+	EditDate          pgtype.Timestamptz
+	Deleted           bool
+	RandomID          int64
+	GroupedID         *int64
+	FileID            *int64
+	StickerDocumentID *int64
+	ReplyToMsgID      *int32
+	ActionType        int16
+	TtlPeriod         int32
+	PostAuthor        *string
+	Entities          []byte
+	QuoteText         *string
+	QuoteEntities     []byte
+	QuoteOffset       *int32
+}
+
+// SearchGlobalMediaPosts is ChannelMessagesForMember for a media page: the same
+// gate, and the filter and the words checked again on the row it reads.
+func (q *Queries) SearchGlobalMediaPosts(ctx context.Context, arg SearchGlobalMediaPostsParams) ([]SearchGlobalMediaPostsRow, error) {
+	rows, err := q.db.QueryContext(ctx, searchGlobalMediaPosts,
+		arg.UserID,
+		arg.ChannelID,
+		arg.LocalIds,
+		arg.Tags,
+		arg.Query,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []SearchGlobalMediaPostsRow
+	for rows.Next() {
+		var i SearchGlobalMediaPostsRow
+		if err := rows.Scan(
+			&i.ChannelID,
+			&i.LocalID,
+			&i.FromID,
+			&i.Date,
+			&i.Message,
+			&i.EditDate,
+			&i.Deleted,
+			&i.RandomID,
+			&i.GroupedID,
+			&i.FileID,
+			&i.StickerDocumentID,
+			&i.ReplyToMsgID,
+			&i.ActionType,
+			&i.TtlPeriod,
+			&i.PostAuthor,
+			&i.Entities,
+			&i.QuoteText,
+			&i.QuoteEntities,
+			&i.QuoteOffset,
 		); err != nil {
 			return nil, err
 		}
@@ -634,15 +880,8 @@ WITH query_terms AS (
       AND p.tag = anchor.tag
       AND p.lexeme = anchor.lexeme
       AND p.ttl_period = lifetime.ttl_period
-      AND p.date >= sqlite_greatest(lifetime.live_after, coalesce((
-          SELECT below.date - 3600000000
-          FROM channel_messages AS below
-          WHERE below.channel_id = anchor.channel_id
-            AND below.local_id <= anchor.available_min_id
-          ORDER BY below.local_id DESC
-          LIMIT 1
-      ), -9223372036854775808))
       AND p.local_id > anchor.available_min_id
+      AND p.date > lifetime.live_after
       AND p.date <= ?5
       AND (?6 = false
            OR p.date < ?7
@@ -653,7 +892,7 @@ WITH query_terms AS (
           WHERE NOT EXISTS (
               SELECT 1 FROM _sqlite_channel_media_search_postings AS o
               WHERE o.channel_id = p.channel_id AND o.tag = p.tag AND o.lexeme = q.lexeme
-                AND o.ttl_period = p.ttl_period AND o.date = p.date AND o.local_id = p.local_id
+                AND o.ttl_period = p.ttl_period AND o.local_id = p.local_id
           )
       )
 ), posts AS (
@@ -831,14 +1070,24 @@ WITH lifetimes AS (
             AND (cm.media_kinds & 64) <> 0
             AND cm.ttl_period = lifetime.ttl_period
             AND cm.local_id > member.available_min_id
-            AND cm.date >= sqlite_greatest(lifetime.live_after, coalesce((
-                SELECT below.date - 3600000000
-                FROM channel_messages AS below
-                WHERE below.channel_id = member.channel_id
-                  AND below.local_id <= member.available_min_id
-                ORDER BY below.local_id DESC
-                LIMIT 1
-            ), -9223372036854775808))
+            AND cm.date >= sqlite_greatest(lifetime.live_after, CASE
+                WHEN member.available_min_id = 0 THEN -9223372036854775808
+                ELSE coalesce((
+                    SELECT min(above.date)
+                    FROM channel_messages AS above
+                    WHERE above.channel_id = member.channel_id
+                      AND above.local_id > member.available_min_id
+                      AND above.local_id <= member.available_min_id + 128
+                      AND above.local_id > 0
+                ), (
+                    SELECT CASE
+                        WHEN state.next_local_id > member.available_min_id + 129 THEN -9223372036854775808
+                        ELSE 9223372036854775807
+                    END
+                    FROM channel_state AS state
+                    WHERE state.channel_id = member.channel_id
+                ))
+            END)
             AND (cm.expires_at IS NULL OR cm.expires_at > sqlite_now_unix_micros())
             AND cm.date <= ?3
             AND (?4 = false
@@ -1004,14 +1253,24 @@ WITH lifetimes AS (
             AND (cm.media_kinds & 1) <> 0
             AND cm.ttl_period = lifetime.ttl_period
             AND cm.local_id > member.available_min_id
-            AND cm.date >= sqlite_greatest(lifetime.live_after, coalesce((
-                SELECT below.date - 3600000000
-                FROM channel_messages AS below
-                WHERE below.channel_id = member.channel_id
-                  AND below.local_id <= member.available_min_id
-                ORDER BY below.local_id DESC
-                LIMIT 1
-            ), -9223372036854775808))
+            AND cm.date >= sqlite_greatest(lifetime.live_after, CASE
+                WHEN member.available_min_id = 0 THEN -9223372036854775808
+                ELSE coalesce((
+                    SELECT min(above.date)
+                    FROM channel_messages AS above
+                    WHERE above.channel_id = member.channel_id
+                      AND above.local_id > member.available_min_id
+                      AND above.local_id <= member.available_min_id + 128
+                      AND above.local_id > 0
+                ), (
+                    SELECT CASE
+                        WHEN state.next_local_id > member.available_min_id + 129 THEN -9223372036854775808
+                        ELSE 9223372036854775807
+                    END
+                    FROM channel_state AS state
+                    WHERE state.channel_id = member.channel_id
+                ))
+            END)
             AND ?3
             AND (cm.expires_at IS NULL OR cm.expires_at > sqlite_now_unix_micros())
             AND cm.date <= ?4
@@ -1109,14 +1368,24 @@ WITH lifetimes AS (
             AND (cm.media_kinds & 4) <> 0
             AND cm.ttl_period = lifetime.ttl_period
             AND cm.local_id > member.available_min_id
-            AND cm.date >= sqlite_greatest(lifetime.live_after, coalesce((
-                SELECT below.date - 3600000000
-                FROM channel_messages AS below
-                WHERE below.channel_id = member.channel_id
-                  AND below.local_id <= member.available_min_id
-                ORDER BY below.local_id DESC
-                LIMIT 1
-            ), -9223372036854775808))
+            AND cm.date >= sqlite_greatest(lifetime.live_after, CASE
+                WHEN member.available_min_id = 0 THEN -9223372036854775808
+                ELSE coalesce((
+                    SELECT min(above.date)
+                    FROM channel_messages AS above
+                    WHERE above.channel_id = member.channel_id
+                      AND above.local_id > member.available_min_id
+                      AND above.local_id <= member.available_min_id + 128
+                      AND above.local_id > 0
+                ), (
+                    SELECT CASE
+                        WHEN state.next_local_id > member.available_min_id + 129 THEN -9223372036854775808
+                        ELSE 9223372036854775807
+                    END
+                    FROM channel_state AS state
+                    WHERE state.channel_id = member.channel_id
+                ))
+            END)
             AND ?10
             AND (?3 = false OR (cm.media_kinds & 1) = 0)
             AND (cm.expires_at IS NULL OR cm.expires_at > sqlite_now_unix_micros())
@@ -1292,14 +1561,24 @@ WITH lifetimes AS (
             AND (cm.media_kinds & 48) <> 0
             AND cm.ttl_period = lifetime.ttl_period
             AND cm.local_id > member.available_min_id
-            AND cm.date >= sqlite_greatest(lifetime.live_after, coalesce((
-                SELECT below.date - 3600000000
-                FROM channel_messages AS below
-                WHERE below.channel_id = member.channel_id
-                  AND below.local_id <= member.available_min_id
-                ORDER BY below.local_id DESC
-                LIMIT 1
-            ), -9223372036854775808))
+            AND cm.date >= sqlite_greatest(lifetime.live_after, CASE
+                WHEN member.available_min_id = 0 THEN -9223372036854775808
+                ELSE coalesce((
+                    SELECT min(above.date)
+                    FROM channel_messages AS above
+                    WHERE above.channel_id = member.channel_id
+                      AND above.local_id > member.available_min_id
+                      AND above.local_id <= member.available_min_id + 128
+                      AND above.local_id > 0
+                ), (
+                    SELECT CASE
+                        WHEN state.next_local_id > member.available_min_id + 129 THEN -9223372036854775808
+                        ELSE 9223372036854775807
+                    END
+                    FROM channel_state AS state
+                    WHERE state.channel_id = member.channel_id
+                ))
+            END)
             AND (cm.expires_at IS NULL OR cm.expires_at > sqlite_now_unix_micros())
             AND cm.date <= ?3
             AND (?4 = false

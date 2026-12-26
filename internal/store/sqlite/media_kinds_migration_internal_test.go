@@ -2,6 +2,7 @@ package sqlite
 
 import (
 	"context"
+	"io/fs"
 	"path/filepath"
 	"testing"
 )
@@ -22,6 +23,9 @@ func TestMessageMediaKindsMigrationFillsOlderMessages(t *testing.T) {
 		 VALUES (7, 1, 1, 1, 'video/mp4', 'old.mp4', true, '["send_gifs","send_videos"]')`,
 		`INSERT INTO messages (owner_id, local_id, peer_id, peer_type, from_id, message, out, file_id)
 		 VALUES (1, 1, 2, 1, 1, 'old file', true, 7), (1, 2, 2, 1, 1, 'old text', true, 0)`,
+		`INSERT INTO channels (id, title, creator_id, megagroup) VALUES (9, 'Old', 1, false)`,
+		`INSERT INTO channel_state (channel_id, pts, next_local_id) VALUES (9, 1, 2)`,
+		`INSERT INTO channel_messages (channel_id, local_id, from_id, message, file_id) VALUES (9, 1, 1, 'old post', 7)`,
 	} {
 		if _, err := before.ExecContext(ctx, seed); err != nil {
 			t.Fatalf("seed before migration: %v", err)
@@ -45,12 +49,41 @@ func TestMessageMediaKindsMigrationFillsOlderMessages(t *testing.T) {
 	if file != int64(14) || text != nil {
 		t.Fatalf("media kinds = %v and %v, want 14 and NULL", file, text)
 	}
-	// Document, video and GIF, each under both words.
+	// Document, video and GIF, each under both words, for the one private copy.
 	var postings int
 	if err := db.QueryRowContext(ctx, `SELECT count(*) FROM _sqlite_media_search_postings`).Scan(&postings); err != nil {
 		t.Fatalf("count filled postings: %v", err)
 	}
 	if postings != 6 {
 		t.Fatalf("media postings = %d, want 6", postings)
+	}
+
+	// Running the fill again finds nothing to do: no row is written, so no
+	// trigger rebuilds a posting.
+	body, err := fs.ReadFile(embeddedMigrations, "migrations_sqlite/20261227000002_backfill_message_media_kinds.sql")
+	if err != nil {
+		t.Fatalf("read the fill: %v", err)
+	}
+	conn, err := db.writer.Conn(ctx)
+	if err != nil {
+		t.Fatalf("open writer connection: %v", err)
+	}
+	defer func() {
+		if err := conn.Close(); err != nil {
+			t.Errorf("close writer connection: %v", err)
+		}
+	}()
+	changes := func() (n int) {
+		if err := conn.QueryRowContext(ctx, `SELECT total_changes()`).Scan(&n); err != nil {
+			t.Fatalf("count changes: %v", err)
+		}
+		return n
+	}
+	before2 := changes()
+	if _, err := conn.ExecContext(ctx, string(body)); err != nil {
+		t.Fatalf("run the fill again: %v", err)
+	}
+	if got := changes() - before2; got != 0 {
+		t.Fatalf("the second fill changed %d rows, want 0", got)
 	}
 }

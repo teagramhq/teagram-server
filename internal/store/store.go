@@ -790,7 +790,7 @@ const schemaCheckQuery = `
 	       (SELECT count(*) = 2 FROM pg_catalog.pg_attribute
 	              WHERE attrelid IN (to_regclass('public.messages'), to_regclass('public.channel_messages'))
 	                AND attname = 'media_kinds' AND attnum > 0 AND NOT attisdropped),
-	       (SELECT count(*) = 23 FROM pg_catalog.pg_index
+	       (SELECT count(*) = 24 FROM pg_catalog.pg_index
 	              WHERE indisvalid AND indexrelid = ANY (ARRAY[
 	                  to_regclass('public.messages_private_document_idx'),
 	                  to_regclass('public.messages_group_document_idx'),
@@ -814,7 +814,8 @@ const schemaCheckQuery = `
 	                  to_regclass('public.messages_group_link_idx'),
 	                  to_regclass('public.channel_messages_link_idx'),
 	                  to_regclass('public.messages_media_text_idx'),
-	                  to_regclass('public.channel_messages_media_text_idx')
+	                  to_regclass('public.channel_messages_media_text_idx'),
+	                  to_regclass('public.channel_messages_local_date_idx')
 	              ]::regclass[]))`
 
 // checkSchema fails fast when the database has not been migrated to the current
