@@ -204,6 +204,38 @@ func TestEditChannelMessageIgnoresEntityOrder(t *testing.T) {
 	}
 }
 
+// Formatting saved at the size limit is read back, so the same edit sent again
+// changes nothing.
+func TestEditChannelMessageReadsBackFormattingAtSizeLimit(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	f := newChannelEditStore(t, false)
+	localID := f.post(t, f.creator.ID, "original", 1)
+
+	link := store.PollDescriptionEntity{Type: store.PollDescriptionEntityTextURL, Length: 4, Text: "a"}
+	encoded, err := store.EncodeMessageEntities([]store.PollDescriptionEntity{link})
+	if err != nil {
+		t.Fatalf("encode link: %v", err)
+	}
+	link.Text = strings.Repeat("a", 1<<20-len(encoded)+1)
+	entities := []store.PollDescriptionEntity{link}
+
+	if _, err = f.s.EditChannelMessage(ctx, f.channel.ID, f.creator.ID, localID, "link", entities, editLimits); err != nil {
+		t.Fatalf("edit: %v", err)
+	}
+	after, pts := f.read(t, localID)
+	if got := store.DecodeMessageEntities([]byte(after.Entities)); !slices.Equal(got, entities) {
+		t.Fatalf("stored row reads back %d entities, want the link", len(got))
+	}
+	_, err = f.s.EditChannelMessage(ctx, f.channel.ID, f.creator.ID, localID, "link", entities, editLimits)
+	if !errors.Is(err, store.ErrMessageNotModified) {
+		t.Fatalf("identical edit = %v, want ErrMessageNotModified", err)
+	}
+	if _, afterPts := f.read(t, localID); afterPts != pts {
+		t.Fatalf("identical edit moved pts to %d, want %d", afterPts, pts)
+	}
+}
+
 // A caption is refused under the right its stored media needs.
 func TestEditChannelMessageRefusesCaptionUnderMediaRestriction(t *testing.T) {
 	t.Parallel()

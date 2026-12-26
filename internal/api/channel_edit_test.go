@@ -591,8 +591,28 @@ func TestEditChannelPostRefusesEntityTextItCannotStore(t *testing.T) {
 		}
 	}
 
-	if _, err = f.edit(f.creator.ID, post.LocalID, "link", &tg.MessageEntityTextURL{Length: 4, URL: longest}); err != nil {
+	// At the limit itself the link is saved and read back, although PostgreSQL
+	// returns its JSONB with spaces added.
+	atLimit := &tg.MessageEntityTextURL{Length: 4, URL: longest}
+	updates, err := f.edit(f.creator.ID, post.LocalID, "link", atLimit)
+	if err != nil {
 		t.Fatalf("edit with formatting at the size limit: %v", err)
+	}
+	_, edited := editedChannelMessage(t, updates.Updates)
+	if len(edited.Entities) != 1 {
+		t.Fatalf("reply carries %d entities, want the link", len(edited.Entities))
+	}
+	if got, ok := edited.Entities[0].(*tg.MessageEntityTextURL); !ok || got.URL != longest {
+		t.Fatalf("reply entity is %T, want the saved link", edited.Entities[0])
+	}
+	if got := store.DecodeMessageEntities([]byte(f.stored(t, post.LocalID).Entities)); len(got) != 1 || got[0].Text != longest {
+		t.Fatalf("stored row reads back %d entities, want the link", len(got))
+	}
+	pts = f.state(t)
+	_, err = f.edit(f.creator.ID, post.LocalID, "link", atLimit)
+	rpcError(t, err, "MESSAGE_NOT_MODIFIED")
+	if got := f.state(t); got != pts {
+		t.Fatalf("identical retry moved pts to %d, want %d", got, pts)
 	}
 }
 
