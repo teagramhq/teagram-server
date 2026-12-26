@@ -14,6 +14,8 @@ type writeStarter interface {
 	// nil hook ends the watch. It reports whether it can. With beforeLastByte,
 	// each write is split and hook runs between the parts: a peer that is not
 	// reading stalls the first, and the message is not whole before the second.
+	// On a TCP socket hook also runs again after each wait for room for that
+	// last byte, so its last run is the one before the socket takes it.
 	watchWrites(hook func(), beforeLastByte bool) bool
 }
 
@@ -43,16 +45,19 @@ func (h *writeHook) write(conn net.Conn, p []byte) (int, error) {
 	if watch == nil {
 		return conn.Write(p)
 	}
+	if !watch.beforeLastByte || len(p) == 0 {
+		watch.hook()
+		return conn.Write(p)
+	}
 	head := 0
-	if watch.beforeLastByte && len(p) > 1 {
+	if len(p) > 1 {
 		n, err := conn.Write(p[:len(p)-1])
 		if err != nil {
 			return n, err
 		}
 		head = n
 	}
-	watch.hook()
-	n, err := conn.Write(p[head:])
+	n, err := writeLastByte(conn, p[head:], watch.hook)
 	return head + n, err
 }
 

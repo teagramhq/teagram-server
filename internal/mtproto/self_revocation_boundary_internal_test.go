@@ -1378,3 +1378,105 @@ func TestFrameReadWhileLogOutAnswerWriteStallsIsQueued(t *testing.T) {
 		t.Errorf("queued frame ran %d times, want 0", got)
 	}
 }
+
+// heldReturnConn delivers the last byte of the second split write, which ends
+// the logOut answer, and then holds that Write.
+type heldReturnConn struct {
+	net.Conn
+
+	single  atomic.Int32
+	release chan struct{}
+}
+
+func (c *heldReturnConn) Write(p []byte) (int, error) {
+	n, err := c.Conn.Write(p)
+	if len(p) == 1 && c.single.Add(1) == 2 {
+		<-c.release
+	}
+	return n, err
+}
+
+// The client can have the whole logOut answer, and send again, before the Write
+// of its last byte returns. That frame is not queued behind the answer.
+func TestFrameSentBeforeLogOutAnswerWriteReturnsIsNotQueued(t *testing.T) {
+	t.Parallel()
+	const logoutID, nextID, ackID = 1 << 32, 2 << 32, 3 << 32
+	key := ackTestKey()
+	store := &logoutReadAheadAckStore{key: key}
+	store.user.Store(7)
+	dispatcher := NewDispatcher()
+	dispatcher.HandleFunc(tg.AuthLogOutRequestTypeID, func(c *Conn, req *Request) error {
+		store.user.Store(0)
+		return c.SendResult(req, &tg.BoolTrue{})
+	})
+	dispatcher.Fallback(HandlerFunc(func(c *Conn, req *Request) error {
+		return c.SendErr(req, tgerr.New(401, "AUTH_KEY_UNREGISTERED"))
+	}))
+	server := New(exchange.PrivateKey{}, 2, store, UnpackInvoke(dispatcher), nil)
+
+	client, serverSide := net.Pipe()
+	t.Cleanup(func() {
+		if err := client.Close(); err != nil {
+			t.Errorf("close client: %v", err)
+		}
+	})
+	if err := client.SetDeadline(time.Now().Add(30 * time.Second)); err != nil {
+		t.Fatalf("set deadline: %v", err)
+	}
+	release := make(chan struct{})
+	served := make(chan error, 1)
+	go func() {
+		conn, err := server.detectCodec(&heldReturnConn{Conn: serverSide, release: release})
+		if err != nil {
+			served <- err
+			return
+		}
+		served <- server.serveConnModeWithDiagnostics(
+			t.Context(), t.Context(), conn, netip.Addr{}, nil, nil, true, server.handler, nil,
+		)
+	}()
+	send := func(msgID int64, body bin.Encoder) {
+		t.Helper()
+		if err := (codec.Intermediate{}).Write(client, &bin.Buffer{Buf: ackTestFrame(t, key, msgID, body)}); err != nil {
+			t.Fatalf("send %d: %v", msgID, err)
+		}
+	}
+	if _, err := client.Write(codec.IntermediateClientStart[:]); err != nil {
+		t.Fatalf("send codec tag: %v", err)
+	}
+	send(logoutID, &tg.AuthLogOutRequest{})
+	// new_session_created, then the whole answer.
+	for range 2 {
+		var b bin.Buffer
+		if err := (codec.Intermediate{}).Read(client, &b); err != nil {
+			t.Fatalf("read: %v", err)
+		}
+	}
+	send(nextID, &tg.HelpGetConfigRequest{})
+	// The reader takes this only once it has stamped the frame above.
+	send(ackID, &mt.MsgsAck{MsgIDs: []int64{1}})
+	close(release)
+
+	cipher := crypto.NewClientCipher(crypto.DefaultRand())
+	for {
+		var b bin.Buffer
+		if err := (codec.Intermediate{}).Read(client, &b); err != nil {
+			t.Fatalf("socket closed for a frame sent after the answer was received: %v", err)
+		}
+		message, err := cipher.DecryptFromBuffer(key, &b)
+		if err != nil {
+			t.Fatalf("decrypt server frame: %v", err)
+		}
+		var result proto.Result
+		if result.Decode(&bin.Buffer{Buf: message.Data()}) == nil && result.RequestMessageID == nextID {
+			break
+		}
+	}
+	if err := client.Close(); err != nil {
+		t.Errorf("close client: %v", err)
+	}
+	// The end of input can race the request's cleanup.
+	if err := <-served; err != nil {
+		t.Logf("serve after the input ended: %v", err)
+	}
+}
