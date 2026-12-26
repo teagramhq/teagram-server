@@ -12151,6 +12151,116 @@ func (q *sqliteQuerier) SearchFilteredMessagesPageAround(ctx context.Context, ar
 	return convertedResult, nil
 }
 
+func (q *sqliteQuerier) SearchGlobalDocuments(ctx context.Context, arg db.SearchGlobalDocumentsParams) ([]db.SearchGlobalDocumentsRow, error) {
+	sqliteArg0, err := sqliteConvert[dbsqlite.SearchGlobalDocumentsParams](arg)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []db.SearchGlobalDocumentsRow
+		return zero, err
+	}
+	sqliteResult, err := q.queries.SearchGlobalDocuments(ctx, sqliteArg0)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []db.SearchGlobalDocumentsRow
+		return zero, err
+	}
+	convertedResult, err := sqliteConvert[[]db.SearchGlobalDocumentsRow](sqliteResult)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []db.SearchGlobalDocumentsRow
+		return zero, err
+	}
+	return convertedResult, nil
+}
+
+func (q *sqliteQuerier) SearchGlobalGifs(ctx context.Context, arg db.SearchGlobalGifsParams) ([]db.SearchGlobalGifsRow, error) {
+	sqliteArg0, err := sqliteConvert[dbsqlite.SearchGlobalGifsParams](arg)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []db.SearchGlobalGifsRow
+		return zero, err
+	}
+	sqliteResult, err := q.queries.SearchGlobalGifs(ctx, sqliteArg0)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []db.SearchGlobalGifsRow
+		return zero, err
+	}
+	convertedResult, err := sqliteConvert[[]db.SearchGlobalGifsRow](sqliteResult)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []db.SearchGlobalGifsRow
+		return zero, err
+	}
+	return convertedResult, nil
+}
+
+func (q *sqliteQuerier) SearchGlobalLinks(ctx context.Context, arg db.SearchGlobalLinksParams) ([]db.SearchGlobalLinksRow, error) {
+	sqliteArg0, err := sqliteConvert[dbsqlite.SearchGlobalLinksParams](arg)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []db.SearchGlobalLinksRow
+		return zero, err
+	}
+	sqliteResult, err := q.queries.SearchGlobalLinks(ctx, sqliteArg0)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []db.SearchGlobalLinksRow
+		return zero, err
+	}
+	convertedResult, err := sqliteConvert[[]db.SearchGlobalLinksRow](sqliteResult)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []db.SearchGlobalLinksRow
+		return zero, err
+	}
+	return convertedResult, nil
+}
+
+func (q *sqliteQuerier) SearchGlobalMediaText(ctx context.Context, arg db.SearchGlobalMediaTextParams) ([]db.SearchGlobalMediaTextRow, error) {
+	sqliteArg0, err := sqliteConvert[dbsqlite.SearchGlobalMediaTextParams](arg)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []db.SearchGlobalMediaTextRow
+		return zero, err
+	}
+	sqliteResult, err := q.queries.SearchGlobalMediaText(ctx, sqliteArg0)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []db.SearchGlobalMediaTextRow
+		return zero, err
+	}
+	convertedResult, err := sqliteConvert[[]db.SearchGlobalMediaTextRow](sqliteResult)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []db.SearchGlobalMediaTextRow
+		return zero, err
+	}
+	return convertedResult, nil
+}
+
+func (q *sqliteQuerier) SearchGlobalMusic(ctx context.Context, arg db.SearchGlobalMusicParams) ([]db.SearchGlobalMusicRow, error) {
+	sqliteArg0, err := sqliteConvert[dbsqlite.SearchGlobalMusicParams](arg)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []db.SearchGlobalMusicRow
+		return zero, err
+	}
+	sqliteResult, err := q.queries.SearchGlobalMusic(ctx, sqliteArg0)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []db.SearchGlobalMusicRow
+		return zero, err
+	}
+	convertedResult, err := sqliteConvert[[]db.SearchGlobalMusicRow](sqliteResult)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []db.SearchGlobalMusicRow
+		return zero, err
+	}
+	return convertedResult, nil
+}
+
 func (q *sqliteQuerier) SearchGlobalPage(ctx context.Context, arg db.SearchGlobalPageParams) ([]db.SearchGlobalPageRow, error) {
 	sqliteArg0, err := sqliteConvert[dbsqlite.SearchGlobalPageParams](arg)
 	if err != nil {
@@ -12168,6 +12278,50 @@ func (q *sqliteQuerier) SearchGlobalPage(ctx context.Context, arg db.SearchGloba
 	if err != nil {
 		err = normalizeSQLiteQueryError(err)
 		var zero []db.SearchGlobalPageRow
+		return zero, err
+	}
+	return convertedResult, nil
+}
+
+func (q *sqliteQuerier) SearchGlobalPhotoVideos(ctx context.Context, arg db.SearchGlobalPhotoVideosParams) ([]db.SearchGlobalPhotoVideosRow, error) {
+	sqliteArg0, err := sqliteConvert[dbsqlite.SearchGlobalPhotoVideosParams](arg)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []db.SearchGlobalPhotoVideosRow
+		return zero, err
+	}
+	sqliteResult, err := q.queries.SearchGlobalPhotoVideos(ctx, sqliteArg0)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []db.SearchGlobalPhotoVideosRow
+		return zero, err
+	}
+	convertedResult, err := sqliteConvert[[]db.SearchGlobalPhotoVideosRow](sqliteResult)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []db.SearchGlobalPhotoVideosRow
+		return zero, err
+	}
+	return convertedResult, nil
+}
+
+func (q *sqliteQuerier) SearchGlobalVoices(ctx context.Context, arg db.SearchGlobalVoicesParams) ([]db.SearchGlobalVoicesRow, error) {
+	sqliteArg0, err := sqliteConvert[dbsqlite.SearchGlobalVoicesParams](arg)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []db.SearchGlobalVoicesRow
+		return zero, err
+	}
+	sqliteResult, err := q.queries.SearchGlobalVoices(ctx, sqliteArg0)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []db.SearchGlobalVoicesRow
+		return zero, err
+	}
+	convertedResult, err := sqliteConvert[[]db.SearchGlobalVoicesRow](sqliteResult)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []db.SearchGlobalVoicesRow
 		return zero, err
 	}
 	return convertedResult, nil

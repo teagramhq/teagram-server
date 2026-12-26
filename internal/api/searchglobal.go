@@ -11,10 +11,10 @@ import (
 	"github.com/teagramhq/teagram-server/internal/store"
 )
 
-// handleSearchGlobal serves messages.searchGlobal: keyword search across every
-// dialog the caller is in, user, chat and channel peers in one reply. Only
-// InputMessagesFilterEmpty is accepted, and an empty query is refused, the same
-// two rejections messages.search makes.
+// handleSearchGlobal serves messages.searchGlobal: search across every dialog
+// the caller is in, user, chat and channel peers in one reply. It accepts the
+// empty filter, which needs a text, and the media filters messages.search
+// accepts except polls, with or without a text.
 //
 // The result set is the union of two authorized sets and widens neither: owned
 // rows for user and chat peers, membership-gated shared rows for channel peers.
@@ -34,14 +34,19 @@ func (h *handlers) handleSearchGlobal(r *mtproto.Request) (bin.Encoder, error) {
 	if r.UserID == 0 {
 		return nil, errAuthKeyUnreg
 	}
-	if req.Q == "" {
+	var mediaFilter store.MediaSearchFilter
+	if _, ok := req.Filter.(*tg.InputMessagesFilterEmpty); !ok {
+		filter, supported := mediaSearchFilterFromTL(req.Filter)
+		if !supported || filter == store.MediaSearchFilterPoll {
+			return nil, errInputFilterInvalid
+		}
+		mediaFilter = filter
+	}
+	if req.Q == "" && mediaFilter == 0 {
 		return nil, errSearchQueryEmpty
 	}
 	if utf8.RuneCountInString(req.Q) > maxSearchQueryLen {
 		return nil, errMessageTooLong
-	}
-	if _, ok := req.Filter.(*tg.InputMessagesFilterEmpty); !ok {
-		return nil, errInputFilterInvalid
 	}
 	// Classifying the cursor's peer is the access_hash check and nothing else —
 	// pure derivation, no database access — so it belongs above the quota with
@@ -95,7 +100,12 @@ func (h *handlers) handleSearchGlobal(r *mtproto.Request) (bin.Encoder, error) {
 			MsgID:    int64(req.OffsetID),
 		}
 	}
-	hits, err := h.store.SearchGlobal(r.Ctx, r.UserID, req.Q, cursor, limit)
+	var hits []store.GlobalSearchHit
+	if mediaFilter != 0 {
+		hits, err = h.store.SearchGlobalMedia(r.Ctx, r.UserID, mediaFilter, req.Q, cursor, limit)
+	} else {
+		hits, err = h.store.SearchGlobal(r.Ctx, r.UserID, req.Q, cursor, limit)
+	}
 	if err != nil {
 		return nil, h.searchGlobalError(r.UserID, err)
 	}

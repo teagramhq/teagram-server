@@ -80,6 +80,7 @@ func (q *Queries) MessagesByOwnerLocalIDs(ctx context.Context, arg MessagesByOwn
 			&i.QuoteText,
 			&i.QuoteEntities,
 			&i.QuoteOffset,
+			&i.MediaKinds,
 		); err != nil {
 			return nil, err
 		}

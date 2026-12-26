@@ -1,0 +1,931 @@
+-- The searchGlobal media tabs: one page of hit keys for one filter, the union of
+-- what messages.search matches in each of the caller's chats. Rows come from
+-- three sources, each already filtered by a partial index on the message rows:
+-- private chats by date across the account; basic groups the caller is in now,
+-- per chat; channels the caller is an unbanned member of, per channel. So a page
+-- costs the page and the number of chats, not the messages that do not match.
+-- These queries take no text: SearchGlobalMediaText does.
+--
+-- Expired rows stay in the indexes until the sweeper deletes them, so no range
+-- may walk them. A message lives for one of four periods and its expires_at is
+-- date plus that period, so each source reads one range per lifetime, from the
+-- oldest date still alive. Only the set-TTL notices carry a period without an
+-- expiry, and they have neither a file nor a text to find.
+--
+-- tie_hi is an index bound, not only a tie break: without a cursor the caller
+-- passes a date past every row. A channel range also stops an hour before the
+-- newest post under the caller's history floor, so hidden history is never
+-- walked; the hour covers a post dated by a transaction that waited for its id.
+
+-- name: SearchGlobalDocuments :many
+WITH lifetimes (ttl_period, live_after) AS (
+    VALUES (0, '-infinity'::timestamptz),
+           (86400, statement_timestamp() - make_interval(secs => 86400)),
+           (604800, statement_timestamp() - make_interval(secs => 604800)),
+           (2592000, statement_timestamp() - make_interval(secs => 2592000))
+), private_hits AS (
+    SELECT hit.date AS date,
+           1::smallint AS peer_type,
+           hit.peer_id AS peer_id,
+           hit.local_id AS msg_id
+    FROM lifetimes AS lifetime
+    CROSS JOIN LATERAL (
+        SELECT m.date, m.peer_id, m.local_id
+        FROM messages AS m
+        WHERE m.owner_id = sqlc.arg(owner_id)::bigint
+          AND m.peer_type = 1
+          AND m.deleted = false
+          AND (m.media_kinds & 2) <> 0
+          AND m.ttl_period = lifetime.ttl_period
+          AND m.date > lifetime.live_after
+          AND (m.expires_at IS NULL OR m.expires_at > statement_timestamp())
+          AND m.date <= sqlc.arg(tie_hi)::timestamptz
+          AND (sqlc.arg(has_cursor)::bool = false
+               OR m.date < sqlc.arg(tie_lo)::timestamptz
+               OR (1::smallint, m.peer_id, m.local_id)
+                   < (sqlc.arg(offset_peer_type)::smallint, sqlc.arg(offset_peer_id)::bigint,
+                      sqlc.arg(offset_id)::bigint))
+        ORDER BY m.date DESC, m.peer_id DESC, m.local_id DESC
+        LIMIT sqlc.arg(lim)::int
+    ) AS hit
+    ORDER BY hit.date DESC, hit.peer_id DESC, hit.local_id DESC
+    LIMIT sqlc.arg(lim)::int
+), group_hits AS (
+    SELECT hit.date AS date,
+           2::smallint AS peer_type,
+           member.chat_id AS peer_id,
+           hit.local_id AS msg_id
+    FROM chat_participants AS member
+    CROSS JOIN lifetimes AS lifetime
+    CROSS JOIN LATERAL (
+        SELECT m.date, m.local_id
+        FROM messages AS m
+        WHERE m.owner_id = sqlc.arg(owner_id)::bigint
+          AND m.peer_type = 2
+          AND m.peer_id = member.chat_id
+          AND m.deleted = false
+          AND (m.media_kinds & 2) <> 0
+          AND m.ttl_period = lifetime.ttl_period
+          AND m.date > lifetime.live_after
+          AND (m.expires_at IS NULL OR m.expires_at > statement_timestamp())
+          AND m.date <= sqlc.arg(tie_hi)::timestamptz
+          AND (sqlc.arg(has_cursor)::bool = false
+               OR m.date < sqlc.arg(tie_lo)::timestamptz
+               OR (2::smallint, m.peer_id, m.local_id)
+                   < (sqlc.arg(offset_peer_type)::smallint, sqlc.arg(offset_peer_id)::bigint,
+                      sqlc.arg(offset_id)::bigint))
+        ORDER BY m.date DESC, m.local_id DESC
+        LIMIT sqlc.arg(lim)::int
+    ) AS hit
+    WHERE member.user_id = sqlc.arg(owner_id)::bigint
+    ORDER BY hit.date DESC, member.chat_id DESC, hit.local_id DESC
+    LIMIT sqlc.arg(lim)::int
+), post_hits AS (
+    SELECT hit.date AS date,
+           3::smallint AS peer_type,
+           member.channel_id AS peer_id,
+           hit.local_id AS msg_id
+    FROM channel_participants AS member
+    JOIN users AS viewer ON viewer.id = member.user_id AND viewer.deleted_at IS NULL
+    JOIN channels AS channel ON channel.id = member.channel_id AND channel.deleted_at IS NULL
+    CROSS JOIN lifetimes AS lifetime
+    CROSS JOIN LATERAL (
+        SELECT cm.date, cm.local_id
+        FROM channel_messages AS cm
+        WHERE cm.channel_id = member.channel_id
+          AND cm.deleted = false
+          AND cm.action_type = 0
+          AND (cm.media_kinds & 2) <> 0
+          AND cm.ttl_period = lifetime.ttl_period
+          AND cm.local_id > member.available_min_id
+          AND cm.date >= greatest(lifetime.live_after, coalesce((
+              SELECT below.date - interval '1 hour'
+              FROM channel_messages AS below
+              WHERE below.channel_id = member.channel_id
+                AND below.local_id <= member.available_min_id
+              ORDER BY below.local_id DESC
+              LIMIT 1
+          ), '-infinity'::timestamptz))
+          AND (cm.expires_at IS NULL OR cm.expires_at > statement_timestamp())
+          AND cm.date <= sqlc.arg(tie_hi)::timestamptz
+          AND (sqlc.arg(has_cursor)::bool = false
+               OR cm.date < sqlc.arg(tie_lo)::timestamptz
+               OR (3::smallint, cm.channel_id, cm.local_id)
+                   < (sqlc.arg(offset_peer_type)::smallint, sqlc.arg(offset_peer_id)::bigint,
+                      sqlc.arg(offset_id)::bigint))
+        ORDER BY cm.date DESC, cm.local_id DESC
+        LIMIT sqlc.arg(lim)::int
+    ) AS hit
+    WHERE member.user_id = sqlc.arg(owner_id)::bigint
+      AND (member.banned_until IS NULL OR member.banned_until <= now())
+    ORDER BY hit.date DESC, member.channel_id DESC, hit.local_id DESC
+    LIMIT sqlc.arg(lim)::int
+)
+SELECT date, peer_type, peer_id, msg_id
+FROM (
+    SELECT * FROM private_hits
+    UNION ALL
+    SELECT * FROM group_hits
+    UNION ALL
+    SELECT * FROM post_hits
+) AS hits
+ORDER BY date DESC, peer_type DESC, peer_id DESC, msg_id DESC
+LIMIT sqlc.arg(lim)::int;
+
+-- name: SearchGlobalPhotoVideos :many
+WITH lifetimes (ttl_period, live_after) AS (
+    VALUES (0, '-infinity'::timestamptz),
+           (86400, statement_timestamp() - make_interval(secs => 86400)),
+           (604800, statement_timestamp() - make_interval(secs => 604800)),
+           (2592000, statement_timestamp() - make_interval(secs => 2592000))
+), photo_private_hits AS (
+    SELECT hit.date AS date,
+           1::smallint AS peer_type,
+           hit.peer_id AS peer_id,
+           hit.local_id AS msg_id
+    FROM lifetimes AS lifetime
+    CROSS JOIN LATERAL (
+        SELECT m.date, m.peer_id, m.local_id
+        FROM messages AS m
+        WHERE m.owner_id = sqlc.arg(owner_id)::bigint
+          AND m.peer_type = 1
+          AND m.deleted = false
+          AND (m.media_kinds & 1) <> 0
+          AND m.ttl_period = lifetime.ttl_period
+          AND m.date > lifetime.live_after
+          AND sqlc.arg(want_photo)::bool
+          AND (m.expires_at IS NULL OR m.expires_at > statement_timestamp())
+          AND m.date <= sqlc.arg(tie_hi)::timestamptz
+          AND (sqlc.arg(has_cursor)::bool = false
+               OR m.date < sqlc.arg(tie_lo)::timestamptz
+               OR (1::smallint, m.peer_id, m.local_id)
+                   < (sqlc.arg(offset_peer_type)::smallint, sqlc.arg(offset_peer_id)::bigint,
+                      sqlc.arg(offset_id)::bigint))
+        ORDER BY m.date DESC, m.peer_id DESC, m.local_id DESC
+        LIMIT sqlc.arg(lim)::int
+    ) AS hit
+    ORDER BY hit.date DESC, hit.peer_id DESC, hit.local_id DESC
+    LIMIT sqlc.arg(lim)::int
+), photo_group_hits AS (
+    SELECT hit.date AS date,
+           2::smallint AS peer_type,
+           member.chat_id AS peer_id,
+           hit.local_id AS msg_id
+    FROM chat_participants AS member
+    CROSS JOIN lifetimes AS lifetime
+    CROSS JOIN LATERAL (
+        SELECT m.date, m.local_id
+        FROM messages AS m
+        WHERE m.owner_id = sqlc.arg(owner_id)::bigint
+          AND m.peer_type = 2
+          AND m.peer_id = member.chat_id
+          AND m.deleted = false
+          AND (m.media_kinds & 1) <> 0
+          AND m.ttl_period = lifetime.ttl_period
+          AND m.date > lifetime.live_after
+          AND sqlc.arg(want_photo)::bool
+          AND (m.expires_at IS NULL OR m.expires_at > statement_timestamp())
+          AND m.date <= sqlc.arg(tie_hi)::timestamptz
+          AND (sqlc.arg(has_cursor)::bool = false
+               OR m.date < sqlc.arg(tie_lo)::timestamptz
+               OR (2::smallint, m.peer_id, m.local_id)
+                   < (sqlc.arg(offset_peer_type)::smallint, sqlc.arg(offset_peer_id)::bigint,
+                      sqlc.arg(offset_id)::bigint))
+        ORDER BY m.date DESC, m.local_id DESC
+        LIMIT sqlc.arg(lim)::int
+    ) AS hit
+    WHERE member.user_id = sqlc.arg(owner_id)::bigint
+    ORDER BY hit.date DESC, member.chat_id DESC, hit.local_id DESC
+    LIMIT sqlc.arg(lim)::int
+), photo_post_hits AS (
+    SELECT hit.date AS date,
+           3::smallint AS peer_type,
+           member.channel_id AS peer_id,
+           hit.local_id AS msg_id
+    FROM channel_participants AS member
+    JOIN users AS viewer ON viewer.id = member.user_id AND viewer.deleted_at IS NULL
+    JOIN channels AS channel ON channel.id = member.channel_id AND channel.deleted_at IS NULL
+    CROSS JOIN lifetimes AS lifetime
+    CROSS JOIN LATERAL (
+        SELECT cm.date, cm.local_id
+        FROM channel_messages AS cm
+        WHERE cm.channel_id = member.channel_id
+          AND cm.deleted = false
+          AND cm.action_type = 0
+          AND (cm.media_kinds & 1) <> 0
+          AND cm.ttl_period = lifetime.ttl_period
+          AND cm.local_id > member.available_min_id
+          AND cm.date >= greatest(lifetime.live_after, coalesce((
+              SELECT below.date - interval '1 hour'
+              FROM channel_messages AS below
+              WHERE below.channel_id = member.channel_id
+                AND below.local_id <= member.available_min_id
+              ORDER BY below.local_id DESC
+              LIMIT 1
+          ), '-infinity'::timestamptz))
+          AND sqlc.arg(want_photo)::bool
+          AND (cm.expires_at IS NULL OR cm.expires_at > statement_timestamp())
+          AND cm.date <= sqlc.arg(tie_hi)::timestamptz
+          AND (sqlc.arg(has_cursor)::bool = false
+               OR cm.date < sqlc.arg(tie_lo)::timestamptz
+               OR (3::smallint, cm.channel_id, cm.local_id)
+                   < (sqlc.arg(offset_peer_type)::smallint, sqlc.arg(offset_peer_id)::bigint,
+                      sqlc.arg(offset_id)::bigint))
+        ORDER BY cm.date DESC, cm.local_id DESC
+        LIMIT sqlc.arg(lim)::int
+    ) AS hit
+    WHERE member.user_id = sqlc.arg(owner_id)::bigint
+      AND (member.banned_until IS NULL OR member.banned_until <= now())
+    ORDER BY hit.date DESC, member.channel_id DESC, hit.local_id DESC
+    LIMIT sqlc.arg(lim)::int
+), video_private_hits AS (
+    SELECT hit.date AS date,
+           1::smallint AS peer_type,
+           hit.peer_id AS peer_id,
+           hit.local_id AS msg_id
+    FROM lifetimes AS lifetime
+    CROSS JOIN LATERAL (
+        SELECT m.date, m.peer_id, m.local_id
+        FROM messages AS m
+        WHERE m.owner_id = sqlc.arg(owner_id)::bigint
+          AND m.peer_type = 1
+          AND m.deleted = false
+          AND (m.media_kinds & 4) <> 0
+          AND m.ttl_period = lifetime.ttl_period
+          AND m.date > lifetime.live_after
+          AND sqlc.arg(want_video)::bool
+          AND (sqlc.arg(want_photo)::bool = false OR (m.media_kinds & 1) = 0)
+          AND (m.expires_at IS NULL OR m.expires_at > statement_timestamp())
+          AND m.date <= sqlc.arg(tie_hi)::timestamptz
+          AND (sqlc.arg(has_cursor)::bool = false
+               OR m.date < sqlc.arg(tie_lo)::timestamptz
+               OR (1::smallint, m.peer_id, m.local_id)
+                   < (sqlc.arg(offset_peer_type)::smallint, sqlc.arg(offset_peer_id)::bigint,
+                      sqlc.arg(offset_id)::bigint))
+        ORDER BY m.date DESC, m.peer_id DESC, m.local_id DESC
+        LIMIT sqlc.arg(lim)::int
+    ) AS hit
+    ORDER BY hit.date DESC, hit.peer_id DESC, hit.local_id DESC
+    LIMIT sqlc.arg(lim)::int
+), video_group_hits AS (
+    SELECT hit.date AS date,
+           2::smallint AS peer_type,
+           member.chat_id AS peer_id,
+           hit.local_id AS msg_id
+    FROM chat_participants AS member
+    CROSS JOIN lifetimes AS lifetime
+    CROSS JOIN LATERAL (
+        SELECT m.date, m.local_id
+        FROM messages AS m
+        WHERE m.owner_id = sqlc.arg(owner_id)::bigint
+          AND m.peer_type = 2
+          AND m.peer_id = member.chat_id
+          AND m.deleted = false
+          AND (m.media_kinds & 4) <> 0
+          AND m.ttl_period = lifetime.ttl_period
+          AND m.date > lifetime.live_after
+          AND sqlc.arg(want_video)::bool
+          AND (sqlc.arg(want_photo)::bool = false OR (m.media_kinds & 1) = 0)
+          AND (m.expires_at IS NULL OR m.expires_at > statement_timestamp())
+          AND m.date <= sqlc.arg(tie_hi)::timestamptz
+          AND (sqlc.arg(has_cursor)::bool = false
+               OR m.date < sqlc.arg(tie_lo)::timestamptz
+               OR (2::smallint, m.peer_id, m.local_id)
+                   < (sqlc.arg(offset_peer_type)::smallint, sqlc.arg(offset_peer_id)::bigint,
+                      sqlc.arg(offset_id)::bigint))
+        ORDER BY m.date DESC, m.local_id DESC
+        LIMIT sqlc.arg(lim)::int
+    ) AS hit
+    WHERE member.user_id = sqlc.arg(owner_id)::bigint
+    ORDER BY hit.date DESC, member.chat_id DESC, hit.local_id DESC
+    LIMIT sqlc.arg(lim)::int
+), video_post_hits AS (
+    SELECT hit.date AS date,
+           3::smallint AS peer_type,
+           member.channel_id AS peer_id,
+           hit.local_id AS msg_id
+    FROM channel_participants AS member
+    JOIN users AS viewer ON viewer.id = member.user_id AND viewer.deleted_at IS NULL
+    JOIN channels AS channel ON channel.id = member.channel_id AND channel.deleted_at IS NULL
+    CROSS JOIN lifetimes AS lifetime
+    CROSS JOIN LATERAL (
+        SELECT cm.date, cm.local_id
+        FROM channel_messages AS cm
+        WHERE cm.channel_id = member.channel_id
+          AND cm.deleted = false
+          AND cm.action_type = 0
+          AND (cm.media_kinds & 4) <> 0
+          AND cm.ttl_period = lifetime.ttl_period
+          AND cm.local_id > member.available_min_id
+          AND cm.date >= greatest(lifetime.live_after, coalesce((
+              SELECT below.date - interval '1 hour'
+              FROM channel_messages AS below
+              WHERE below.channel_id = member.channel_id
+                AND below.local_id <= member.available_min_id
+              ORDER BY below.local_id DESC
+              LIMIT 1
+          ), '-infinity'::timestamptz))
+          AND sqlc.arg(want_video)::bool
+          AND (sqlc.arg(want_photo)::bool = false OR (cm.media_kinds & 1) = 0)
+          AND (cm.expires_at IS NULL OR cm.expires_at > statement_timestamp())
+          AND cm.date <= sqlc.arg(tie_hi)::timestamptz
+          AND (sqlc.arg(has_cursor)::bool = false
+               OR cm.date < sqlc.arg(tie_lo)::timestamptz
+               OR (3::smallint, cm.channel_id, cm.local_id)
+                   < (sqlc.arg(offset_peer_type)::smallint, sqlc.arg(offset_peer_id)::bigint,
+                      sqlc.arg(offset_id)::bigint))
+        ORDER BY cm.date DESC, cm.local_id DESC
+        LIMIT sqlc.arg(lim)::int
+    ) AS hit
+    WHERE member.user_id = sqlc.arg(owner_id)::bigint
+      AND (member.banned_until IS NULL OR member.banned_until <= now())
+    ORDER BY hit.date DESC, member.channel_id DESC, hit.local_id DESC
+    LIMIT sqlc.arg(lim)::int
+)
+SELECT date, peer_type, peer_id, msg_id
+FROM (
+    SELECT * FROM photo_private_hits
+    UNION ALL
+    SELECT * FROM photo_group_hits
+    UNION ALL
+    SELECT * FROM photo_post_hits
+    UNION ALL
+    SELECT * FROM video_private_hits
+    UNION ALL
+    SELECT * FROM video_group_hits
+    UNION ALL
+    SELECT * FROM video_post_hits
+) AS hits
+ORDER BY date DESC, peer_type DESC, peer_id DESC, msg_id DESC
+LIMIT sqlc.arg(lim)::int;
+
+-- name: SearchGlobalGifs :many
+WITH lifetimes (ttl_period, live_after) AS (
+    VALUES (0, '-infinity'::timestamptz),
+           (86400, statement_timestamp() - make_interval(secs => 86400)),
+           (604800, statement_timestamp() - make_interval(secs => 604800)),
+           (2592000, statement_timestamp() - make_interval(secs => 2592000))
+), private_hits AS (
+    SELECT hit.date AS date,
+           1::smallint AS peer_type,
+           hit.peer_id AS peer_id,
+           hit.local_id AS msg_id
+    FROM lifetimes AS lifetime
+    CROSS JOIN LATERAL (
+        SELECT m.date, m.peer_id, m.local_id
+        FROM messages AS m
+        WHERE m.owner_id = sqlc.arg(owner_id)::bigint
+          AND m.peer_type = 1
+          AND m.deleted = false
+          AND (m.media_kinds & 8) <> 0
+          AND m.ttl_period = lifetime.ttl_period
+          AND m.date > lifetime.live_after
+          AND (m.expires_at IS NULL OR m.expires_at > statement_timestamp())
+          AND m.date <= sqlc.arg(tie_hi)::timestamptz
+          AND (sqlc.arg(has_cursor)::bool = false
+               OR m.date < sqlc.arg(tie_lo)::timestamptz
+               OR (1::smallint, m.peer_id, m.local_id)
+                   < (sqlc.arg(offset_peer_type)::smallint, sqlc.arg(offset_peer_id)::bigint,
+                      sqlc.arg(offset_id)::bigint))
+        ORDER BY m.date DESC, m.peer_id DESC, m.local_id DESC
+        LIMIT sqlc.arg(lim)::int
+    ) AS hit
+    ORDER BY hit.date DESC, hit.peer_id DESC, hit.local_id DESC
+    LIMIT sqlc.arg(lim)::int
+), group_hits AS (
+    SELECT hit.date AS date,
+           2::smallint AS peer_type,
+           member.chat_id AS peer_id,
+           hit.local_id AS msg_id
+    FROM chat_participants AS member
+    CROSS JOIN lifetimes AS lifetime
+    CROSS JOIN LATERAL (
+        SELECT m.date, m.local_id
+        FROM messages AS m
+        WHERE m.owner_id = sqlc.arg(owner_id)::bigint
+          AND m.peer_type = 2
+          AND m.peer_id = member.chat_id
+          AND m.deleted = false
+          AND (m.media_kinds & 8) <> 0
+          AND m.ttl_period = lifetime.ttl_period
+          AND m.date > lifetime.live_after
+          AND (m.expires_at IS NULL OR m.expires_at > statement_timestamp())
+          AND m.date <= sqlc.arg(tie_hi)::timestamptz
+          AND (sqlc.arg(has_cursor)::bool = false
+               OR m.date < sqlc.arg(tie_lo)::timestamptz
+               OR (2::smallint, m.peer_id, m.local_id)
+                   < (sqlc.arg(offset_peer_type)::smallint, sqlc.arg(offset_peer_id)::bigint,
+                      sqlc.arg(offset_id)::bigint))
+        ORDER BY m.date DESC, m.local_id DESC
+        LIMIT sqlc.arg(lim)::int
+    ) AS hit
+    WHERE member.user_id = sqlc.arg(owner_id)::bigint
+    ORDER BY hit.date DESC, member.chat_id DESC, hit.local_id DESC
+    LIMIT sqlc.arg(lim)::int
+), post_hits AS (
+    SELECT hit.date AS date,
+           3::smallint AS peer_type,
+           member.channel_id AS peer_id,
+           hit.local_id AS msg_id
+    FROM channel_participants AS member
+    JOIN users AS viewer ON viewer.id = member.user_id AND viewer.deleted_at IS NULL
+    JOIN channels AS channel ON channel.id = member.channel_id AND channel.deleted_at IS NULL
+    CROSS JOIN lifetimes AS lifetime
+    CROSS JOIN LATERAL (
+        SELECT cm.date, cm.local_id
+        FROM channel_messages AS cm
+        WHERE cm.channel_id = member.channel_id
+          AND cm.deleted = false
+          AND cm.action_type = 0
+          AND (cm.media_kinds & 8) <> 0
+          AND cm.ttl_period = lifetime.ttl_period
+          AND cm.local_id > member.available_min_id
+          AND cm.date >= greatest(lifetime.live_after, coalesce((
+              SELECT below.date - interval '1 hour'
+              FROM channel_messages AS below
+              WHERE below.channel_id = member.channel_id
+                AND below.local_id <= member.available_min_id
+              ORDER BY below.local_id DESC
+              LIMIT 1
+          ), '-infinity'::timestamptz))
+          AND (cm.expires_at IS NULL OR cm.expires_at > statement_timestamp())
+          AND cm.date <= sqlc.arg(tie_hi)::timestamptz
+          AND (sqlc.arg(has_cursor)::bool = false
+               OR cm.date < sqlc.arg(tie_lo)::timestamptz
+               OR (3::smallint, cm.channel_id, cm.local_id)
+                   < (sqlc.arg(offset_peer_type)::smallint, sqlc.arg(offset_peer_id)::bigint,
+                      sqlc.arg(offset_id)::bigint))
+        ORDER BY cm.date DESC, cm.local_id DESC
+        LIMIT sqlc.arg(lim)::int
+    ) AS hit
+    WHERE member.user_id = sqlc.arg(owner_id)::bigint
+      AND (member.banned_until IS NULL OR member.banned_until <= now())
+    ORDER BY hit.date DESC, member.channel_id DESC, hit.local_id DESC
+    LIMIT sqlc.arg(lim)::int
+)
+SELECT date, peer_type, peer_id, msg_id
+FROM (
+    SELECT * FROM private_hits
+    UNION ALL
+    SELECT * FROM group_hits
+    UNION ALL
+    SELECT * FROM post_hits
+) AS hits
+ORDER BY date DESC, peer_type DESC, peer_id DESC, msg_id DESC
+LIMIT sqlc.arg(lim)::int;
+
+-- name: SearchGlobalVoices :many
+WITH lifetimes (ttl_period, live_after) AS (
+    VALUES (0, '-infinity'::timestamptz),
+           (86400, statement_timestamp() - make_interval(secs => 86400)),
+           (604800, statement_timestamp() - make_interval(secs => 604800)),
+           (2592000, statement_timestamp() - make_interval(secs => 2592000))
+), private_hits AS (
+    SELECT hit.date AS date,
+           1::smallint AS peer_type,
+           hit.peer_id AS peer_id,
+           hit.local_id AS msg_id
+    FROM lifetimes AS lifetime
+    CROSS JOIN LATERAL (
+        SELECT m.date, m.peer_id, m.local_id
+        FROM messages AS m
+        WHERE m.owner_id = sqlc.arg(owner_id)::bigint
+          AND m.peer_type = 1
+          AND m.deleted = false
+          AND (m.media_kinds & 48) <> 0
+          AND m.ttl_period = lifetime.ttl_period
+          AND m.date > lifetime.live_after
+          AND (m.expires_at IS NULL OR m.expires_at > statement_timestamp())
+          AND m.date <= sqlc.arg(tie_hi)::timestamptz
+          AND (sqlc.arg(has_cursor)::bool = false
+               OR m.date < sqlc.arg(tie_lo)::timestamptz
+               OR (1::smallint, m.peer_id, m.local_id)
+                   < (sqlc.arg(offset_peer_type)::smallint, sqlc.arg(offset_peer_id)::bigint,
+                      sqlc.arg(offset_id)::bigint))
+        ORDER BY m.date DESC, m.peer_id DESC, m.local_id DESC
+        LIMIT sqlc.arg(lim)::int
+    ) AS hit
+    ORDER BY hit.date DESC, hit.peer_id DESC, hit.local_id DESC
+    LIMIT sqlc.arg(lim)::int
+), group_hits AS (
+    SELECT hit.date AS date,
+           2::smallint AS peer_type,
+           member.chat_id AS peer_id,
+           hit.local_id AS msg_id
+    FROM chat_participants AS member
+    CROSS JOIN lifetimes AS lifetime
+    CROSS JOIN LATERAL (
+        SELECT m.date, m.local_id
+        FROM messages AS m
+        WHERE m.owner_id = sqlc.arg(owner_id)::bigint
+          AND m.peer_type = 2
+          AND m.peer_id = member.chat_id
+          AND m.deleted = false
+          AND (m.media_kinds & 48) <> 0
+          AND m.ttl_period = lifetime.ttl_period
+          AND m.date > lifetime.live_after
+          AND (m.expires_at IS NULL OR m.expires_at > statement_timestamp())
+          AND m.date <= sqlc.arg(tie_hi)::timestamptz
+          AND (sqlc.arg(has_cursor)::bool = false
+               OR m.date < sqlc.arg(tie_lo)::timestamptz
+               OR (2::smallint, m.peer_id, m.local_id)
+                   < (sqlc.arg(offset_peer_type)::smallint, sqlc.arg(offset_peer_id)::bigint,
+                      sqlc.arg(offset_id)::bigint))
+        ORDER BY m.date DESC, m.local_id DESC
+        LIMIT sqlc.arg(lim)::int
+    ) AS hit
+    WHERE member.user_id = sqlc.arg(owner_id)::bigint
+    ORDER BY hit.date DESC, member.chat_id DESC, hit.local_id DESC
+    LIMIT sqlc.arg(lim)::int
+), post_hits AS (
+    SELECT hit.date AS date,
+           3::smallint AS peer_type,
+           member.channel_id AS peer_id,
+           hit.local_id AS msg_id
+    FROM channel_participants AS member
+    JOIN users AS viewer ON viewer.id = member.user_id AND viewer.deleted_at IS NULL
+    JOIN channels AS channel ON channel.id = member.channel_id AND channel.deleted_at IS NULL
+    CROSS JOIN lifetimes AS lifetime
+    CROSS JOIN LATERAL (
+        SELECT cm.date, cm.local_id
+        FROM channel_messages AS cm
+        WHERE cm.channel_id = member.channel_id
+          AND cm.deleted = false
+          AND cm.action_type = 0
+          AND (cm.media_kinds & 48) <> 0
+          AND cm.ttl_period = lifetime.ttl_period
+          AND cm.local_id > member.available_min_id
+          AND cm.date >= greatest(lifetime.live_after, coalesce((
+              SELECT below.date - interval '1 hour'
+              FROM channel_messages AS below
+              WHERE below.channel_id = member.channel_id
+                AND below.local_id <= member.available_min_id
+              ORDER BY below.local_id DESC
+              LIMIT 1
+          ), '-infinity'::timestamptz))
+          AND (cm.expires_at IS NULL OR cm.expires_at > statement_timestamp())
+          AND cm.date <= sqlc.arg(tie_hi)::timestamptz
+          AND (sqlc.arg(has_cursor)::bool = false
+               OR cm.date < sqlc.arg(tie_lo)::timestamptz
+               OR (3::smallint, cm.channel_id, cm.local_id)
+                   < (sqlc.arg(offset_peer_type)::smallint, sqlc.arg(offset_peer_id)::bigint,
+                      sqlc.arg(offset_id)::bigint))
+        ORDER BY cm.date DESC, cm.local_id DESC
+        LIMIT sqlc.arg(lim)::int
+    ) AS hit
+    WHERE member.user_id = sqlc.arg(owner_id)::bigint
+      AND (member.banned_until IS NULL OR member.banned_until <= now())
+    ORDER BY hit.date DESC, member.channel_id DESC, hit.local_id DESC
+    LIMIT sqlc.arg(lim)::int
+)
+SELECT date, peer_type, peer_id, msg_id
+FROM (
+    SELECT * FROM private_hits
+    UNION ALL
+    SELECT * FROM group_hits
+    UNION ALL
+    SELECT * FROM post_hits
+) AS hits
+ORDER BY date DESC, peer_type DESC, peer_id DESC, msg_id DESC
+LIMIT sqlc.arg(lim)::int;
+
+-- name: SearchGlobalMusic :many
+WITH lifetimes (ttl_period, live_after) AS (
+    VALUES (0, '-infinity'::timestamptz),
+           (86400, statement_timestamp() - make_interval(secs => 86400)),
+           (604800, statement_timestamp() - make_interval(secs => 604800)),
+           (2592000, statement_timestamp() - make_interval(secs => 2592000))
+), private_hits AS (
+    SELECT hit.date AS date,
+           1::smallint AS peer_type,
+           hit.peer_id AS peer_id,
+           hit.local_id AS msg_id
+    FROM lifetimes AS lifetime
+    CROSS JOIN LATERAL (
+        SELECT m.date, m.peer_id, m.local_id
+        FROM messages AS m
+        WHERE m.owner_id = sqlc.arg(owner_id)::bigint
+          AND m.peer_type = 1
+          AND m.deleted = false
+          AND (m.media_kinds & 64) <> 0
+          AND m.ttl_period = lifetime.ttl_period
+          AND m.date > lifetime.live_after
+          AND (m.expires_at IS NULL OR m.expires_at > statement_timestamp())
+          AND m.date <= sqlc.arg(tie_hi)::timestamptz
+          AND (sqlc.arg(has_cursor)::bool = false
+               OR m.date < sqlc.arg(tie_lo)::timestamptz
+               OR (1::smallint, m.peer_id, m.local_id)
+                   < (sqlc.arg(offset_peer_type)::smallint, sqlc.arg(offset_peer_id)::bigint,
+                      sqlc.arg(offset_id)::bigint))
+        ORDER BY m.date DESC, m.peer_id DESC, m.local_id DESC
+        LIMIT sqlc.arg(lim)::int
+    ) AS hit
+    ORDER BY hit.date DESC, hit.peer_id DESC, hit.local_id DESC
+    LIMIT sqlc.arg(lim)::int
+), group_hits AS (
+    SELECT hit.date AS date,
+           2::smallint AS peer_type,
+           member.chat_id AS peer_id,
+           hit.local_id AS msg_id
+    FROM chat_participants AS member
+    CROSS JOIN lifetimes AS lifetime
+    CROSS JOIN LATERAL (
+        SELECT m.date, m.local_id
+        FROM messages AS m
+        WHERE m.owner_id = sqlc.arg(owner_id)::bigint
+          AND m.peer_type = 2
+          AND m.peer_id = member.chat_id
+          AND m.deleted = false
+          AND (m.media_kinds & 64) <> 0
+          AND m.ttl_period = lifetime.ttl_period
+          AND m.date > lifetime.live_after
+          AND (m.expires_at IS NULL OR m.expires_at > statement_timestamp())
+          AND m.date <= sqlc.arg(tie_hi)::timestamptz
+          AND (sqlc.arg(has_cursor)::bool = false
+               OR m.date < sqlc.arg(tie_lo)::timestamptz
+               OR (2::smallint, m.peer_id, m.local_id)
+                   < (sqlc.arg(offset_peer_type)::smallint, sqlc.arg(offset_peer_id)::bigint,
+                      sqlc.arg(offset_id)::bigint))
+        ORDER BY m.date DESC, m.local_id DESC
+        LIMIT sqlc.arg(lim)::int
+    ) AS hit
+    WHERE member.user_id = sqlc.arg(owner_id)::bigint
+    ORDER BY hit.date DESC, member.chat_id DESC, hit.local_id DESC
+    LIMIT sqlc.arg(lim)::int
+), post_hits AS (
+    SELECT hit.date AS date,
+           3::smallint AS peer_type,
+           member.channel_id AS peer_id,
+           hit.local_id AS msg_id
+    FROM channel_participants AS member
+    JOIN users AS viewer ON viewer.id = member.user_id AND viewer.deleted_at IS NULL
+    JOIN channels AS channel ON channel.id = member.channel_id AND channel.deleted_at IS NULL
+    CROSS JOIN lifetimes AS lifetime
+    CROSS JOIN LATERAL (
+        SELECT cm.date, cm.local_id
+        FROM channel_messages AS cm
+        WHERE cm.channel_id = member.channel_id
+          AND cm.deleted = false
+          AND cm.action_type = 0
+          AND (cm.media_kinds & 64) <> 0
+          AND cm.ttl_period = lifetime.ttl_period
+          AND cm.local_id > member.available_min_id
+          AND cm.date >= greatest(lifetime.live_after, coalesce((
+              SELECT below.date - interval '1 hour'
+              FROM channel_messages AS below
+              WHERE below.channel_id = member.channel_id
+                AND below.local_id <= member.available_min_id
+              ORDER BY below.local_id DESC
+              LIMIT 1
+          ), '-infinity'::timestamptz))
+          AND (cm.expires_at IS NULL OR cm.expires_at > statement_timestamp())
+          AND cm.date <= sqlc.arg(tie_hi)::timestamptz
+          AND (sqlc.arg(has_cursor)::bool = false
+               OR cm.date < sqlc.arg(tie_lo)::timestamptz
+               OR (3::smallint, cm.channel_id, cm.local_id)
+                   < (sqlc.arg(offset_peer_type)::smallint, sqlc.arg(offset_peer_id)::bigint,
+                      sqlc.arg(offset_id)::bigint))
+        ORDER BY cm.date DESC, cm.local_id DESC
+        LIMIT sqlc.arg(lim)::int
+    ) AS hit
+    WHERE member.user_id = sqlc.arg(owner_id)::bigint
+      AND (member.banned_until IS NULL OR member.banned_until <= now())
+    ORDER BY hit.date DESC, member.channel_id DESC, hit.local_id DESC
+    LIMIT sqlc.arg(lim)::int
+)
+SELECT date, peer_type, peer_id, msg_id
+FROM (
+    SELECT * FROM private_hits
+    UNION ALL
+    SELECT * FROM group_hits
+    UNION ALL
+    SELECT * FROM post_hits
+) AS hits
+ORDER BY date DESC, peer_type DESC, peer_id DESC, msg_id DESC
+LIMIT sqlc.arg(lim)::int;
+
+-- name: SearchGlobalLinks :many
+WITH lifetimes (ttl_period, live_after) AS (
+    VALUES (0, '-infinity'::timestamptz),
+           (86400, statement_timestamp() - make_interval(secs => 86400)),
+           (604800, statement_timestamp() - make_interval(secs => 604800)),
+           (2592000, statement_timestamp() - make_interval(secs => 2592000))
+), private_hits AS (
+    SELECT hit.date AS date,
+           1::smallint AS peer_type,
+           hit.peer_id AS peer_id,
+           hit.local_id AS msg_id
+    FROM lifetimes AS lifetime
+    CROSS JOIN LATERAL (
+        SELECT m.date, m.peer_id, m.local_id
+        FROM messages AS m
+        WHERE m.owner_id = sqlc.arg(owner_id)::bigint
+          AND m.peer_type = 1
+          AND m.deleted = false
+          AND m.message ~* '(^|[^[:alnum:]_@])(([[:alpha:]][[:alnum:]+.-]*://|www[.])[^[:space:]]+|[[:alnum:]-]+[.][[:alpha:]]{2,}(:[0-9]{1,5})?(/[[:graph:]]*)?)' -- noqa: LT05
+          AND m.ttl_period = lifetime.ttl_period
+          AND m.date > lifetime.live_after
+          AND (m.expires_at IS NULL OR m.expires_at > statement_timestamp())
+          AND m.date <= sqlc.arg(tie_hi)::timestamptz
+          AND (sqlc.arg(has_cursor)::bool = false
+               OR m.date < sqlc.arg(tie_lo)::timestamptz
+               OR (1::smallint, m.peer_id, m.local_id)
+                   < (sqlc.arg(offset_peer_type)::smallint, sqlc.arg(offset_peer_id)::bigint,
+                      sqlc.arg(offset_id)::bigint))
+        ORDER BY m.date DESC, m.peer_id DESC, m.local_id DESC
+        LIMIT sqlc.arg(lim)::int
+    ) AS hit
+    ORDER BY hit.date DESC, hit.peer_id DESC, hit.local_id DESC
+    LIMIT sqlc.arg(lim)::int
+), group_hits AS (
+    SELECT hit.date AS date,
+           2::smallint AS peer_type,
+           member.chat_id AS peer_id,
+           hit.local_id AS msg_id
+    FROM chat_participants AS member
+    CROSS JOIN lifetimes AS lifetime
+    CROSS JOIN LATERAL (
+        SELECT m.date, m.local_id
+        FROM messages AS m
+        WHERE m.owner_id = sqlc.arg(owner_id)::bigint
+          AND m.peer_type = 2
+          AND m.peer_id = member.chat_id
+          AND m.deleted = false
+          AND m.message ~* '(^|[^[:alnum:]_@])(([[:alpha:]][[:alnum:]+.-]*://|www[.])[^[:space:]]+|[[:alnum:]-]+[.][[:alpha:]]{2,}(:[0-9]{1,5})?(/[[:graph:]]*)?)' -- noqa: LT05
+          AND m.ttl_period = lifetime.ttl_period
+          AND m.date > lifetime.live_after
+          AND (m.expires_at IS NULL OR m.expires_at > statement_timestamp())
+          AND m.date <= sqlc.arg(tie_hi)::timestamptz
+          AND (sqlc.arg(has_cursor)::bool = false
+               OR m.date < sqlc.arg(tie_lo)::timestamptz
+               OR (2::smallint, m.peer_id, m.local_id)
+                   < (sqlc.arg(offset_peer_type)::smallint, sqlc.arg(offset_peer_id)::bigint,
+                      sqlc.arg(offset_id)::bigint))
+        ORDER BY m.date DESC, m.local_id DESC
+        LIMIT sqlc.arg(lim)::int
+    ) AS hit
+    WHERE member.user_id = sqlc.arg(owner_id)::bigint
+    ORDER BY hit.date DESC, member.chat_id DESC, hit.local_id DESC
+    LIMIT sqlc.arg(lim)::int
+), post_hits AS (
+    SELECT hit.date AS date,
+           3::smallint AS peer_type,
+           member.channel_id AS peer_id,
+           hit.local_id AS msg_id
+    FROM channel_participants AS member
+    JOIN users AS viewer ON viewer.id = member.user_id AND viewer.deleted_at IS NULL
+    JOIN channels AS channel ON channel.id = member.channel_id AND channel.deleted_at IS NULL
+    CROSS JOIN lifetimes AS lifetime
+    CROSS JOIN LATERAL (
+        SELECT cm.date, cm.local_id
+        FROM channel_messages AS cm
+        WHERE cm.channel_id = member.channel_id
+          AND cm.deleted = false
+          AND cm.action_type = 0
+          AND cm.message ~* '(^|[^[:alnum:]_@])(([[:alpha:]][[:alnum:]+.-]*://|www[.])[^[:space:]]+|[[:alnum:]-]+[.][[:alpha:]]{2,}(:[0-9]{1,5})?(/[[:graph:]]*)?)' -- noqa: LT05
+          AND cm.ttl_period = lifetime.ttl_period
+          AND cm.local_id > member.available_min_id
+          AND cm.date >= greatest(lifetime.live_after, coalesce((
+              SELECT below.date - interval '1 hour'
+              FROM channel_messages AS below
+              WHERE below.channel_id = member.channel_id
+                AND below.local_id <= member.available_min_id
+              ORDER BY below.local_id DESC
+              LIMIT 1
+          ), '-infinity'::timestamptz))
+          AND (cm.expires_at IS NULL OR cm.expires_at > statement_timestamp())
+          AND cm.date <= sqlc.arg(tie_hi)::timestamptz
+          AND (sqlc.arg(has_cursor)::bool = false
+               OR cm.date < sqlc.arg(tie_lo)::timestamptz
+               OR (3::smallint, cm.channel_id, cm.local_id)
+                   < (sqlc.arg(offset_peer_type)::smallint, sqlc.arg(offset_peer_id)::bigint,
+                      sqlc.arg(offset_id)::bigint))
+        ORDER BY cm.date DESC, cm.local_id DESC
+        LIMIT sqlc.arg(lim)::int
+    ) AS hit
+    WHERE member.user_id = sqlc.arg(owner_id)::bigint
+      AND (member.banned_until IS NULL OR member.banned_until <= now())
+    ORDER BY hit.date DESC, member.channel_id DESC, hit.local_id DESC
+    LIMIT sqlc.arg(lim)::int
+)
+SELECT date, peer_type, peer_id, msg_id
+FROM (
+    SELECT * FROM private_hits
+    UNION ALL
+    SELECT * FROM group_hits
+    UNION ALL
+    SELECT * FROM post_hits
+) AS hits
+ORDER BY date DESC, peer_type DESC, peer_id DESC, msg_id DESC
+LIMIT sqlc.arg(lim)::int;
+
+-- SearchGlobalMediaText is the media tabs' page with a text, for any filter:
+-- tags holds the filter, or photo and video. It looks its keys up together in
+-- the GIN index of each message table, so it reads the rows that have every
+-- word and one of the tags, and no other message: not the caller's media
+-- without the words, not other accounts', not basic groups the caller left,
+-- not messages that expired before today, and no post below the caller's history
+-- floor. A channel joined late takes at most 120 keys, the blocks of post ids
+-- after the floor, however long it is. It reads every such row to order them, as
+-- the text search without a filter does.
+--
+-- The index expressions must stay as the index states them.
+-- name: SearchGlobalMediaText :many
+WITH owned AS (
+    SELECT m.date AS date,
+           m.peer_type AS peer_type,
+           m.peer_id AS peer_id,
+           m.local_id AS msg_id
+    FROM messages AS m
+    WHERE message_media_scope(m.owner_id, m.peer_type, m.peer_id) && ARRAY(
+              SELECT sqlc.arg(owner_id)::bigint::text || ':0'
+              UNION ALL
+              SELECT sqlc.arg(owner_id)::bigint::text || ':' || cp.chat_id::text
+              FROM chat_participants AS cp
+              WHERE cp.user_id = sqlc.arg(owner_id)::bigint
+          )
+      AND message_media_tags(m.media_kinds, m.message) && sqlc.arg(tags)::int[]
+      AND message_media_expiry_day(m.expires_at) && ARRAY(
+          SELECT 0
+          UNION ALL
+          SELECT generate_series(today.day, today.day + 31)
+          FROM (SELECT floor(extract(EPOCH FROM statement_timestamp()) / 86400)::int AS day) AS today
+      )
+      AND tsvector_to_array(m.message_tsv) @> tsvector_to_array(to_tsvector('simple', sqlc.arg(query)::text))
+      AND cardinality(tsvector_to_array(to_tsvector('simple', sqlc.arg(query)::text))) > 0
+      AND m.deleted = false
+      AND (m.media_kinds <> 0 OR m.message ~* '(^|[^[:alnum:]_@])(([[:alpha:]][[:alnum:]+.-]*://|www[.])[^[:space:]]+|[[:alnum:]-]+[.][[:alpha:]]{2,}(:[0-9]{1,5})?(/[[:graph:]]*)?)') -- noqa: LT05
+      -- Not indexable: the scope key above is what finds the owner's rows.
+      AND m.owner_id + 0 = sqlc.arg(owner_id)::bigint
+      AND (m.expires_at IS NULL OR m.expires_at > statement_timestamp())
+      AND m.date <= sqlc.arg(tie_hi)::timestamptz
+      AND (sqlc.arg(has_cursor)::bool = false
+           OR m.date < sqlc.arg(tie_lo)::timestamptz
+           OR (m.peer_type, m.peer_id, m.local_id)
+               < (sqlc.arg(offset_peer_type)::smallint, sqlc.arg(offset_peer_id)::bigint,
+                  sqlc.arg(offset_id)::bigint))
+    ORDER BY m.date DESC, m.peer_type DESC, m.peer_id DESC, m.local_id DESC
+    LIMIT sqlc.arg(lim)::int
+), post_matches AS MATERIALIZED (
+    SELECT cm.date, cm.channel_id, cm.local_id
+    FROM channel_messages AS cm
+    WHERE channel_media_scope(cm.channel_id, cm.local_id) && ARRAY(
+              SELECT member.channel_id::text
+              FROM channel_participants AS member
+          WHERE member.user_id = sqlc.arg(owner_id)::bigint
+            AND (member.banned_until IS NULL OR member.banned_until <= now())
+                AND member.available_min_id = 0
+              UNION ALL
+              SELECT member.channel_id::text || ':' || level.number::text || ':' || block.number::text
+              FROM channel_participants AS member
+              JOIN channel_state AS state ON state.channel_id = member.channel_id
+              CROSS JOIN generate_series(0, 7) AS level (number)
+              CROSS JOIN LATERAL generate_series(
+                  (member.available_min_id >> (4 * level.number)) + 1,
+                  least(
+                      (member.available_min_id >> (4 * level.number)) | 15,
+                      state.next_local_id >> (4 * level.number)
+                  )
+              ) AS block (number)
+              WHERE member.user_id = sqlc.arg(owner_id)::bigint
+                AND (member.banned_until IS NULL OR member.banned_until <= now())
+                AND member.available_min_id > 0
+          )
+      AND message_media_tags(cm.media_kinds, cm.message) && sqlc.arg(tags)::int[]
+      AND message_media_expiry_day(cm.expires_at) && ARRAY(
+          SELECT 0
+          UNION ALL
+          SELECT generate_series(today.day, today.day + 31)
+          FROM (SELECT floor(extract(EPOCH FROM statement_timestamp()) / 86400)::int AS day) AS today
+      )
+      AND tsvector_to_array(cm.message_tsv) @> tsvector_to_array(to_tsvector('simple', sqlc.arg(query)::text))
+      AND cardinality(tsvector_to_array(to_tsvector('simple', sqlc.arg(query)::text))) > 0
+      AND cm.deleted = false
+      AND cm.action_type = 0
+      AND (cm.media_kinds <> 0 OR cm.message ~* '(^|[^[:alnum:]_@])(([[:alpha:]][[:alnum:]+.-]*://|www[.])[^[:space:]]+|[[:alnum:]-]+[.][[:alpha:]]{2,}(:[0-9]{1,5})?(/[[:graph:]]*)?)') -- noqa: LT05
+      AND (cm.expires_at IS NULL OR cm.expires_at > statement_timestamp())
+      AND cm.date <= sqlc.arg(tie_hi)::timestamptz
+      AND (sqlc.arg(has_cursor)::bool = false
+           OR cm.date < sqlc.arg(tie_lo)::timestamptz
+           OR (3::smallint, cm.channel_id, cm.local_id)
+               < (sqlc.arg(offset_peer_type)::smallint, sqlc.arg(offset_peer_id)::bigint,
+                  sqlc.arg(offset_id)::bigint))
+), posts AS (
+    SELECT pm.date AS date,
+           3::smallint AS peer_type,
+           pm.channel_id AS peer_id,
+           pm.local_id AS msg_id
+    FROM post_matches AS pm
+    JOIN channel_participants AS member
+      ON member.channel_id = pm.channel_id AND member.user_id = sqlc.arg(owner_id)::bigint
+    JOIN users AS viewer ON viewer.id = member.user_id AND viewer.deleted_at IS NULL
+    JOIN channels AS channel ON channel.id = member.channel_id AND channel.deleted_at IS NULL
+    WHERE pm.local_id > member.available_min_id
+      AND (member.banned_until IS NULL OR member.banned_until <= now())
+    ORDER BY pm.date DESC, pm.channel_id DESC, pm.local_id DESC
+    LIMIT sqlc.arg(lim)::int
+)
+SELECT date, peer_type, peer_id, msg_id
+FROM (SELECT * FROM owned UNION ALL SELECT * FROM posts) AS hits
+ORDER BY date DESC, peer_type DESC, peer_id DESC, msg_id DESC
+LIMIT sqlc.arg(lim)::int;

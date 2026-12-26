@@ -236,6 +236,27 @@ The lexemes are plaintext message-derived data in the encrypted SQLite
 database, with the same retention and access boundaries described in the
 [SQLite FTS5 threat model](security.md#sqlite-fts5-indexes).
 
+### Media kinds for global search
+
+`20261227000001` adds `media_kinds` to `messages` and `channel_messages` with
+triggers that set it from the file, so writes by the previous binary get it too.
+`20261227000002` fills existing rows in primary-key batches of 500 that each
+commit; it can be run again and then rewrites nothing. `20261227000003` to
+`20261227000023` build one partial index each, concurrently, one per
+`messages.searchGlobal` media filter and row source. The fill scans both message
+tables once and rewrites the rows that carry a file, so its duration grows with
+the table sizes. The change only adds: rolling the server back needs no data
+change. A concurrent build that fails leaves an invalid index, which the server
+refuses at startup; drop it and apply again.
+
+`20261227000024` adds the key functions of a media search with a text, and
+`20261227000025` and `20261227000026` build one GIN index per message table on
+them, concurrently. The indexes hold only messages with media or a link. SQLite
+keeps the same keys in two posting tables with a count of rows per word, filled
+when the database is opened;
+they hold words of those messages in plain text inside the encrypted database,
+with the same retention and access boundaries as its other search postings.
+
 Browser acceptance binding evidence is an additive, unenrolled expansion.
 Its versioned read API, owner-only enrollment transaction, retention and rollback
 contract are documented in [browser-acceptance-binding-evidence.md](browser-acceptance-binding-evidence.md).

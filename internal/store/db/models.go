@@ -150,6 +150,7 @@ type ChannelMessage struct {
 	QuoteText         *string
 	QuoteEntities     []byte
 	QuoteOffset       *int32
+	MediaKinds        *int32
 }
 
 type ChannelMessageReaction struct {
@@ -608,6 +609,7 @@ type Message struct {
 	QuoteText         *string
 	QuoteEntities     []byte
 	QuoteOffset       *int32
+	MediaKinds        *int32
 }
 
 type MessageDeleteCapacityRefusal struct {
