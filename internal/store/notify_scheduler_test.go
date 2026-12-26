@@ -193,40 +193,53 @@ func TestNotificationSchedulerCapsOneOwnersPendingWork(t *testing.T) {
 func TestNotificationSchedulerKeepsBatchStartWhenCoalescing(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
+	ranged := func(after, through int) context.Context {
+		return store.WithChannelPostThrough(store.WithChannelPostBatch(ctx, after), through)
+	}
 	for name, c := range map[string]struct {
 		queued []context.Context
-		want   int
+		want   [2]int // starts after, stops at (0: no stop)
 	}{
-		"batch then post":  {[]context.Context{store.WithChannelPostBatch(ctx, 5), ctx}, 5},
-		"post then batch":  {[]context.Context{ctx, store.WithChannelPostBatch(ctx, 5)}, 5},
-		"batch then batch": {[]context.Context{store.WithChannelPostBatch(ctx, 5), store.WithChannelPostBatch(ctx, 9)}, 5},
+		"batch then post":  {[]context.Context{store.WithChannelPostBatch(ctx, 5), ctx}, [2]int{5, 0}},
+		"post then batch":  {[]context.Context{ctx, store.WithChannelPostBatch(ctx, 5)}, [2]int{5, 0}},
+		"batch then batch": {[]context.Context{store.WithChannelPostBatch(ctx, 5), store.WithChannelPostBatch(ctx, 9)}, [2]int{5, 0}},
+		"range then range": {[]context.Context{ranged(5, 7), ranged(7, 9)}, [2]int{5, 9}},
+		"range then batch": {[]context.Context{ranged(5, 7), store.WithChannelPostBatch(ctx, 7)}, [2]int{5, 0}},
+		"batch then range": {[]context.Context{store.WithChannelPostBatch(ctx, 5), ranged(6, 8)}, [2]int{5, 0}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			scheduler := store.NewNotificationSchedulerForTest(t.Context())
 			defer scheduler.Stop()
 			started, release := make(chan struct{}), make(chan struct{})
+			// Deferred after Stop, so it runs first: Stop waits for the running task.
+			unblock := sync.OnceFunc(func() { close(release) })
+			defer unblock()
 			if !scheduler.Submit("post:1", ctx, true, func(context.Context) {
 				close(started)
 				<-release
 			}) {
 				t.Fatal("submit running task")
 			}
-			<-started
-			got := make(chan int, 1)
+			select {
+			case <-started:
+			case <-time.After(time.Second):
+				t.Fatal("running task did not start")
+			}
+			got := make(chan [2]int, 1)
 			for _, taskCtx := range c.queued {
 				if !scheduler.Submit("post:1", taskCtx, true, func(ctx context.Context) {
 					afterPts, _ := store.ChannelPostBatchFromContext(ctx)
-					got <- afterPts
+					got <- [2]int{afterPts, store.ChannelPostThroughFromContext(ctx)}
 				}) {
 					t.Fatal("submit queued task")
 				}
 			}
-			close(release)
+			unblock()
 			select {
-			case afterPts := <-got:
-				if afterPts != c.want {
-					t.Fatalf("batch starts after pts %d, want %d", afterPts, c.want)
+			case bounds := <-got:
+				if bounds != c.want {
+					t.Fatalf("batch runs over pts %v, want %v", bounds, c.want)
 				}
 			case <-time.After(time.Second):
 				t.Fatal("coalesced task did not run")

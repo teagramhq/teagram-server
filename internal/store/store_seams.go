@@ -190,6 +190,17 @@ func (s *Store) notifyTx(ctx context.Context, tx NotifyingTx, channel, payload s
 	return s.notifierForUse().NotifyTx(ctx, tx, channel, payload)
 }
 
+// notifyInCommitOrder is notifyTx for a notification that a later commit's must
+// not overtake. Postgres delivers what a transaction itself sends in commit
+// order; the in-process notifier's post-commit hooks already run in that order.
+func (s *Store) notifyInCommitOrder(ctx context.Context, tx NotifyingTx, channel, payload string) error {
+	if _, ok := s.notifierForUse().(postgresNotifier); !ok {
+		return s.notifyTx(ctx, tx, channel, payload)
+	}
+	_, err := tx.Exec(ctx, "SELECT pg_notify($1, $2)", channel, payload)
+	return err
+}
+
 func (s *Store) wrapTransaction(tx Tx) NotifyingTx {
 	if wrapped, ok := wrapPostgresTransaction(tx, s.notifierForUse(), s.lockerForUse(), s.log, nil); ok {
 		return wrapped

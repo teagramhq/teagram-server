@@ -128,6 +128,14 @@ func mergeCoalescibleTasks(queued *notificationTask, incoming notificationTask) 
 				incoming.ctx = WithChannelPostBatch(incoming.ctx, afterPts)
 			}
 		}
+		// A delivery stops short only if both notifications stop.
+		if through := ChannelPostThroughFromContext(incoming.ctx); through > 0 {
+			if prior := ChannelPostThroughFromContext(queued.ctx); prior == 0 {
+				incoming.ctx = WithChannelPostThrough(incoming.ctx, 0)
+			} else if prior > through {
+				incoming.ctx = WithChannelPostThrough(incoming.ctx, prior)
+			}
+		}
 		*queued = incoming
 		return true
 	}

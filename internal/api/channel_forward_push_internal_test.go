@@ -445,6 +445,85 @@ func runSinglePostSurvivesBatch(t *testing.T, first string) {
 	}
 }
 
+// A forward's notification is published with its commit, so a later post's
+// cannot overtake it, and its delivery stops at its own last post even when it
+// runs after that later commit. The store is called directly: nothing after the
+// commit is there to publish it.
+func TestForwardIntoChannelPushesInCommitOrder(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	s, dsn, admin, subscriber, channel := forwardPushFixture(t)
+	log := slog.New(slog.DiscardHandler)
+	h := testHandlers(s)
+	u := &Updater{h: h, log: log}
+	conn := &fakePushConn{}
+	blocked, release, delivered := make(chan struct{}), make(chan struct{}), make(chan struct{}, 8)
+	calls := 0 // one channel's callbacks never run concurrently
+	_, stop, err := store.StartListener(ctx, dsn,
+		func(context.Context, int64) {},
+		func(context.Context, int64, int64) {},
+		func(context.Context, int64, int64) {},
+		func(ctx context.Context, channelID int64) {
+			calls++
+			if calls == 1 {
+				close(blocked)
+				// stop cancels ctx, so a failed test does not hang in cleanup.
+				select {
+				case <-release:
+				case <-ctx.Done():
+				}
+			}
+			u.deliverChannelPost(ctx, channelID, []int64{subscriber.ID}, func(int64) []pushConn { return []pushConn{conn} })
+			delivered <- struct{}{}
+		},
+		func(context.Context, int64, int64) {},
+		func(context.Context, int64, bool) {},
+		func(context.Context, int64, int) {},
+		func(context.Context, int64, int64, int64) {},
+		func(context.Context, store.PeerType, int64, int32) {},
+		log,
+	)
+	if err != nil {
+		t.Fatalf("start listener: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := stop(); err != nil {
+			t.Errorf("stop listener: %v", err)
+		}
+	})
+	wait := func(ch <-chan struct{}, what string) {
+		t.Helper()
+		select {
+		case <-ch:
+		case <-time.After(10 * time.Second):
+			t.Fatal("no " + what)
+		}
+	}
+	before, err := s.ChannelState(ctx, channel.ID)
+	if err != nil {
+		t.Fatalf("channel pts: %v", err)
+	}
+
+	sources := make([]store.ForwardSource, 2)
+	for i := range sources {
+		sources[i] = store.ForwardSource{FromID: admin.ID, Date: time.Now(), Text: "forwarded", SourceID: int64(i + 1)}
+	}
+	if _, err = s.ForwardChannelMessages(ctx, channel.ID, admin.ID, sources, []int64{1, 2}, store.ChannelForwardOptions{}); err != nil {
+		t.Fatalf("forward: %v", err)
+	}
+	wait(blocked, "forward notification")
+	callHandler(t, h.handleSendMessage, admin.ID, &tg.MessagesSendMessageRequest{
+		Peer: InputPeerChannel(admin.ID, channel.ID), Message: "typed", RandomID: 3,
+	})
+	close(release)
+	wait(delivered, "forward delivery")
+	wait(delivered, "post delivery")
+
+	if got, want := pushedPostPts(conn.got), []int{before + 1, before + 2, before + 3}; !slices.Equal(got, want) {
+		t.Fatalf("pushed pts %v, want %v", got, want)
+	}
+}
+
 // A coalesced batch longer than one window is delivered to its end.
 func TestDeliverChannelPostContinuesPastOneWindow(t *testing.T) {
 	t.Parallel()

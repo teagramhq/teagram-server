@@ -1461,7 +1461,8 @@ func (u *Updater) pushTypingToUsers(ctx context.Context, userIDs []int64, fromID
 // The per-connection channel-pts watermark does not exist on Conn. The window is
 // anchored one step below that ceiling, or where a batch notification says its
 // posts start (or at JoinPts if that is higher), so the triggering events are
-// included when they belong to the snapshot. A duplicate
+// included when they belong to the snapshot. A forward's notification also
+// names its last pts, and the window ends there. A duplicate
 // UpdateNewChannelMessage is safe (the client dedups on pts); a missed one is
 // backfilled by the next getChannelDifference.
 func (u *Updater) DeliverChannelPost(ctx context.Context, channelID int64) {
@@ -1501,6 +1502,11 @@ func (u *Updater) deliverChannelPost(ctx context.Context, channelID int64, userI
 		availableMinIDs[member.UserID] = member.AvailableMinID
 	}
 
+	// A later post has its own notification; pushing it from here as well would
+	// send it twice.
+	if throughPts := store.ChannelPostThroughFromContext(ctx); throughPts > 0 {
+		currentPts = min(currentPts, throughPts)
+	}
 	floor := currentPts - 1
 	if afterPts, ok := store.ChannelPostBatchFromContext(ctx); ok {
 		floor = min(floor, afterPts)
