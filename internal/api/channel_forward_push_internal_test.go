@@ -5,6 +5,8 @@ import (
 	"crypto/sha256"
 	"log/slog"
 	"slices"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -152,11 +154,11 @@ func TestForwardIntoChannelPushesEveryPost(t *testing.T) {
 }
 
 // forwardPushFixture is a channel of admin with one connected subscriber.
-func forwardPushFixture(t *testing.T) (s *store.Store, dsn string, admin, subscriber store.User, channel store.Channel) {
+func forwardPushFixture(t *testing.T, opts ...store.Option) (s *store.Store, dsn string, admin, subscriber store.User, channel store.Channel) {
 	t.Helper()
 	ctx := context.Background()
 	dsn = pgtest.DSN(t)
-	s, err := store.Open(ctx, dsn, pgtest.EncKey(), store.WithoutBlobStore())
+	s, err := store.Open(ctx, dsn, pgtest.EncKey(), append(opts, store.WithoutBlobStore())...)
 	if err != nil {
 		t.Fatalf("open store: %v", err)
 	}
@@ -586,6 +588,75 @@ func (b *blockedPushConn) PushTo(ctx context.Context, _ int64, _ bin.Encoder, _ 
 	<-ctx.Done()
 	return false, ctx.Err()
 }
+
+// Delivering poll posts that coalesced with a forward takes the same
+// statements for one poll as for a hundred.
+func TestDeliverChannelPostPollReadsDoNotGrowWithPolls(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	deliver := func(polls int) int64 {
+		t.Helper()
+		tracer := &statementTally{}
+		s, dsn, admin, subscriber, channel := forwardPushFixture(t, store.WithQueryTracer(tracer))
+		before, err := s.ChannelState(ctx, channel.ID)
+		if err != nil {
+			t.Fatalf("channel pts: %v", err)
+		}
+		draft := store.PollDraft{Question: []byte("Ready?"), Answers: []store.PollAnswer{
+			{Option: []byte("a"), Text: []byte("Yes")}, {Option: []byte("b"), Text: []byte("No")},
+		}}
+		for i := range polls {
+			if _, _, _, _, err = s.PostChannelPollAs(ctx, channel.ID, admin.ID, int64(1000+i), "", draft, 0, store.QuoteRequest{}); err != nil {
+				t.Fatalf("post poll: %v", err)
+			}
+		}
+		forwardTextPosts(t, s, channel.ID, admin.ID, 1)
+
+		conn := &fakePushConn{}
+		u := &Updater{h: testHandlers(s), log: slog.New(slog.DiscardHandler)}
+		tracer.statements.Store(0)
+		u.deliverChannelPost(store.WithChannelPostBatch(ctx, before), channel.ID, []int64{subscriber.ID},
+			func(int64) []pushConn { return []pushConn{conn} })
+		statements := tracer.statements.Load()
+
+		shown := 0
+		for _, batch := range conn.got {
+			for _, update := range batch.Updates {
+				up, ok := update.(*tg.UpdateNewChannelMessage)
+				if !ok {
+					continue
+				}
+				message, ok := up.Message.(*tg.Message)
+				if !ok {
+					continue
+				}
+				if media, ok := message.Media.(*tg.MessageMediaPoll); ok && len(media.Poll.Answers) == 2 {
+					shown++
+				}
+			}
+		}
+		if got := len(pushedPostPts(conn.got)); got != polls+1 || shown != polls {
+			t.Fatalf("pushed %d posts with %d polls, want %d with %d", got, shown, polls+1, polls)
+		}
+		if !strings.HasPrefix(dsn, "sqlite:") && statements == 0 {
+			t.Fatal("the tracer saw no statements")
+		}
+		return statements
+	}
+
+	if one, hundred := deliver(1), deliver(100); one != hundred {
+		t.Fatalf("delivery statements = %d for one poll, %d for 100", one, hundred)
+	}
+}
+
+type statementTally struct{ statements atomic.Int64 }
+
+func (c *statementTally) TraceQueryStart(ctx context.Context, _ *pgx.Conn, _ pgx.TraceQueryStartData) context.Context {
+	c.statements.Add(1)
+	return ctx
+}
+
+func (*statementTally) TraceQueryEnd(context.Context, *pgx.Conn, pgx.TraceQueryEndData) {}
 
 // A channel's mark outlives delivery of others, and is dropped only once the
 // cache has turned over twice without it.

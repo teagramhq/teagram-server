@@ -934,23 +934,16 @@ func (h *handlers) attachChannelPollViews(ctx context.Context, viewerID, channel
 	if err != nil {
 		return err
 	}
-	for _, localID := range pollIDs {
-		poll, err := h.store.PollForMessage(ctx, viewerID, store.PollMessageRef{
-			PeerType: store.PeerTypeChannel,
-			PeerID:   channelID,
-			LocalID:  localID,
-		})
-		if errors.Is(err, store.ErrNotMember) || errors.Is(err, store.ErrMessageInvalid) {
-			continue
-		}
-		if err != nil {
-			return err
-		}
-		for i := range messages {
-			if messages[i].LocalID == localID {
-				messages[i].Poll = &poll
-				break
-			}
+	if len(pollIDs) == 0 {
+		return nil
+	}
+	polls, err := h.store.ChannelPollViews(ctx, viewerID, channelID, pollIDs)
+	if err != nil {
+		return err
+	}
+	for i := range messages {
+		if poll, ok := polls[messages[i].LocalID]; ok {
+			messages[i].Poll = poll
 		}
 	}
 	return nil
