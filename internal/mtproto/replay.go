@@ -341,7 +341,9 @@ func (r *rpcReplayCache) assign(authKey, session, msgID, userID int64) {
 func (c *Conn) claimBindResult(userID int64) {
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
+	// Only the first adoption names the bind's owner, even when it is nobody.
 	c.rpcReplay.assign(c.authKey.IntID(), c.sessionID, c.bindResultMsgID, userID)
+	c.bindResultMsgID = 0
 }
 
 // record stores the encoded rpc_result sent for msgID. A result over the

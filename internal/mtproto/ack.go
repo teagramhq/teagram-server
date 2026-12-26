@@ -441,8 +441,9 @@ type frameHold struct {
 	// what they are acknowledged under. Guarded by writeMu.
 	waiting   [][]proto.Message
 	admission *readAheadAckAdmission
-	// waitingLapse is the msg_id of the change the waiting entries stop at, when
-	// its age can end that wait, else 0. Read by the peer reader.
+	// waitingLapse is the msg_id of the oldest change that waiting or blocked
+	// acknowledgements stop at until it grows too old, else 0. Read by the peer
+	// reader.
 	waitingLapse atomic.Int64
 	// blocked is the acknowledgement of the change dispatch holds behind
 	// concurrent requests, owed once it can no longer run. Guarded by writeMu.
@@ -521,16 +522,14 @@ func (h *frameHold) eligibleLocked(messages []proto.Message) (n int, lapses int6
 }
 
 // blocksLocked reports whether entry m is, or as a nested container carries, a
-// request that can still change the authorization. One older than oldest is
-// refused unexecuted, unless dispatch has already taken it up.
+// request that can still change the authorization.
 func (h *frameHold) blocksLocked(m proto.Message, oldest time.Time) (bool, int64) {
 	if h.unlisted {
 		return true, 0
 	}
-	body := &bin.Buffer{Buf: m.Body}
-	if typeID, err := body.PeekID(); err == nil && typeID == proto.MessageContainerTypeID {
+	if isContainer(m) {
 		var container proto.MessageContainer
-		if err := container.Decode(body); err != nil {
+		if err := container.Decode(&bin.Buffer{Buf: m.Body}); err != nil {
 			return true, 0
 		}
 		for _, inner := range container.Messages {
@@ -540,18 +539,45 @@ func (h *frameHold) blocksLocked(m proto.Message, oldest time.Time) (bool, int64
 		}
 		return false, 0
 	}
+	return h.runnableLocked(m.ID, oldest)
+}
+
+func isContainer(m proto.Message) bool {
+	typeID, err := (&bin.Buffer{Buf: m.Body}).PeekID()
+	return err == nil && typeID == proto.MessageContainerTypeID
+}
+
+// runnableLocked reports whether request msgID can still change the
+// authorization: one older than oldest is refused unexecuted, unless dispatch
+// has already started it. lapses is msgID when its age can end that, else 0.
+func (h *frameHold) runnableLocked(msgID int64, oldest time.Time) (runnable bool, lapses int64) {
+	if h.unlisted {
+		return true, 0
+	}
 	for _, change := range h.pending {
-		if change.msgID == m.ID && (change.running || oldest.IsZero() || !msgIDTime(m.ID).Before(oldest)) {
-			return true, m.ID
+		switch {
+		case change.msgID != msgID:
+		case change.running || oldest.IsZero():
+			return true, 0
+		case !msgIDTime(msgID).Before(oldest):
+			return true, msgID
 		}
 	}
 	return false, 0
 }
 
-// queueContainerAcks acknowledges ahead of their turn the entries of a container
-// that no change holds back. A hold keeps the rest, to acknowledge them once the
-// changes ahead are refused.
-func (c *Conn) queueContainerAcks(admission *readAheadAckAdmission, messages []proto.Message) {
+// earlierLapse returns the lapse that comes first, where 0 is none.
+func earlierLapse(a, b int64) int64 {
+	if a == 0 || (b != 0 && b < a) {
+		return b
+	}
+	return a
+}
+
+// queueContainerAcks acknowledges ahead of their turn the entries of the
+// container sent as wrapperID that no change holds back. A hold keeps the rest,
+// to acknowledge them once the changes ahead are refused.
+func (c *Conn) queueContainerAcks(admission *readAheadAckAdmission, wrapperID int64, messages []proto.Message) {
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
 	hold := c.frameHold
@@ -559,34 +585,65 @@ func (c *Conn) queueContainerAcks(admission *readAheadAckAdmission, messages []p
 		c.queueAckRecordsLocked(admission, containerAcks(messages)...)
 		return
 	}
+	// A nested container gives up its place to its entries in one step, so
+	// nothing behind it is released in between.
+	hold.takeFrontLocked(wrapperID)
 	if len(messages) > 0 {
 		hold.waiting = append(hold.waiting, messages)
-		c.releaseWaitingLocked(hold)
 	}
+	c.releaseWaitingLocked(hold)
+}
+
+// takeFrontLocked removes entry msgID from the waiting ones if it is next, and
+// reports whether it was.
+func (h *frameHold) takeFrontLocked(msgID int64) bool {
+	if len(h.waiting) == 0 {
+		return false
+	}
+	level := &h.waiting[len(h.waiting)-1]
+	if (*level)[0].ID != msgID {
+		return false
+	}
+	if *level = (*level)[1:]; len(*level) == 0 {
+		h.waiting = h.waiting[:len(h.waiting)-1]
+	}
+	return true
 }
 
 // releaseWaitingLocked acknowledges what waits on the hold and nothing holds
 // back any more. writeMu must be held.
 func (c *Conn) releaseWaitingLocked(h *frameHold) {
 	var acks []queuedAck
-	// Dispatch has taken this one up, so only its own outcome matters.
-	if h.blocked != nil && !h.mayChangeLocked(h.blocked.messageID) {
-		acks = append(acks, *h.blocked)
-		h.blocked = nil
-	}
 	var lapses int64
-	// A change dispatch has taken up is ahead of every waiting entry.
-	if !slices.ContainsFunc(h.pending, func(change authorizationChange) bool { return change.running }) {
-		for len(h.waiting) > 0 {
-			level := &h.waiting[len(h.waiting)-1]
-			var n int
-			n, lapses = h.eligibleLocked(*level)
-			acks = append(acks, containerAcks((*level)[:n])...)
-			if *level = (*level)[n:]; len(*level) > 0 {
-				break
-			}
-			h.waiting = h.waiting[:len(h.waiting)-1]
+	oldest := h.oldestMsgTime()
+	// Dispatch has taken this one up, so only whether it can still run matters.
+	if h.blocked != nil {
+		if runnable, at := h.runnableLocked(h.blocked.messageID, oldest); runnable {
+			lapses = at
+		} else {
+			acks = append(acks, *h.blocked)
+			h.blocked = nil
 		}
+	}
+	// A change dispatch has taken up is ahead of every waiting entry.
+	ahead := false
+	for _, change := range h.pending {
+		if !change.taken && !change.running {
+			continue
+		}
+		if runnable, at := h.runnableLocked(change.msgID, oldest); runnable {
+			ahead, lapses = true, earlierLapse(lapses, at)
+		}
+	}
+	for !ahead && len(h.waiting) > 0 {
+		level := &h.waiting[len(h.waiting)-1]
+		n, at := h.eligibleLocked(*level)
+		acks = append(acks, containerAcks((*level)[:n])...)
+		if *level = (*level)[n:]; len(*level) > 0 {
+			lapses = earlierLapse(lapses, at)
+			break
+		}
+		h.waiting = h.waiting[:len(h.waiting)-1]
 	}
 	c.queueAckRecordsLocked(h.admission, acks...)
 	h.waitingLapse.Store(lapses)
@@ -615,6 +672,7 @@ func (c *Conn) ackBeforeBarrier(req *Request, rpcTypeID uint32) bool {
 	defer c.writeMu.Unlock()
 	if hold := c.frameHold; hold != nil && hold.mayChangeLocked(req.MsgID) {
 		hold.blocked = &ack
+		c.releaseWaitingLocked(hold)
 		return false
 	}
 	c.queueAckRecordsLocked(req.ackAdmission, ack)
@@ -636,22 +694,24 @@ func (c *Conn) leaveBarrier() bool {
 }
 
 // takeContainerEntry reports whether the entry dispatch is taking up has been
-// acknowledged. One still waiting is left for dispatch to acknowledge.
+// acknowledged. One still waiting is left for dispatch to acknowledge. A nested
+// container stays in place until its entries replace it.
 func (c *Conn) takeContainerEntry(msgID int64) bool {
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
 	hold := c.frameHold
-	if hold == nil || len(hold.waiting) == 0 {
+	if hold == nil {
 		return true
 	}
-	level := &hold.waiting[len(hold.waiting)-1]
-	if (*level)[0].ID != msgID {
+	for i := range hold.pending {
+		if hold.pending[i].msgID == msgID {
+			hold.pending[i].taken = true
+		}
+	}
+	if n := len(hold.waiting); n > 0 && isContainer(hold.waiting[n-1][0]) {
 		return true
 	}
-	if *level = (*level)[1:]; len(*level) == 0 {
-		hold.waiting = hold.waiting[:len(hold.waiting)-1]
-	}
-	return false
+	return !hold.takeFrontLocked(msgID)
 }
 
 // holdAdoptedChanges judges the frame again under the identity a bind of its own

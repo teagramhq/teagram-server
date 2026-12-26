@@ -1126,6 +1126,129 @@ func TestExpiredContainerChangeReleasesEntriesBehindIt(t *testing.T) {
 	})
 }
 
+// A change held behind a concurrent request that grows too old to execute is
+// acknowledged, with what follows it, though the request is still running.
+func TestExpiredChangeAtABarrierIsAcknowledged(t *testing.T) {
+	t.Parallel()
+	for name, container := range map[string]bool{"separate frames": false, "container": true} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				now := time.Now().Unix() << 32
+				// The logOut has two seconds left when it arrives.
+				logOutID := time.Now().Add(-msgIDMaxPast+2*time.Second).Unix()<<32 + 4
+				searchID, freshID, containerID := now, now+8, now+12
+				search := make(chan struct{})
+				var logOuts atomic.Int32
+				store := &logoutReadAheadAckStore{key: ackTestKey()}
+				s := serveCheckedHoldRelease(t, store.key, store, ConcurrentRPCBarriers(concurrentCounters(func(c *Conn, req *Request) error {
+					switch req.MsgID {
+					case searchID:
+						<-search
+					case logOutID:
+						logOuts.Add(1)
+					}
+					return c.SendResult(req, &tg.BoolTrue{})
+				}), tg.AuthLogOutRequestTypeID))
+
+				frames := []sentFrame{
+					{searchID, &tg.MessagesGetSearchCountersRequest{Peer: &tg.InputPeerEmpty{}}},
+					{logOutID, &tg.AuthLogOutRequest{}},
+					{freshID, &tg.HelpGetConfigRequest{}},
+				}
+				if container {
+					messages := make([]proto.Message, len(frames))
+					for i, frame := range frames {
+						messages[i] = containerMessage(t, frame.msgID, frame.body)
+					}
+					frames = []sentFrame{{containerID, &proto.MessageContainer{Messages: messages}}}
+				}
+				for _, frame := range frames {
+					s.send(frame.msgID, frame.body)
+				}
+
+				if s.ackedAtDeadline(logOutID) {
+					t.Error("acknowledged a logOut that could still run")
+				}
+				time.Sleep(2 * time.Second)
+				if !s.ackedAtDeadline(logOutID) {
+					t.Error("the expired logOut was not acknowledged while the search ran")
+				}
+				if !hasAckMessageID(t, s.wire.registrationTestFrameConn, s.key, freshID) {
+					t.Error("the request behind the expired logOut was not acknowledged while the search ran")
+				}
+
+				close(search)
+				s.close()
+				if got := logOuts.Load(); got != 0 {
+					t.Errorf("logOut ran %d times, want 0", got)
+				}
+			})
+		})
+	}
+}
+
+// A concurrent request finishing does not acknowledge what is behind a change
+// dispatch is still holding for another one.
+func TestFinishedRequestDoesNotAcknowledgePastAChangeAtABarrier(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		const firstID, secondID, logOutID, lastID, containerID = 1 << 32, 2 << 32, 3 << 32, 4 << 32, 5 << 32
+		first, second := make(chan struct{}), make(chan struct{})
+		s := serveHoldRelease(t, &logoutReadAheadAckStore{key: ackTestKey()}, ConcurrentRPCBarriers(concurrentCounters(func(c *Conn, req *Request) error {
+			switch req.MsgID {
+			case firstID:
+				<-first
+			case secondID:
+				<-second
+			}
+			return c.SendResult(req, &tg.BoolTrue{})
+		}), tg.AuthLogOutRequestTypeID))
+
+		search := &tg.MessagesGetSearchCountersRequest{Peer: &tg.InputPeerEmpty{}}
+		s.send(containerID, &proto.MessageContainer{Messages: []proto.Message{
+			containerMessage(t, firstID, search),
+			containerMessage(t, secondID, search),
+			containerMessage(t, logOutID, &tg.AuthLogOutRequest{}),
+			containerMessage(t, lastID, &tg.HelpGetConfigRequest{}),
+		}})
+		close(first)
+		synctest.Wait()
+		if s.ackedAtDeadline(lastID) {
+			t.Error("acknowledged a request behind the logOut while the logOut waited")
+		}
+
+		close(second)
+		s.close()
+	})
+}
+
+// A concurrent request can finish between dispatch taking up a nested container
+// and opening it. What the container carries still holds what follows it.
+func TestNestedContainerHoldsLaterEntriesUntilItIsOpened(t *testing.T) {
+	t.Parallel()
+	const session, logOutID, lastID, nestedID, containerID, otherID = 42, 1 << 32, 2 << 32, 3 << 32, 4 << 32, 5 << 32
+	c := NewTestConn(newRegistrationTestFrameConn(), ackTestKey())
+	c.setSession(session)
+	entries := []proto.Message{
+		containerMessage(t, nestedID, &proto.MessageContainer{Messages: []proto.Message{
+			containerMessage(t, logOutID, &tg.AuthLogOutRequest{}),
+		}}),
+		containerMessage(t, lastID, &tg.HelpGetConfigRequest{}),
+	}
+	req := &Request{SessionID: session, MsgID: containerID, Buf: encodedBody(t, &proto.MessageContainer{Messages: entries})}
+	c.holdFrameAcks(req, true, func() time.Time { return time.Time{} })
+	c.queueContainerAcks(nil, containerID, entries)
+	c.takeContainerEntry(nestedID)
+	c.releaseUnanswered(&Request{SessionID: session, MsgID: otherID})
+
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+	if len(c.pendingAcks) != 0 {
+		t.Errorf("owed %d acknowledgements behind an unopened container, want none", len(c.pendingAcks))
+	}
+}
+
 // A nested container holds back what follows it only when it carries a change.
 func TestOrdinaryNestedContainerDoesNotHoldLaterEntries(t *testing.T) {
 	t.Parallel()

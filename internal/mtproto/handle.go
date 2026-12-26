@@ -586,7 +586,7 @@ func (s *Server) handleWithHandler(c *Conn, req *Request, handler Handler) (err 
 			defer admission.finish()
 		}
 		if c != nil {
-			c.queueContainerAcks(req.ackAdmission, container.Messages)
+			c.queueContainerAcks(req.ackAdmission, req.MsgID, container.Messages)
 		}
 		for i := range container.Messages {
 			// An earlier entry may have committed a temporary key's bind. Later
@@ -768,5 +768,6 @@ func (s *Server) adoptCommittedBinding(c *Conn, admission *rpcAdmission, req *Re
 	req.AuthKeyID = resolved.AuthorizationKeyID()
 	req.KeyKind = AuthKeyTemporaryBound
 	c.holdAdoptedChanges(req, s.oldestExecutableMsgTime)
+	c.claimBindResult(resolved.userID)
 	return nil
 }

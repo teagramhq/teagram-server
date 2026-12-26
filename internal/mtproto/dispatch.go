@@ -561,6 +561,7 @@ type authorizationChange struct {
 	msgID   int64
 	after   int64 // the invokeAfterMsg dependency, 0 when there is none
 	running bool  // taken up by dispatch, so no longer bound by the msg_id window
+	taken   bool  // no longer a waiting container entry, so ahead of all of them
 }
 
 // bodyChanges lists what in a body could change an authorization, whatever key
