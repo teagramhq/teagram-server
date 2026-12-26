@@ -1262,7 +1262,8 @@ func (h *handlers) handleEditMessageAfterReplyOnConn(c *mtproto.Conn, r *mtproto
 	if peerType == store.PeerTypeChannel {
 		pollMedia, isPoll := req.Media.(*tg.InputMediaPoll)
 		if !isPoll {
-			return nil, nil, nil, errMessageIDInvalid
+			res, err := h.editChannelMessage(r, peerID, &req)
+			return res, nil, nil, err
 		}
 		if !pollMedia.Poll.Closed {
 			return nil, nil, nil, errPollInvalid

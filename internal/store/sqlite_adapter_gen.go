@@ -13874,6 +13874,28 @@ func (q *sqliteQuerier) UpdateAdminSessionActivity(ctx context.Context, arg db.U
 	return convertedResult, nil
 }
 
+func (q *sqliteQuerier) UpdateChannelMessageText(ctx context.Context, arg db.UpdateChannelMessageTextParams) (int64, error) {
+	sqliteArg0, err := sqliteConvert[dbsqlite.UpdateChannelMessageTextParams](arg)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero int64
+		return zero, err
+	}
+	sqliteResult, err := q.queries.UpdateChannelMessageText(ctx, sqliteArg0)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero int64
+		return zero, err
+	}
+	convertedResult, err := sqliteConvert[int64](sqliteResult)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero int64
+		return zero, err
+	}
+	return convertedResult, nil
+}
+
 func (q *sqliteQuerier) UpdateChannelParticipantBan(ctx context.Context, arg db.UpdateChannelParticipantBanParams) (int64, error) {
 	sqliteArg0, err := sqliteConvert[dbsqlite.UpdateChannelParticipantBanParams](arg)
 	if err != nil {

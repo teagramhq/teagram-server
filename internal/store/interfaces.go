@@ -769,6 +769,7 @@ type Querier interface {
 	UnreadCountForOwner(ctx context.Context, ownerID int64) (db.UnreadCountForOwnerRow, error)
 	UnsaveSavedGIF(ctx context.Context, arg db.UnsaveSavedGIFParams) (int64, error)
 	UpdateAdminSessionActivity(ctx context.Context, arg db.UpdateAdminSessionActivityParams) (int64, error)
+	UpdateChannelMessageText(ctx context.Context, arg db.UpdateChannelMessageTextParams) (int64, error)
 	UpdateChannelParticipantBan(ctx context.Context, arg db.UpdateChannelParticipantBanParams) (int64, error)
 	UpdateChannelParticipantRole(ctx context.Context, arg db.UpdateChannelParticipantRoleParams) (int64, error)
 	UpdateChannelPostMarker(ctx context.Context, arg db.UpdateChannelPostMarkerParams) (int64, error)

@@ -1391,7 +1391,7 @@ func (h *handlers) buildChannelUpdates(ctx context.Context, channelID, viewerID 
 		msgs[message.LocalID] = message
 	}
 
-	peers, err := h.addChannelEvents(ctx, &b, channelID, viewerID, events, visibleEvents, msgs, broadcast)
+	peers, err := h.addChannelEvents(ctx, &b, channelID, viewerID, events, visibleEvents, msgs, broadcast, !broadcast)
 	if err != nil {
 		return channelBatch{}, err
 	}
@@ -1410,17 +1410,31 @@ func (h *handlers) buildChannelUpdates(ctx context.Context, channelID, viewerID 
 // serialisation of channel events for members and non-members alike. events is
 // the whole window read, msgs the posts it names with their polls attached. It
 // returns the user ids the updates reference.
+//
+// An edit update carries the post's reactions, because clients drop the ones an
+// edited message arrives without.
 func (h *handlers) addChannelEvents(
 	ctx context.Context,
 	b *channelBatch,
 	channelID, viewerID int64,
 	events, visibleEvents []store.ChannelEvent,
 	msgs map[int64]store.ChannelMessage,
-	broadcast bool,
+	broadcast, canListReactions bool,
 ) (map[int64]bool, error) {
 	// Load files only for live messages; tombstones carry identity only.
 	chMsgs := slices.Collect(maps.Values(msgs))
 	files, err := h.loadChannelFiles(ctx, chMsgs)
+	if err != nil {
+		return nil, err
+	}
+
+	var editedIDs []int64
+	for _, ev := range visibleEvents {
+		if ev.Type == store.EventEdit {
+			editedIDs = append(editedIDs, ev.LocalID)
+		}
+	}
+	reactions, err := h.store.ChannelMessageReactionsByMessageIDs(ctx, channelID, viewerID, editedIDs)
 	if err != nil {
 		return nil, err
 	}
@@ -1433,6 +1447,11 @@ func (h *handlers) addChannelEvents(
 		}
 		if up == nil {
 			continue
+		}
+		if edit, ok := up.(*tg.UpdateEditChannelMessage); ok {
+			if message, ok := edit.Message.(*tg.Message); ok {
+				message.SetReactions(channelReactionsToTL(reactions[ev.LocalID], canListReactions))
+			}
 		}
 		if ev.Type == store.EventNewMessage {
 			if message := msgs[ev.LocalID]; !message.Deleted && message.FromID == viewerID && message.RandomID != 0 {

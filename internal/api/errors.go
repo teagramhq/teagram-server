@@ -94,6 +94,9 @@ var (
 	errNewPasswordBad = rpcErr(400, "NEW_PASSWORD_BAD")
 	// errMessageIDInvalid rejects edit/delete of an absent or non-owned message.
 	errMessageIDInvalid = rpcErr(400, "MESSAGE_ID_INVALID")
+	// errMessageNotModified is the answer clients expect to a channel edit that
+	// changes nothing.
+	errMessageNotModified = rpcErr(400, "MESSAGE_NOT_MODIFIED")
 	// errQuoteTextInvalid rejects a reply quoting text that the message it
 	// replies to, which the sender can read, does not hold.
 	errQuoteTextInvalid = rpcErr(400, "QUOTE_TEXT_INVALID")

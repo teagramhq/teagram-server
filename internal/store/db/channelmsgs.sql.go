@@ -3520,3 +3520,35 @@ func (q *Queries) TombstoneChannelMessage(ctx context.Context, arg TombstoneChan
 	}
 	return result.RowsAffected(), nil
 }
+
+const updateChannelMessageText = `-- name: UpdateChannelMessageText :execrows
+UPDATE channel_messages
+SET message = $1,
+    entities = NULLIF($2::text, '')::jsonb,
+    edit_date = now()
+WHERE channel_id = $3::bigint
+  AND local_id = $4::bigint
+  AND deleted = false
+`
+
+type UpdateChannelMessageTextParams struct {
+	Message   string
+	Entities  string
+	ChannelID int64
+	LocalID   int64
+}
+
+// UpdateChannelMessageText replaces a live post's text and formatting. The
+// caller holds channel_state and has authorized the edit.
+func (q *Queries) UpdateChannelMessageText(ctx context.Context, arg UpdateChannelMessageTextParams) (int64, error) {
+	result, err := q.db.Exec(ctx, updateChannelMessageText,
+		arg.Message,
+		arg.Entities,
+		arg.ChannelID,
+		arg.LocalID,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}

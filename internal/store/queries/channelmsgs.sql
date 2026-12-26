@@ -58,6 +58,17 @@ VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, NULLIF(sqlc.arg(entities)::text, '')
 UPDATE channel_messages SET edit_date = now()
 WHERE channel_id = $1 AND local_id = $2 AND deleted = false;
 
+-- UpdateChannelMessageText replaces a live post's text and formatting. The
+-- caller holds channel_state and has authorized the edit.
+-- name: UpdateChannelMessageText :execrows
+UPDATE channel_messages
+SET message = sqlc.arg(message),
+    entities = NULLIF(sqlc.arg(entities)::text, '')::jsonb,
+    edit_date = now()
+WHERE channel_id = sqlc.arg(channel_id)::bigint
+  AND local_id = sqlc.arg(local_id)::bigint
+  AND deleted = false;
+
 -- name: InsertChannelCreateMessage :exec
 INSERT INTO channel_messages (channel_id, local_id, from_id, message, action_type)
 VALUES ($1, $2, $3, $4, 1);

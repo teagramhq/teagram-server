@@ -147,8 +147,9 @@ func (s *Store) readPublicChannel(
 }
 
 // completePublicChannelRead withholds the channel's picture from the posts read
-// and adds their polls. Only the history and by-id posts get reaction counts: a
-// difference renders none, and counting them reads every reaction on the posts.
+// and adds their polls. Only the history and by-id posts get reaction counts
+// here, as counting them reads every reaction on the posts; a difference loads
+// them for edited posts alone, when it renders them.
 func completePublicChannelRead(ctx context.Context, qtx Querier, userID int64, read *PublicChannelRead) error {
 	var posts []int64
 	for i, m := range read.Messages {

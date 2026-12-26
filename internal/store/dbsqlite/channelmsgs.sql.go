@@ -3258,6 +3258,8 @@ const setChannelMessageEditDate = `-- name: SetChannelMessageEditDate :execrows
 UPDATE channel_messages SET edit_date = sqlite_now_unix_micros()
 WHERE channel_id = ?1 AND local_id = ?2 AND deleted = false;
 
+
+
 `
 
 type SetChannelMessageEditDateParams struct {
@@ -3292,6 +3294,39 @@ type TombstoneChannelMessageParams struct {
 
 func (q *Queries) TombstoneChannelMessage(ctx context.Context, arg TombstoneChannelMessageParams) (int64, error) {
 	result, err := q.db.ExecContext(ctx, tombstoneChannelMessage, arg.ChannelID, arg.LocalID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
+const updateChannelMessageText = `-- name: UpdateChannelMessageText :execrows
+UPDATE channel_messages
+SET message = ?1,
+    entities = CAST(NULLIF(CAST(?2 AS TEXT), '') AS TEXT),
+    edit_date = sqlite_now_unix_micros()
+WHERE channel_id = CAST(?3 AS INTEGER)
+  AND local_id = CAST(?4 AS INTEGER)
+  AND deleted = false;
+
+`
+
+type UpdateChannelMessageTextParams struct {
+	Message   string
+	Entities  string
+	ChannelID int64
+	LocalID   int64
+}
+
+// UpdateChannelMessageText replaces a live post's text and formatting. The
+// caller holds channel_state and has authorized the edit.
+func (q *Queries) UpdateChannelMessageText(ctx context.Context, arg UpdateChannelMessageTextParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, updateChannelMessageText,
+		arg.Message,
+		arg.Entities,
+		arg.ChannelID,
+		arg.LocalID,
+	)
 	if err != nil {
 		return 0, err
 	}

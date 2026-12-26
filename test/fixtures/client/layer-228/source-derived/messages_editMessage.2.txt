@@ -1,0 +1,11 @@
+# source: derived from teagram-desktop b14d386727689a20de057385799954960ea841e4
+# Telegram/SourceFiles/api/api_editing.cpp: text edit of a channel post with no link preview
+request: { messages.editMessage flags: 2050
+  no_webpage: YES [ BY BIT 1 IN FIELD flags ],
+  peer: { inputPeerChannel
+    channel_id: <N> [LONG],
+    access_hash: REDACTED [LONG],
+  },
+  id: <N> [INT],
+  message: "Hello, followers!" [STRING],
+},
