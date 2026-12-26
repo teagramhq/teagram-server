@@ -806,7 +806,7 @@ type FileMediaRightsForPostRow struct {
 // a restart, exactly as the send that created it was.
 //
 // stored is deliberately not in the predicate. The caller takes
-// LockFileForReference right after this read, and a row that disappears in
+// LockFilesForReference right after this read, and a row that disappears in
 // between is reported by that lock as a missing file rather than by a missing
 // rights row, so the two races answer identically.
 func (q *Queries) FileMediaRightsForPost(ctx context.Context, id int64) (FileMediaRightsForPostRow, error) {
@@ -1106,7 +1106,7 @@ type LockFileForEraseRow struct {
 
 // LockFileForErase takes one files row exclusively, or reports nothing when
 // another transaction holds it. It is the eraser's half of the M17 interlock:
-// LockFileForReference above takes the same row FOR SHARE on every path that
+// LockFilesForReference above takes the same row FOR SHARE on every path that
 // writes a reference, so the two modes conflict and the orders are the only
 // two possible.
 //
@@ -1143,34 +1143,6 @@ func (q *Queries) LockFileForErase(ctx context.Context, id int64) (LockFileForEr
 	return i, err
 }
 
-const lockFileForReference = `-- name: LockFileForReference :one
-SELECT id FROM files WHERE id = ?1;
-
-
-
-
-
-`
-
-// LockFileForReference is the M17 interlock. messages.file_id has no foreign
-// key and the pool runs at READ COMMITTED, so a reference insert is invisible
-// to a concurrent reader and no re-read of the reference set can see one in
-// flight. The files row is therefore the lock object: every path that writes a
-// non-zero messages.file_id takes this inside the transaction that inserts the
-// referencing row(s), and an eraser takes the same row FOR UPDATE before
-// deleting it, so the two orders are the only two possible and each is correct.
-//
-// Shared, not exclusive: concurrent references to one file are ordinary traffic
-// and must not serialize behind each other. Returning no row is the fail-closed
-// branch — the caller aborts rather than writing a reference to a file that is
-// not there to lock.
-func (q *Queries) LockFileForReference(ctx context.Context, id int64) (int64, error) {
-	row := q.db.QueryRowContext(ctx, lockFileForReference, id)
-	var id_2 int64
-	err := row.Scan(&id_2)
-	return id_2, err
-}
-
 const lockFileForUploadGrantCleanup = `-- name: LockFileForUploadGrantCleanup :one
 SELECT id FROM files WHERE id = ?1;
 
@@ -1195,6 +1167,48 @@ func (q *Queries) LockFileForUploadGrantCleanup(ctx context.Context, id int64) (
 	var id_2 int64
 	err := row.Scan(&id_2)
 	return id_2, err
+}
+
+const lockFilesForReference = `-- name: LockFilesForReference :many
+SELECT id FROM files WHERE id IN (SELECT value FROM json_each(CAST(?1 AS TEXT))) ORDER BY id;
+
+
+
+
+
+`
+
+// LockFilesForReference is the M17 interlock. messages.file_id has no foreign
+// key and the pool runs at READ COMMITTED, so a reference insert is invisible
+// to a concurrent reader and no re-read of the reference set can see one in
+// flight. The files row is therefore the lock object: every path that writes a
+// non-zero messages.file_id takes this inside the transaction that inserts the
+// referencing row(s), and an eraser takes the same row FOR UPDATE before
+// deleting it, so the two orders are the only two possible and each is correct.
+// A batch takes all its rows in one statement, in ascending id order.
+//
+// Shared, not exclusive: concurrent references to one file are ordinary traffic
+// and must not serialize behind each other. A missing row is the fail-closed
+// branch — the caller aborts rather than writing a reference to a file that is
+// not there to lock.
+func (q *Queries) LockFilesForReference(ctx context.Context, ids []int64) ([]int64, error) {
+	rows, err := q.db.QueryContext(ctx, lockFilesForReference, ids)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []int64
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		items = append(items, id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
 }
 
 const lockPhotoFileForAttach = `-- name: LockPhotoFileForAttach :one

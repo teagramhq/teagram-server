@@ -1281,14 +1281,16 @@ func lockFileRefs(ctx context.Context, qtx Querier, ids ...int64) error {
 			live = append(live, id)
 		}
 	}
-	for _, id := range ascendingUnique(live) {
-		_, err := qtx.LockFileForReference(ctx, id)
-		switch {
-		case errors.Is(err, pgx.ErrNoRows):
-			return ErrFileMissing
-		case err != nil:
-			return fmt.Errorf("lock file %d: %w", id, err)
-		}
+	live = ascendingUnique(live)
+	if len(live) == 0 {
+		return nil
+	}
+	locked, err := qtx.LockFilesForReference(ctx, live)
+	if err != nil {
+		return fmt.Errorf("lock files %v: %w", live, err)
+	}
+	if len(locked) != len(live) {
+		return ErrFileMissing
 	}
 	return nil
 }

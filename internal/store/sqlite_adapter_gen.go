@@ -9277,6 +9277,28 @@ func (q *sqliteQuerier) LockChannelForReaction(ctx context.Context, channelID in
 	return convertedResult, nil
 }
 
+func (q *sqliteQuerier) LockFilesForReference(ctx context.Context, ids []int64) ([]int64, error) {
+	sqliteArg0, err := sqliteConvert[[]int64](ids)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []int64
+		return zero, err
+	}
+	sqliteResult, err := q.queries.LockFilesForReference(ctx, sqliteArg0)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []int64
+		return zero, err
+	}
+	convertedResult, err := sqliteConvert[[]int64](sqliteResult)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []int64
+		return zero, err
+	}
+	return convertedResult, nil
+}
+
 func (q *sqliteQuerier) LockLiveUsers(ctx context.Context, ids []int64) ([]int64, error) {
 	sqliteArg0, err := sqliteConvert[[]int64](ids)
 	if err != nil {
@@ -9382,28 +9404,6 @@ func (q *sqliteQuerier) LockFileForErase(ctx context.Context, id int64) (db.Lock
 	if err != nil {
 		err = normalizeSQLiteQueryError(err)
 		var zero db.LockFileForEraseRow
-		return zero, err
-	}
-	return convertedResult, nil
-}
-
-func (q *sqliteQuerier) LockFileForReference(ctx context.Context, id int64) (int64, error) {
-	sqliteArg0, err := sqliteConvert[int64](id)
-	if err != nil {
-		err = normalizeSQLiteQueryError(err)
-		var zero int64
-		return zero, err
-	}
-	sqliteResult, err := q.queries.LockFileForReference(ctx, sqliteArg0)
-	if err != nil {
-		err = normalizeSQLiteQueryError(err)
-		var zero int64
-		return zero, err
-	}
-	convertedResult, err := sqliteConvert[int64](sqliteResult)
-	if err != nil {
-		err = normalizeSQLiteQueryError(err)
-		var zero int64
 		return zero, err
 	}
 	return convertedResult, nil

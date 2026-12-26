@@ -25,8 +25,9 @@ func (c *forwardStatementCounter) TraceQueryStart(ctx context.Context, _ *pgx.Co
 func (*forwardStatementCounter) TraceQueryEnd(context.Context, *pgx.Conn, pgx.TraceQueryEndData) {}
 
 // The destination's lock is held for the whole batch, so what a forward and its
-// retry ask of the database does not grow with the number of posts. The tracer
-// sees PostgreSQL only; on SQLite this covers the batch itself.
+// retry ask of the database does not grow with the number of posts, nor with
+// the number of files they carry. The tracer sees PostgreSQL only; on SQLite
+// this covers the batch itself.
 func TestForwardChannelMessagesStatementsDoNotGrowWithPosts(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
@@ -47,13 +48,18 @@ func TestForwardChannelMessagesStatementsDoNotGrowWithPosts(t *testing.T) {
 		t.Fatalf("create channel: %v", err)
 	}
 
-	statements := func(size int) [3]int64 {
+	nextRandomID := int64(0)
+	statements := func(size int, withFiles bool) [3]int64 {
 		t.Helper()
 		sources := make([]store.ForwardSource, size)
 		randomIDs := make([]int64, size)
 		for i := range sources {
 			sources[i] = store.ForwardSource{FromID: owner.ID, Date: time.Now(), Text: fmt.Sprintf("note %d", i), SourceID: int64(i + 1)}
-			randomIDs[i] = int64(size*1000 + i)
+			if withFiles {
+				sources[i].FileID = storedFile(t, s, owner.ID).ID
+			}
+			nextRandomID++
+			randomIDs[i] = nextRandomID
 		}
 		var counts [3]int64
 		counter.statements.Store(0)
@@ -63,8 +69,12 @@ func TestForwardChannelMessagesStatementsDoNotGrowWithPosts(t *testing.T) {
 			t.Fatalf("forward %d = %d posts, %v", size, len(posts), err)
 		}
 		for i, post := range posts {
+			var fileID int64
+			if post.Message.FileID != nil {
+				fileID = *post.Message.FileID
+			}
 			if post.Duplicate || post.Message.Message != sources[i].Text || post.Pts != posts[0].Pts+i ||
-				post.Message.LocalID != posts[0].Message.LocalID+int64(i) {
+				post.Message.LocalID != posts[0].Message.LocalID+int64(i) || fileID != sources[i].FileID {
 				t.Fatalf("post %d of %d = %+v", i, size, post)
 			}
 		}
@@ -83,12 +93,14 @@ func TestForwardChannelMessagesStatementsDoNotGrowWithPosts(t *testing.T) {
 		return counts
 	}
 
-	one, hundred := statements(1), statements(100)
-	if one != hundred {
-		t.Fatalf("statements for forward, retry and write path retry = %v for 1 post, %v for 100", one, hundred)
-	}
-	if !strings.HasPrefix(dsn, "sqlite:") && one[0] == 0 {
-		t.Fatal("the tracer saw no statements")
+	for _, withFiles := range []bool{false, true} {
+		one, hundred := statements(1, withFiles), statements(100, withFiles)
+		if one != hundred {
+			t.Fatalf("statements for forward, retry and write path retry with files %v = %v for 1 post, %v for 100", withFiles, one, hundred)
+		}
+		if !strings.HasPrefix(dsn, "sqlite:") && one[0] == 0 {
+			t.Fatal("the tracer saw no statements")
+		}
 	}
 }
 
