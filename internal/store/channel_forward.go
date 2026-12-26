@@ -50,39 +50,55 @@ type ChannelForwardOptions struct {
 
 // ChannelForwardRetry answers a forward whose every random_id is already stored
 // in the channel. The caller's right to post is checked first, so a random_id
-// answers nothing to somebody who may not post. complete is false when any item
-// is new, and then nothing is returned.
+// answers nothing to somebody who may not post. fresh indexes the items that are
+// not stored yet; when there is any, no posts are returned.
 func (s *Store) ChannelForwardRetry(
 	ctx context.Context, channelID, userID int64, randomIDs []int64,
-) (posts []ChannelForwardedPost, complete bool, err error) {
+) (posts []ChannelForwardedPost, fresh []int, err error) {
 	if channelID == 0 || userID == 0 || len(randomIDs) == 0 {
-		return nil, false, ErrMessageInvalid
+		return nil, nil, ErrMessageInvalid
 	}
 	tx, err := s.begin(ctx)
 	if err != nil {
-		return nil, false, fmt.Errorf("begin channel forward retry: %w", err)
+		return nil, nil, fmt.Errorf("begin channel forward retry: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }() //nolint:errcheck // no-op after commit
 	qtx := s.queriesForTx(tx)
 
 	if _, err = lockChannelForForward(ctx, qtx, channelID, userID); err != nil {
-		return nil, false, err
+		return nil, nil, err
 	}
 	if _, err = checkChannelMediaPostRights(ctx, qtx, channelID, userID); err != nil {
-		return nil, false, err
+		return nil, nil, err
 	}
 	held, err := heldChannelForwards(ctx, qtx, channelID, userID, randomIDs)
 	if err != nil {
-		return nil, false, err
+		return nil, nil, err
+	}
+	if fresh = freshChannelForwards(randomIDs, held); len(fresh) > 0 {
+		return nil, fresh, nil
 	}
 	for _, randomID := range randomIDs {
-		post, ok := held[randomID]
-		if !ok {
-			return nil, false, nil
-		}
-		posts = append(posts, post)
+		posts = append(posts, held[randomID])
 	}
-	return posts, true, nil
+	return posts, nil, nil
+}
+
+// freshChannelForwards indexes the items that become posts: those whose
+// random_id is neither held nor taken by an earlier item of the batch.
+func freshChannelForwards(randomIDs []int64, held map[int64]ChannelForwardedPost) []int {
+	var fresh []int
+	seen := make(map[int64]bool)
+	for i, randomID := range randomIDs {
+		if _, ok := held[randomID]; ok || seen[randomID] {
+			continue
+		}
+		if randomID != 0 {
+			seen[randomID] = true
+		}
+		fresh = append(fresh, i)
+	}
+	return fresh
 }
 
 // lockChannelForForward takes the destination's channel_state lock. Somebody
@@ -218,18 +234,7 @@ func (s *Store) ForwardChannelMessages(
 	if err != nil {
 		return nil, err
 	}
-	// fresh indexes the items that become posts.
-	var fresh []int
-	seen := make(map[int64]bool)
-	for i, randomID := range randomIDs {
-		if _, ok := held[randomID]; ok || seen[randomID] {
-			continue
-		}
-		if randomID != 0 {
-			seen[randomID] = true
-		}
-		fresh = append(fresh, i)
-	}
+	fresh := freshChannelForwards(randomIDs, held)
 	if len(fresh) == 0 {
 		posts := make([]ChannelForwardedPost, len(randomIDs))
 		for i, randomID := range randomIDs {

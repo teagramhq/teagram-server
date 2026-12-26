@@ -80,10 +80,10 @@ func TestForwardChannelMessagesStatementsDoNotGrowWithPosts(t *testing.T) {
 			}
 		}
 		counter.statements.Store(0)
-		held, complete, err := s.ChannelForwardRetry(ctx, channel.ID, owner.ID, randomIDs)
+		held, fresh, err := s.ChannelForwardRetry(ctx, channel.ID, owner.ID, randomIDs)
 		counts[1] = counter.statements.Load()
-		if err != nil || !complete || len(held) != size || held[size-1].Pts != posts[size-1].Pts {
-			t.Fatalf("retry %d = %d posts, %v, %v", size, len(held), complete, err)
+		if err != nil || len(fresh) != 0 || len(held) != size || held[size-1].Pts != posts[size-1].Pts {
+			t.Fatalf("retry %d = %d posts, %v, %v", size, len(held), fresh, err)
 		}
 		counter.statements.Store(0)
 		again, err := s.ForwardChannelMessages(ctx, channel.ID, owner.ID, sources, randomIDs, store.ChannelForwardOptions{})
@@ -264,9 +264,9 @@ func TestForwardChannelMessagesRightsRetryAndBatch(t *testing.T) {
 	if err != nil || len(posts) != 2 {
 		t.Fatalf("forward = %+v, %v", posts, err)
 	}
-	retried, complete, err := s.ChannelForwardRetry(ctx, group.ID, member.ID, []int64{11, 12})
-	if err != nil || !complete || len(retried) != 2 || retried[0].Pts != posts[0].Pts || retried[1].Message.LocalID != posts[1].Message.LocalID {
-		t.Fatalf("retry = %+v, %v, %v", retried, complete, err)
+	retried, fresh, err := s.ChannelForwardRetry(ctx, group.ID, member.ID, []int64{11, 12})
+	if err != nil || len(fresh) != 0 || len(retried) != 2 || retried[0].Pts != posts[0].Pts || retried[1].Message.LocalID != posts[1].Message.LocalID {
+		t.Fatalf("retry = %+v, %v, %v", retried, fresh, err)
 	}
 	again, err := s.ForwardChannelMessages(ctx, group.ID, member.ID, two, []int64{11, 12}, options)
 	if err != nil || len(again) != 2 || !again[0].Duplicate || !again[1].Duplicate {

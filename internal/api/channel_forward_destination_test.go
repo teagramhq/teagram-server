@@ -1445,3 +1445,63 @@ func TestUploadedPhotoRecordsItsDigest(t *testing.T) {
 		t.Fatalf("uploaded photo digest = %+v, %v", files, err)
 	}
 }
+
+// General refuses a batch with a new file before it reads any photo of it. A
+// file the channel already holds under its random_id is not new, so the photos
+// beside it are still hashed.
+func TestForwardFileAndPhotoIntoDemoGeneralChatReadsNoBlob(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	s := openStore(t)
+	general := createGeneralChat(t, s)
+	other := mustUser(t, s, "+15555662025")
+	creator := general.CreatorID
+	blobs := &readCountingBlobs{Store: newBlobs(t)}
+	document := savedForwardFile(t, s, other.ID, false)
+	file := chatText(t, s, creator, other.ID, 1, "file", document.ID)
+	// The first photo has no bytes in the blob store, so any read of it fails.
+	lost := photoWithoutDigest(t, s, other.ID, 10)
+	lostPhoto := chatText(t, s, creator, other.ID, 2, "", lost.ID)
+	kept := photoWithoutDigest(t, s, other.ID, 10)
+	if _, err := blobs.Put(ctx, blob.Key(kept.ID), strings.NewReader("ten bytes!")); err != nil {
+		t.Fatalf("store photo bytes: %v", err)
+	}
+	keptPhoto := chatText(t, s, creator, other.ID, 3, "", kept.ID)
+	request := func(randomIDs []int64, ids ...int) *tg.MessagesForwardMessagesRequest {
+		return &tg.MessagesForwardMessagesRequest{
+			FromPeer: api.InputPeerUser(creator, other.ID), ID: ids, RandomID: randomIDs,
+			ToPeer: api.InputPeerChannel(creator, general.ID),
+		}
+	}
+	pts := func() int {
+		t.Helper()
+		value, err := s.ChannelState(ctx, general.ID)
+		if err != nil {
+			t.Fatalf("General pts: %v", err)
+		}
+		return value
+	}
+
+	before := pts()
+	_, err := api.ForwardMessagesForTestWithDemoGeneralChat(s, creator, request([]int64{9001, 9002}, file, lostPhoto), blobs)
+	rpcError(t, err, "PEER_ID_INVALID")
+	if got := blobs.reads.Load(); got != 0 {
+		t.Errorf("blob reads = %d, want 0", got)
+	}
+	if after := pts(); after != before {
+		t.Fatalf("refused forward moved pts %d to %d", before, after)
+	}
+
+	// Stored while General's limits were off.
+	if _, err = api.ForwardMessagesForTest(s, creator, request([]int64{9003}, file)); err != nil {
+		t.Fatalf("forward file: %v", err)
+	}
+	before = pts()
+	_, err = api.ForwardMessagesForTestWithDemoGeneralChat(s, creator, request([]int64{9003, 9004}, file, keptPhoto), blobs)
+	if err != nil {
+		t.Fatalf("retry with a new photo: %v", err)
+	}
+	if after := pts(); after != before+1 {
+		t.Fatalf("retry with a new photo moved pts %d to %d, want one step", before, after)
+	}
+}

@@ -32,11 +32,11 @@ func (h *handlers) forwardToChannel(
 	}
 
 	// A full retry answers without a rate limit token, after the rights check.
-	posts, complete, err := h.store.ChannelForwardRetry(r.Ctx, channelID, r.UserID, req.RandomID)
+	posts, fresh, err := h.store.ChannelForwardRetry(r.Ctx, channelID, r.UserID, req.RandomID)
 	if err != nil {
 		return nil, nil, h.channelForwardError(r, channelID, err)
 	}
-	if complete {
+	if len(fresh) == 0 {
 		return h.channelForwardReply(r, channelID, posts, req.RandomID)
 	}
 
@@ -47,7 +47,7 @@ func (h *handlers) forwardToChannel(
 	if err != nil {
 		return nil, nil, err
 	}
-	opts, err := h.channelForwardOptions(r, channelID, sources)
+	opts, err := h.channelForwardOptions(r, channelID, sources, fresh)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -73,7 +73,7 @@ func (h *handlers) notifyChannelForward(ctx context.Context, channelID int64, po
 // channelForwardOptions applies the demo General chat's limits to a forward
 // into it, to every item, as the send handlers apply them to a send.
 func (h *handlers) channelForwardOptions(
-	r *mtproto.Request, channelID int64, sources []store.ForwardSource,
+	r *mtproto.Request, channelID int64, sources []store.ForwardSource, fresh []int,
 ) (store.ChannelForwardOptions, error) {
 	if !h.demoGeneralChatEnabled {
 		return store.ChannelForwardOptions{}, nil
@@ -86,7 +86,7 @@ func (h *handlers) channelForwardOptions(
 	if !isGeneral {
 		return store.ChannelForwardOptions{}, nil
 	}
-	digests, err := h.forwardPhotoDigests(r, sources)
+	digests, err := h.forwardPhotoDigests(r, sources, fresh)
 	if err != nil {
 		return store.ChannelForwardOptions{}, err
 	}
@@ -139,8 +139,11 @@ func demoGeneralForwardAdmit(
 
 // forwardPhotoDigests hashes the photos among sources whose file rows carry no
 // content digest and records it, so each is read once. It runs ahead of the
-// write, which holds the destination's lock.
-func (h *handlers) forwardPhotoDigests(r *mtproto.Request, sources []store.ForwardSource) (map[int64][]byte, error) {
+// write, which holds the destination's lock. It reads nothing when a fresh item
+// is a file, which the write refuses.
+func (h *handlers) forwardPhotoDigests(
+	r *mtproto.Request, sources []store.ForwardSource, fresh []int,
+) (map[int64][]byte, error) {
 	digests := make(map[int64][]byte)
 	// The duplicate limit that needs them does not apply to the tailnet.
 	if r.Tailnet() {
@@ -159,6 +162,11 @@ func (h *handlers) forwardPhotoDigests(r *mtproto.Request, sources []store.Forwa
 	if err != nil {
 		h.log.Error("load forwarded photos", "user_id", r.UserID, "err", err)
 		return nil, errInternal
+	}
+	for _, i := range fresh {
+		if file, ok := files[sources[i].FileID]; ok && file.Kind != store.FileKindPhoto {
+			return digests, nil
+		}
 	}
 	var missing []store.File
 	for _, file := range files {
