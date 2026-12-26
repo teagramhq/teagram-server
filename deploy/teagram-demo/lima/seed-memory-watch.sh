@@ -46,7 +46,8 @@ postgres_memory_line() {
 
 # anon, shmem and kernel memory: what the kernel cannot reclaim under the cap.
 postgres_unreclaimable_bytes() {
-  awk '$1 == "anon" || $1 == "shmem" || $1 == "kernel" { sum += $2; found++ }
+  awk '($1 == "anon" || $1 == "shmem" || $1 == "kernel") && $2 ~ /^[0-9]+$/ {
+      sum += $2; found += !seen[$1]++ }
     END { if (found != 3) exit 1; printf "%.0f\n", sum }' "$1/memory.stat"
 }
 
@@ -71,6 +72,12 @@ report_postgres_seed_headroom() {
     printf 'FAIL PostgreSQL memory headroom phase=%s headroom=%s minimum=%s oom_kill=%s\n' \
       "$phase" "$headroom" "$SEED_POSTGRES_MIN_HEADROOM_BYTES" "$oom_kill" |
       tee -a "$REPORT_FILE" >&2
+    return 1
+  fi
+  # A reading taken after the seed exited says nothing about its peak.
+  if ((SEED_POSTGRES_PEAK_UNRECLAIMABLE == 0)); then
+    printf 'FAIL PostgreSQL memory headroom phase=%s: no sample while the seed ran\n' \
+      "$phase" | tee -a "$REPORT_FILE" >&2
     return 1
   fi
 }
@@ -220,16 +227,22 @@ watch_seed_postgres() {
       fi
       return 1
     fi
-    if line=$(postgres_memory_line "$cgroup" "$seconds" "$phase" 2>/dev/null); then
-      printf '%s\n' "$line" | tee -a "$REPORT_FILE"
-      unreclaimable=$(awk '{ for (i = 1; i <= NF; i++) { split($i, kv, "=");
-        if (kv[1] == "anon" || kv[1] == "shmem" || kv[1] == "kernel") sum += kv[2] } } END { print sum + 0 }' <<<"$line")
-      if ((unreclaimable > SEED_POSTGRES_PEAK_UNRECLAIMABLE)); then
-        SEED_POSTGRES_PEAK_UNRECLAIMABLE=$unreclaimable
-        if processes=$(postgres_process_lines "$cgroup" 2>/dev/null); then
-          last_processes=$processes
-          printf '%s\n' "$processes" | tee -a "$REPORT_FILE"
-        fi
+    if ! line=$(postgres_memory_line "$cgroup" "$seconds" "$phase") ||
+      ! unreclaimable=$(postgres_unreclaimable_bytes "$cgroup"); then
+      printf 'FAIL PostgreSQL memory headroom phase=%s: could not sample the cgroup\n' \
+        "$phase" | tee -a "$REPORT_FILE" >&2
+      if ! kill_seed_container; then
+        printf 'failed to stop demo-seed after a PostgreSQL memory sample failed\n' \
+          | tee -a "$REPORT_FILE" >&2
+      fi
+      return 1
+    fi
+    printf '%s\n' "$line" | tee -a "$REPORT_FILE"
+    if ((unreclaimable > SEED_POSTGRES_PEAK_UNRECLAIMABLE)); then
+      SEED_POSTGRES_PEAK_UNRECLAIMABLE=$unreclaimable
+      if processes=$(postgres_process_lines "$cgroup" 2>/dev/null); then
+        last_processes=$processes
+        printf '%s\n' "$processes" | tee -a "$REPORT_FILE"
       fi
     fi
     sleep 2

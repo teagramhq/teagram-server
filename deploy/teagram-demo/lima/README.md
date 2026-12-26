@@ -293,8 +293,8 @@ checkpoints measured at PR head `fcea355e`.
 
 Each seed phase is also gated while it runs. The report's `seed-postgres-headroom`
 line gives the phase's highest sampled unreclaimable memory, and the phase fails
-with `FAIL PostgreSQL memory headroom` below 14,000,000 bytes of headroom or on a
-new `oom_kill`. teagramd connects with `default_query_exec_mode=cache_describe`
+with `FAIL PostgreSQL memory headroom` below 14,000,000 bytes of headroom, on a
+new `oom_kill`, or when a sample cannot be read in full. teagramd connects with `default_query_exec_mode=cache_describe`
 because cached server-side plans on its three pooled connections filled the cap
 during the reseed; do not drop that parameter without new seed measurements.
 

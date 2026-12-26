@@ -1167,16 +1167,18 @@ SH
 
 run_seed_runner_oom_report_case
 
-# Runs one seed phase against a fixed cgroup. anon sets the unreclaimable bytes;
-# a nonzero oom_kill is raised by the seed just before it fails.
+# Runs one seed phase. live is the memory.stat the watcher samples while the seed
+# runs; the seed exits only after that sample, leaving far less in use. A nonzero
+# oom_kill is raised by the seed just before it fails.
 run_seed_headroom_case() {
-  local description=$1 anon=$2 oom_kill=$3 expected=$4 pattern=$5 name=$6
+  local description=$1 live=$2 oom_kill=$3 expected=$4 pattern=$5 name=$6
   local fixture=$TMP_DIR/seed-headroom-$name report=$TMP_DIR/seed-headroom-$name.txt
   local harness=$TMP_DIR/seed-headroom-$name-test.sh output=$TMP_DIR/seed-headroom-$name.out
   mkdir -p "$fixture"
   printf 'low 0\nhigh 0\nmax 0\noom 0\noom_kill 0\n' > "$fixture/memory.events"
   printf '0\n' > "$fixture/memory.current"
-  printf 'anon %s\nfile 0\nkernel 0\nshmem 0\n' "$anon" > "$fixture/memory.stat"
+  printf '%b' "$live" > "$fixture/memory.stat"
+  printf 'anon 1000000\nfile 0\nkernel 0\nshmem 0\n' > "$fixture/memory.stat.after"
   printf '71303168\n' > "$fixture/memory.max"
   : > "$fixture/cgroup.procs"
   cat > "$harness" <<'SH'
@@ -1196,6 +1198,12 @@ compose() {
   case ${1:-} in
     ps) printf 'postgres-container\n' ;;
     --profile)
+      local waited=0
+      until [[ -e $fixture/sampled || -e $fixture/seed-killed ]]; do
+        ((++waited < 1000)) || return 3
+        command sleep 0.01
+      done
+      cp "$fixture/memory.stat.after" "$fixture/memory.stat"
       ((oom_kill == 0)) && return 0
       printf 'low 0\nhigh 0\nmax 1\noom 1\noom_kill %s\n' "$oom_kill" > "$fixture/memory.events.tmp"
       mv "$fixture/memory.events.tmp" "$fixture/memory.events"
@@ -1214,12 +1222,21 @@ docker() {
         *) return 1 ;;
       esac
       ;;
-    logs | ps | kill) ;;
+    ps) [[ -e $fixture/seed-killed ]] || printf 'seed-container\n' ;;
+    kill)
+      cp "$fixture/memory.stat.after" "$fixture/memory.stat"
+      touch "$fixture/seed-killed"
+      ;;
+    logs) ;;
     *) printf 'unexpected docker command: %s\n' "$*" >&2; return 2 ;;
   esac
 }
 
-sleep() { command sleep 0.01; }
+# The watcher sleeps 2 seconds only after it has taken a sample.
+sleep() {
+  [[ ${1:-} != 2 ]] || touch "$fixture/sampled"
+  command sleep 0.01
+}
 SH
   sed -n '/^run_demo_seed() {$/,/^}$/p' "$SCRIPT_DIR/test-startup-memory.sh" >> "$harness"
   cat >> "$harness" <<'SH'
@@ -1241,11 +1258,46 @@ SH
 
 # 71303168 - 14000000 = 57303168 unreclaimable bytes is the most a phase may use.
 run_seed_headroom_case 'Lima seed phase passes with 14 MB of PostgreSQL headroom' \
-  57303168 0 0 '^seed-postgres-headroom phase=reseed .* headroom=14000000 ' at-minimum
+  'anon 57303168\nkernel 0\nshmem 0\n' 0 0 \
+  '^seed-postgres-headroom phase=reseed .* headroom=14000000 ' at-minimum
 run_seed_headroom_case 'Lima seed phase fails by name below 14 MB of PostgreSQL headroom' \
-  57303169 0 1 '^FAIL PostgreSQL memory headroom phase=reseed headroom=13999999 ' below-minimum
+  'anon 57303169\nkernel 0\nshmem 0\n' 0 1 \
+  '^FAIL PostgreSQL memory headroom phase=reseed headroom=13999999 ' below-minimum
+run_seed_headroom_case 'Lima seed phase gates the peak sampled while the seed ran' \
+  'anon 45000000\nshmem 14000000\nkernel 5000000\n' 0 1 \
+  '^FAIL PostgreSQL memory headroom phase=reseed headroom=7303168 ' live-peak
 run_seed_headroom_case 'Lima seed phase names a backend OOM kill that only failed a query' \
-  1000000 1 1 '^FAIL PostgreSQL memory headroom phase=reseed .* oom_kill=1$' oom-kill
+  'anon 1000000\nkernel 0\nshmem 0\n' 1 1 \
+  '^FAIL PostgreSQL memory headroom phase=reseed .* oom_kill=1$' oom-kill
+run_seed_headroom_case 'Lima seed phase fails by name when a sample lacks a memory counter' \
+  'anon 1000000\nshmem 0\n' 0 1 \
+  '^FAIL PostgreSQL memory headroom phase=reseed: could not sample the cgroup$' missing-counter
+run_seed_headroom_case 'Lima seed phase fails by name when a memory counter is not a number' \
+  'anon unknown\nkernel 0\nshmem 0\n' 0 1 \
+  '^FAIL PostgreSQL memory headroom phase=reseed: could not sample the cgroup$' bad-counter
+
+run_seed_unsampled_case() {
+  local fixture=$TMP_DIR/seed-headroom-unsampled report=$TMP_DIR/seed-headroom-unsampled.txt
+  local output=$TMP_DIR/seed-headroom-unsampled.out status=0
+  mkdir -p "$fixture"
+  printf 'oom_kill 0\n' > "$fixture/memory.events"
+  printf 'anon 1000000\nkernel 0\nshmem 0\n' > "$fixture/memory.stat"
+  printf '71303168\n' > "$fixture/memory.max"
+  # shellcheck disable=SC2016
+  REPORT_FILE=$report bash -c 'set -Eeuo pipefail
+source "$1"
+report_postgres_seed_headroom "$2" reseed 0' _ "$SCRIPT_DIR/seed-memory-watch.sh" "$fixture" \
+    > "$output" 2>&1 || status=$?
+  if [[ $status == 1 ]] && grep -Fxq \
+    'FAIL PostgreSQL memory headroom phase=reseed: no sample while the seed ran' "$report"; then
+    ok 'Lima seed phase fails by name without a sample taken while the seed ran'
+  else
+    not_ok 'Lima seed phase fails by name without a sample taken while the seed ran'
+    cat "$output" >&2
+  fi
+}
+
+run_seed_unsampled_case
 
 run_seed_postgres_stop_case() {
   local fixture=$TMP_DIR/seed-watch-postgres-stop report=$TMP_DIR/seed-watch-postgres-stop.txt
