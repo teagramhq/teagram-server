@@ -452,15 +452,19 @@ func TestDeliverChannelPostNeverGoesBackOnALateNotification(t *testing.T) {
 	t.Parallel()
 	for name, c := range map[string]struct {
 		deliveredBefore bool
-		slotTaken       bool  // another channel takes the slot before the late one
-		want            []int // pts pushed, counted from the channel's pts at the start
+		// Another channel, whose id differs by a power of two, is delivered
+		// before the batch or before the late notification.
+		otherBeforeBatch bool
+		otherBeforeLate  bool
+		want             []int // pts pushed, counted from the channel's pts at the start
 	}{
 		// The replica knows where it stopped, so the batch carries the post.
 		"after an earlier delivery": {deliveredBefore: true, want: []int{1, 2, 3, 3}},
 		// It does not, so the client pulls the post over the gap.
 		"first delivery": {want: []int{2, 3, 3}},
-		// What was pushed is forgotten, so only the newest post is safe.
-		"after another channel took its slot": {slotTaken: true, want: []int{2, 3, 3}},
+		// Each channel keeps its own progress.
+		"another channel before the batch":             {otherBeforeBatch: true, want: []int{2, 3, 3}},
+		"another channel before the late notification": {otherBeforeLate: true, want: []int{2, 3, 3}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -492,9 +496,13 @@ func TestDeliverChannelPostNeverGoesBackOnALateNotification(t *testing.T) {
 			if _, err = s.ForwardChannelMessages(ctx, channel.ID, admin.ID, sources, []int64{2, 3}, store.ChannelForwardOptions{}); err != nil {
 				t.Fatalf("forward: %v", err)
 			}
+			other := channel.ID + 1<<14
+			if c.otherBeforeBatch {
+				u.rememberChannelPushed(other, 1)
+			}
 			deliver(store.WithChannelPostBatch(ctx, start+1)) // the forward's
-			if c.slotTaken {
-				u.channelPushedSlot(channel.ID).Store(&channelPushMark{channelID: channel.ID + channelPushedSlots})
+			if c.otherBeforeLate {
+				u.rememberChannelPushed(other, 1)
 			}
 			deliver(store.WithChannelPostBatch(ctx, start)) // the post's, late
 
@@ -509,11 +517,28 @@ func TestDeliverChannelPostNeverGoesBackOnALateNotification(t *testing.T) {
 	}
 }
 
-// A coalesced batch longer than one window is delivered to its end.
-func TestDeliverChannelPostContinuesPastOneWindow(t *testing.T) {
+// A batch longer than one window goes out as its last window, in one fan-out:
+// subscribers that stop reading share its deadline and cost the others nothing.
+func TestDeliverChannelPostSharesOneDeadlineAcrossSubscribers(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 	s, _, admin, subscriber, channel := forwardPushFixture(t)
+	hash, err := s.CreateChannelInvite(ctx, channel.ID, admin.ID)
+	if err != nil {
+		t.Fatalf("create invite: %v", err)
+	}
+	ids := make([]int64, 1, 3)
+	ids[0] = subscriber.ID
+	for _, phone := range []string{"+15555662043", "+15555662044"} {
+		user, userErr := s.CreateUser(ctx, phone)
+		if userErr != nil {
+			t.Fatalf("create subscriber: %v", userErr)
+		}
+		if _, _, err = s.JoinChannelByInvite(ctx, hash, user.ID); err != nil {
+			t.Fatalf("join channel: %v", err)
+		}
+		ids = append(ids, user.ID)
+	}
 	before, err := s.ChannelState(ctx, channel.ID)
 	if err != nil {
 		t.Fatalf("channel pts: %v", err)
@@ -521,18 +546,63 @@ func TestDeliverChannelPostContinuesPastOneWindow(t *testing.T) {
 	const posts = maxDiffEvents + 1
 	forwardTextPosts(t, s, channel.ID, admin.ID, posts)
 
+	healthy := &fakePushConn{}
+	blocked := []*blockedPushConn{{}, {}}
+	conns := map[int64]pushConn{ids[0]: blocked[0], ids[1]: blocked[1], ids[2]: healthy}
 	u := &Updater{h: testHandlers(s), log: slog.New(slog.DiscardHandler)}
-	conn := &fakePushConn{}
-	u.deliverChannelPost(store.WithChannelPostBatch(ctx, before), channel.ID, []int64{subscriber.ID},
-		func(int64) []pushConn { return []pushConn{conn} })
+	u.deliverChannelPost(store.WithChannelPostBatch(ctx, before), channel.ID, ids,
+		func(userID int64) []pushConn { return []pushConn{conns[userID]} })
 
-	got := pushedPostPts(conn.got)
-	want := make([]int, posts)
+	want := make([]int, maxDiffEvents)
 	for i := range want {
-		want[i] = before + i + 1
+		want[i] = before + posts - maxDiffEvents + i + 1
 	}
-	if !slices.Equal(got, want) {
-		t.Fatalf("pushed %d posts in %d batches, want %d in order", len(got), len(conn.got), posts)
+	if got := pushedPostPts(healthy.got); !slices.Equal(got, want) {
+		t.Fatalf("pushed %d posts in %d batches, want the last %d", len(got), len(healthy.got), maxDiffEvents)
+	}
+	for i, conn := range blocked {
+		if len(conn.deadlines) != 1 {
+			t.Fatalf("blocked subscriber %d was written to %d times, want once", i, len(conn.deadlines))
+		}
+	}
+	if !blocked[0].deadlines[0].Equal(blocked[1].deadlines[0]) {
+		t.Fatalf("blocked subscribers got deadlines %v and %v, want one", blocked[0].deadlines[0], blocked[1].deadlines[0])
+	}
+}
+
+// blockedPushConn is a subscriber that stopped reading: a write to it lasts
+// until its deadline.
+type blockedPushConn struct {
+	fakePushConn
+
+	deadlines []time.Time
+}
+
+func (*blockedPushConn) WriteTimeout() time.Duration { return time.Second }
+
+func (b *blockedPushConn) PushTo(ctx context.Context, _ int64, _ bin.Encoder, _ int) (bool, error) {
+	deadline, _ := ctx.Deadline()
+	b.deadlines = append(b.deadlines, deadline)
+	<-ctx.Done()
+	return false, ctx.Err()
+}
+
+// A channel's mark outlives delivery of others, and is dropped only once the
+// cache has turned over twice without it.
+func TestChannelPushedMarksAreBounded(t *testing.T) {
+	t.Parallel()
+	u := &Updater{}
+	const active, idle = 1, 2
+	u.rememberChannelPushed(idle, 7)
+	for i := range 3 * channelPushedGeneration {
+		u.rememberChannelPushed(active, i)
+		u.rememberChannelPushed(int64(i+3), 1)
+	}
+	if pts, ok := u.channelPushedPts(active); !ok || pts != 3*channelPushedGeneration-1 {
+		t.Fatalf("active channel mark = %d, %v", pts, ok)
+	}
+	if _, ok := u.channelPushedPts(idle); ok {
+		t.Fatal("idle channel is still remembered")
 	}
 }
 

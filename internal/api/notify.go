@@ -41,9 +41,8 @@ type Updater struct {
 	// are prepared but before the transient push. Production leaves it nil.
 	channelPollVoteBeforePushHook func()
 	// channelPushed holds where recent channel post deliveries on this replica
-	// ran to, in the slot channelPushedSlot picks. A channel's deliveries never
-	// run concurrently; channels that share a slot replace each other's entry.
-	channelPushed         [channelPushedSlots]atomic.Pointer[channelPushMark]
+	// ran to. It is nil until the first one.
+	channelPushed         atomic.Pointer[channelPushMarks]
 	recoverySlots         chan struct{}
 	recoveryWG            sync.WaitGroup
 	recoveryScanEpoch     uint64
@@ -52,16 +51,40 @@ type Updater struct {
 	recoveryClaimHook func(*mtproto.Conn)
 }
 
-// channelPushedSlots bounds what an Updater remembers about channel deliveries.
-const channelPushedSlots = 1 << 14
+// channelPushedGeneration is how many channels one generation of delivery marks
+// takes. Two generations are kept, so a channel is forgotten only after at least
+// that many others were delivered since its own last delivery.
+const channelPushedGeneration = 1 << 13
 
-type channelPushMark struct {
-	channelID int64
-	pts       int
+// channelPushMarks maps a channel id to the pts its deliveries ran to. A
+// channel's deliveries never run concurrently; different channels' do.
+type channelPushMarks struct {
+	recent, previous *sync.Map
+	added            atomic.Int64
 }
 
-func (u *Updater) channelPushedSlot(channelID int64) *atomic.Pointer[channelPushMark] {
-	return &u.channelPushed[uint64(channelID)%channelPushedSlots] //nolint:gosec // G115: only picks a slot
+func (u *Updater) channelPushedPts(channelID int64) (int, bool) {
+	marks := u.channelPushed.Load()
+	if marks == nil {
+		return 0, false
+	}
+	value, ok := marks.recent.Load(channelID)
+	if !ok && marks.previous != nil {
+		value, ok = marks.previous.Load(channelID)
+	}
+	pts, isPts := value.(int)
+	return pts, ok && isPts
+}
+
+func (u *Updater) rememberChannelPushed(channelID int64, pts int) {
+	marks := u.channelPushed.Load()
+	if marks == nil {
+		u.channelPushed.CompareAndSwap(nil, &channelPushMarks{recent: &sync.Map{}})
+		marks = u.channelPushed.Load()
+	}
+	if _, known := marks.recent.Swap(channelID, pts); !known && marks.added.Add(1) == channelPushedGeneration {
+		u.channelPushed.CompareAndSwap(marks, &channelPushMarks{recent: &sync.Map{}, previous: marks.recent})
+	}
 }
 
 // NewUpdater builds an Updater over the store and the server's session registry.
@@ -1481,12 +1504,13 @@ func (u *Updater) pushTypingToUsers(ctx context.Context, userIDs []int64, fromID
 // included when they belong to the snapshot.
 //
 // Writes publish after their own commit, so notifications can arrive out of
-// commit order. Once this replica has delivered a channel, the next window
-// starts where that one ended: it carries whatever committed in between, and a
-// late notification cannot send an older pts after a newer one. If another
-// channel has since taken the slot, only the newest event is pushed. A duplicate
-// UpdateNewChannelMessage is safe (the client dedups on pts); a missed one is
-// backfilled by the next getChannelDifference.
+// commit order. While this replica remembers where it delivered a channel to,
+// the next window starts there: it carries whatever committed in between, and a
+// late notification cannot send an older pts after a newer one. A window never
+// reaches further back than maxDiffEvents, so each subscriber gets one push and
+// all of them share one fan-out. A duplicate UpdateNewChannelMessage is safe
+// (the client dedups on pts); a missed one is backfilled by the next
+// getChannelDifference.
 func (u *Updater) DeliverChannelPost(ctx context.Context, channelID int64) {
 	userIDs := u.registry.LiveUserIDs()
 	u.deliverChannelPost(ctx, channelID, userIDs, func(userID int64) []pushConn {
@@ -1528,39 +1552,23 @@ func (u *Updater) deliverChannelPost(ctx context.Context, channelID int64, userI
 	if afterPts, ok := store.ChannelPostBatchFromContext(ctx); ok {
 		floor = min(floor, afterPts)
 	}
-	slot := u.channelPushedSlot(channelID)
-	pushedPts := currentPts
-	switch last := slot.Load(); {
-	case last == nil:
-		// Nothing was pushed for this channel, so no window can go back.
-	case last.channelID != channelID:
-		// What was pushed for this channel may be forgotten.
-		floor = currentPts - 1
-	default:
-		if currentPts-last.pts <= maxDiffEvents {
-			// The newest event is repeated when nothing is new.
-			floor = min(last.pts, currentPts-1)
-		} else {
-			// Too far behind to replay: one window goes out and the client
-			// pulls the rest.
-			floor = max(floor, currentPts-maxDiffEvents)
-		}
-		pushedPts = max(pushedPts, last.pts)
+	if last, ok := u.channelPushedPts(channelID); ok {
+		// The newest event is repeated when nothing is new.
+		floor = min(last, currentPts-1)
 	}
-
+	// Anything older than one window the client pulls over the pts gap.
+	floor = max(floor, currentPts-maxDiffEvents)
 	u.deliverChannel(ctx, members, time.Now(), connsFor,
 		func(memberID int64, fromPts int) (channelBatch, error) {
 			return u.h.buildChannelUpdates(ctx, channelID, memberID, max(fromPts, floor), maxDiffEvents, currentPts, broadcast, availableMinIDs[memberID])
 		},
 	)
-	slot.Store(&channelPushMark{channelID: channelID, pts: pushedPts})
+	u.rememberChannelPushed(channelID, currentPts)
 }
 
 // deliverChannel is the testable core of DeliverChannelPost. For each
-// non-banned member that has live conns it calls build with the member's
-// JoinPts as the floor hint and pushes the resulting updates to each conn. A
-// truncated window is pushed before the next one is built from where it ended,
-// so no post waits for a later notification and windows arrive in order.
+// non-banned member that has live conns it calls build once (with the member's
+// JoinPts as the floor hint) and pushes the resulting updates to each conn.
 //
 // The callback runs on one bounded listener worker; all pushes for this channel
 // event are inline. The number of members with live conns on this replica is
@@ -1582,40 +1590,34 @@ func (u *Updater) deliverChannel(
 		if len(conns) == 0 {
 			continue
 		}
+		b, err := build(m.UserID, m.JoinPts)
+		if err != nil {
+			u.log.Error("deliver channel build", "user_id", m.UserID, "err", err)
+			continue
+		}
+		if len(b.ups) == 0 {
+			continue
+		}
+		env := &tg.Updates{
+			Updates: b.ups,
+			Users:   b.users,
+			Chats:   b.chats,
+			Date:    int(now.Unix()),
+			Seq:     0,
+		}
 		memberID := m.UserID
-		for fromPts, more := m.JoinPts, true; more; {
-			b, err := build(memberID, fromPts)
-			if err != nil {
-				u.log.Error("deliver channel build", "user_id", memberID, "err", err)
-				break
-			}
-			fromPts, more = b.currentPts, b.more
-			if len(b.ups) > 0 {
-				env := &tg.Updates{
-					Updates: b.ups,
-					Users:   b.users,
-					Chats:   b.chats,
-					Date:    int(now.Unix()),
-					Seq:     0,
-				}
-				for _, c := range conns {
-					// Pass pts=0: this is a channel update; the conn's lastPushedPts
-					// tracks the per-account stream and must not be corrupted by a
-					// channel pts value.
-					pushes = append(pushes, transientPush{
-						owner: memberID,
-						conn:  c,
-						enc:   env,
-						onError: func(err error) {
-							u.log.Info("deliver channel push", "user_id", memberID, "err", err)
-						},
-					})
-				}
-			}
-			if more {
-				u.pushTransientFanout(ctx, pushes)
-				pushes = nil
-			}
+		for _, c := range conns {
+			// Pass pts=0: this is a channel update; the conn's lastPushedPts
+			// tracks the per-account stream and must not be corrupted by a
+			// channel pts value.
+			pushes = append(pushes, transientPush{
+				owner: memberID,
+				conn:  c,
+				enc:   env,
+				onError: func(err error) {
+					u.log.Info("deliver channel push", "user_id", memberID, "err", err)
+				},
+			})
 		}
 	}
 	u.pushTransientFanout(ctx, pushes)
