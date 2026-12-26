@@ -452,6 +452,35 @@ func (s *Store) ChannelPollMessageLocalIDs(ctx context.Context, channelID int64,
 	return rows, nil
 }
 
+// ChannelPollViews returns viewerID's view of the polls on the posts of one
+// channel, by post id. A post without a poll, or one PollForMessage would not
+// show this viewer, has no entry. It runs the same statements however many
+// posts there are.
+func (s *Store) ChannelPollViews(ctx context.Context, viewerID, channelID int64, localIDs []int64) (map[int64]*Poll, error) {
+	tx, err := s.beginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
+	if err != nil {
+		return nil, fmt.Errorf("begin channel poll read: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }() //nolint:errcheck // no-op after commit
+	qtx := s.queriesForTx(tx)
+	member, err := pollChannelMember(ctx, qtx, viewerID, channelID)
+	if errors.Is(err, ErrNotMember) {
+		return map[int64]*Poll{}, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	visible := slices.DeleteFunc(slices.Clone(localIDs), func(id int64) bool { return id <= member.AvailableMinID })
+	polls, err := channelPolls(ctx, qtx, channelID, viewerID, visible)
+	if err != nil {
+		return nil, err
+	}
+	if err = tx.Commit(ctx); err != nil {
+		return nil, fmt.Errorf("commit channel poll read: %w", err)
+	}
+	return polls, nil
+}
+
 // HasPollMessageCopy reports whether an owned message row is linked to a poll.
 // It is for paths that already validated ownership but cannot render a poll,
 // such as forwarding, where treating the poll as its empty text would lose it.
@@ -1016,19 +1045,9 @@ func pollPeerAccess(ctx context.Context, q Querier, viewerID int64, ref PollMess
 		return nil
 	}
 	if ref.PeerType == PeerTypeChannel {
-		row, err := q.ChannelParticipantByUser(ctx, db.ChannelParticipantByUserParams{
-			ChannelID: ref.PeerID,
-			UserID:    viewerID,
-		})
-		switch {
-		case errors.Is(err, pgx.ErrNoRows):
-			return ErrNotMember
-		case err != nil:
-			return fmt.Errorf("poll channel membership: %w", err)
-		}
-		member := channelMemberFromRow(row)
-		if member.Banned(time.Now()) {
-			return ErrNotMember
+		member, err := pollChannelMember(ctx, q, viewerID, ref.PeerID)
+		if err != nil {
+			return err
 		}
 		if ref.LocalID <= member.AvailableMinID {
 			return ErrMessageInvalid
@@ -1043,6 +1062,26 @@ func pollPeerAccess(ctx context.Context, q Querier, viewerID int64, ref PollMess
 		return ErrNotMember
 	}
 	return nil
+}
+
+// pollChannelMember returns the membership that lets viewerID read a channel's
+// polls, or ErrNotMember.
+func pollChannelMember(ctx context.Context, q Querier, viewerID, channelID int64) (ChannelMember, error) {
+	row, err := q.ChannelParticipantByUser(ctx, db.ChannelParticipantByUserParams{
+		ChannelID: channelID,
+		UserID:    viewerID,
+	})
+	switch {
+	case errors.Is(err, pgx.ErrNoRows):
+		return ChannelMember{}, ErrNotMember
+	case err != nil:
+		return ChannelMember{}, fmt.Errorf("poll channel membership: %w", err)
+	}
+	member := channelMemberFromRow(row)
+	if member.Banned(time.Now()) {
+		return ChannelMember{}, ErrNotMember
+	}
+	return member, nil
 }
 
 // lockPollMessage returns only reloaded, undeleted copies whose locked owners

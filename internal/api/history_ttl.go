@@ -155,19 +155,19 @@ func (h *handlers) setChannelHistoryTTLAfterReply(
 	}
 	chats, err := h.loadChannels(r.Ctx, map[int64]bool{channelID: true}, r.UserID)
 	if err != nil {
-		h.notifyChannelPost(r.Ctx, channelID)
+		h.notifyChannelPost(r.Ctx, channelID, pts)
 		h.log.Error("set channel history TTL: load channel", "user_id", r.UserID, "channel_id", channelID, "err", err)
 		return nil, nil, nil, errInternal
 	}
 	users, err := h.loadUsers(r.Ctx, map[int64]bool{r.UserID: true}, r.UserID)
 	if err != nil {
-		h.notifyChannelPost(r.Ctx, channelID)
+		h.notifyChannelPost(r.Ctx, channelID, pts)
 		h.log.Error("set channel history TTL: load user", "user_id", r.UserID, "channel_id", channelID, "err", err)
 		return nil, nil, nil, errInternal
 	}
 	message, err := h.channelMessageToTL(service, r.UserID, nil, !channel.Megagroup, h.dcID)
 	if err != nil {
-		h.notifyChannelPost(r.Ctx, channelID)
+		h.notifyChannelPost(r.Ctx, channelID, pts)
 		h.log.Error("set channel history TTL: render service message", "channel_id", channelID, "local_id", service.LocalID, "err", err)
 		return nil, nil, nil, errInternal
 	}
@@ -180,7 +180,7 @@ func (h *handlers) setChannelHistoryTTLAfterReply(
 		Users: users,
 		Date:  int(service.Date.Unix()),
 	}
-	return result, nil, func() { h.notifyChannelPost(r.Ctx, channelID) }, nil
+	return result, nil, func() { h.notifyChannelPost(r.Ctx, channelID, pts) }, nil
 }
 
 func (h *handlers) mapHistoryTTLError(r *mtproto.Request, peerType string, peerID int64, err error) error {

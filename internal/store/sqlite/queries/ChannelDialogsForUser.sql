@@ -203,6 +203,11 @@ SELECT c.id AS channel_id,
        top.quote_text AS top_quote_text,
        top.quote_entities AS top_quote_entities,
        top.quote_offset AS top_quote_offset,
+       top.fwd_from_id AS top_fwd_from_id,
+       top.fwd_date AS top_fwd_date,
+       top.fwd_channel_id AS top_fwd_channel_id,
+       top.fwd_channel_post AS top_fwd_channel_post,
+       top.fwd_post_author AS top_fwd_post_author,
        EXISTS (
            SELECT 1 FROM user_dialog_pins AS pin
            WHERE pin.owner_id = p.user_id AND pin.peer_type = 3

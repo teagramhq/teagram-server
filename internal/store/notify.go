@@ -897,15 +897,19 @@ func (l *Listener) dispatch(
 			// push workers or be dropped by their bounded queue.
 			evict(ctx, userID, authKeyID)
 		case ChannelPost:
-			channelID, perr := strconv.ParseInt(n.Payload, 10, 64)
+			channelID, afterPts, batch, perr := parseChannelPostPayload(n.Payload)
 			if perr != nil {
 				l.recordInvalidNotification()
 				l.log.Warn("bad tg_channel_post payload", "payload", n.Payload)
 				continue
 			}
 			l.recordValidNotification(ChannelPost)
+			postCtx := ctx
+			if batch {
+				postCtx = WithChannelPostBatch(ctx, afterPts)
+			}
 			l.schedule("post:"+strconv.FormatInt(channelID, 10), notificationTask{
-				ctx:      ctx,
+				ctx:      postCtx,
 				coalesce: true,
 				run: func(ctx context.Context) {
 					channelPost(ctx, channelID)
@@ -1307,6 +1311,38 @@ func sleepCtx(ctx context.Context, d time.Duration) bool {
 // ChannelPostPayload formats a tg_channel_post NOTIFY payload from channelID.
 func ChannelPostPayload(channelID int64) string {
 	return strconv.FormatInt(channelID, 10)
+}
+
+// ChannelPostBatchPayload formats the one tg_channel_post payload for changes
+// committed together, which hold every channel pts after afterPts.
+func ChannelPostBatchPayload(channelID int64, afterPts int) string {
+	return ChannelPostPayload(channelID) + ":" + strconv.Itoa(afterPts)
+}
+
+func parseChannelPostPayload(payload string) (channelID int64, afterPts int, batch bool, err error) {
+	channel, after, batch := strings.Cut(payload, ":")
+	if channelID, err = strconv.ParseInt(channel, 10, 64); err != nil || !batch {
+		return channelID, 0, false, err
+	}
+	afterPts, err = strconv.Atoi(after)
+	return channelID, afterPts, true, err
+}
+
+type channelPostBatchContextKey struct{}
+
+// WithChannelPostBatch marks a channel post delivery as covering every post
+// after afterPts, not only the newest.
+func WithChannelPostBatch(ctx context.Context, afterPts int) context.Context {
+	return context.WithValue(ctx, channelPostBatchContextKey{}, afterPts)
+}
+
+// ChannelPostBatchFromContext returns the pts a batched delivery starts after.
+func ChannelPostBatchFromContext(ctx context.Context) (int, bool) {
+	if ctx == nil {
+		return 0, false
+	}
+	afterPts, ok := ctx.Value(channelPostBatchContextKey{}).(int)
+	return afterPts, ok
 }
 
 // ChannelMembershipPayload formats a tg_updates notification that pushes

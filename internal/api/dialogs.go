@@ -270,6 +270,7 @@ func (h *handlers) handleGetDialogs(r *mtproto.Request) (bin.Encoder, error) {
 	// distinguishes it from the initial request.
 	var channelPeers []tg.ChatClass
 	var channelDialogs []tg.DialogClass
+	fwdChannels := make(map[int64]bool)
 	if firstPage {
 		peers, ds, channelTops, channelBroadcasts, cerr := h.channelDialogs(r.Ctx, r.UserID, req.ExcludePinned)
 		if cerr != nil {
@@ -301,6 +302,7 @@ func (h *handlers) handleGetDialogs(r *mtproto.Request) (bin.Encoder, error) {
 			if !channelBroadcasts[m.ChannelID] {
 				peerIDs[m.FromID] = true
 			}
+			addChannelForwardRefs(m, peerIDs, fwdChannels)
 		}
 		tlMsgs = append(channelMsgs, tlMsgs...)
 		profile.mark("channel message rendering")
@@ -340,6 +342,11 @@ func (h *handlers) handleGetDialogs(r *mtproto.Request) (bin.Encoder, error) {
 	}
 	profile.mark("chat loading")
 	chats = append(chats, channelPeers...)
+	chats, err = h.appendForwardChannels(r.Ctx, chats, fwdChannels, r.UserID)
+	if err != nil {
+		h.log.Error("get dialogs forward channels", "user_id", r.UserID, "err", err)
+		return nil, errInternal
+	}
 	// Read the exact total on every page so short and full pages issue the same
 	// statements. The maintained count makes this lookup independent of list size.
 	total, err := h.store.CountDialogsWithPins(r.Ctx, r.UserID, req.ExcludePinned)
@@ -458,6 +465,8 @@ func (h *handlers) peerDialogsToTL(ctx context.Context, snapshot store.PeerDialo
 	seenChats := map[int64]bool{}
 	seenChannels := map[int64]bool{}
 
+	fwdUsers := make(map[int64]bool)
+	fwdChannels := make(map[int64]bool)
 	for _, selected := range snapshot.Dialogs {
 		d := selected.Dialog
 		tlDialog := &tg.Dialog{
@@ -504,6 +513,7 @@ func (h *handlers) peerDialogsToTL(ctx context.Context, snapshot store.PeerDialo
 			}
 		case selected.ChannelMessage != nil:
 			channel := snapshot.Channels[d.PeerID]
+			addChannelForwardRefs(*selected.ChannelMessage, fwdUsers, fwdChannels)
 			tlMessage, renderErr := h.channelMessageToTL(*selected.ChannelMessage, viewerID, media, !channel.Megagroup, h.dcID)
 			if renderErr != nil {
 				return nil, renderErr
@@ -542,6 +552,18 @@ func (h *handlers) peerDialogsToTL(ctx context.Context, snapshot store.PeerDialo
 		return nil, err
 	}
 
+	// The snapshot holds nobody a forward header alone names.
+	for id := range snapshot.Users {
+		delete(fwdUsers, id)
+	}
+	if len(fwdUsers) > 0 {
+		forwarded, err := h.loadUsers(ctx, fwdUsers, viewerID)
+		if err != nil {
+			return nil, err
+		}
+		users = append(users, forwarded...)
+	}
+
 	chats := make([]tg.ChatClass, 0, len(chatIDs)+len(channelIDs))
 	for _, chatID := range chatIDs {
 		chat, ok := snapshot.Chats[chatID]
@@ -564,6 +586,10 @@ func (h *handlers) peerDialogsToTL(ctx context.Context, snapshot store.PeerDialo
 			continue
 		}
 		chats = append(chats, h.channelToTL(channel, snapshot.ChannelMembers[channelID], true, viewerID))
+	}
+	chats, err = h.appendForwardChannels(ctx, chats, fwdChannels, viewerID)
+	if err != nil {
+		return nil, err
 	}
 	if err = h.attachDialogUnreadMarks(ctx, viewerID, tlDialogs); err != nil {
 		return nil, err

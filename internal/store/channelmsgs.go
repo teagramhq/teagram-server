@@ -122,6 +122,13 @@ type ChannelMessage struct {
 	Poll         *Poll
 	PostAuthor   *string
 	Entities     string
+	// The forward header, with the meaning of the same fields on Message. All
+	// zero on a post that is not a forward.
+	FwdFromID      int64
+	FwdDate        time.Time
+	FwdChannelID   int64
+	FwdChannelPost int32
+	FwdPostAuthor  *string
 	// PictureWithheld marks a photo service message whose reader may not have
 	// the channel's picture; FileID is then nil.
 	PictureWithheld bool
@@ -179,6 +186,11 @@ type channelMsgFields struct {
 	QuoteText         *string
 	QuoteEntities     []byte
 	QuoteOffset       *int32
+	FwdFromID         *int64
+	FwdDate           pgtype.Timestamptz
+	FwdChannelID      *int64
+	FwdChannelPost    *int32
+	FwdPostAuthor     *string
 }
 
 // channelMessageFromFields is the sole row-to-struct converter for channel
@@ -213,8 +225,22 @@ func channelMessageFromFields(r channelMsgFields) ChannelMessage {
 		nil,
 		r.PostAuthor,
 		string(r.Entities),
+		0,
+		r.FwdDate.Time,
+		0,
+		0,
+		r.FwdPostAuthor,
 		false,
 		quoteFromRow(r.QuoteText, r.QuoteEntities, r.QuoteOffset),
+	}
+	if r.FwdFromID != nil {
+		message.FwdFromID = *r.FwdFromID
+	}
+	if r.FwdChannelID != nil {
+		message.FwdChannelID = *r.FwdChannelID
+	}
+	if r.FwdChannelPost != nil {
+		message.FwdChannelPost = *r.FwdChannelPost
 	}
 	if message.Deleted {
 		message.FromID = 0
@@ -229,6 +255,11 @@ func channelMessageFromFields(r channelMsgFields) ChannelMessage {
 		message.PostAuthor = nil
 		message.Entities = ""
 		message.Quote = Quote{}
+		message.FwdFromID = 0
+		message.FwdDate = time.Time{}
+		message.FwdChannelID = 0
+		message.FwdChannelPost = 0
+		message.FwdPostAuthor = nil
 	}
 	return message
 }
@@ -1048,22 +1079,12 @@ func (s *Store) postChannelMessage(
 	}
 
 	if checkRights && megagroup && role == channelRoleMember {
-		state, e := qtx.ChannelSlowModePostState(ctx, db.ChannelSlowModePostStateParams{
-			ChannelID: channelID,
-			UserID:    fromID,
-		})
-		switch {
-		case errors.Is(e, pgx.ErrNoRows):
-			return ChannelMessage{}, 0, false, ErrNotMember
-		case e != nil:
-			return ChannelMessage{}, 0, false, fmt.Errorf("channel slow-mode post state: %w", e)
+		state, e := channelSlowModeState(ctx, qtx, channelID, fromID)
+		if e != nil {
+			return ChannelMessage{}, 0, false, e
 		}
-		if state.SlowmodeSeconds > 0 && state.LastPostAt.Valid {
-			remaining := time.Duration(state.SlowmodeSeconds)*time.Second - state.CheckedAt.Time.Sub(state.LastPostAt.Time)
-			if remaining > 0 {
-				waitSeconds := int((remaining + time.Second - 1) / time.Second)
-				return ChannelMessage{}, 0, false, &SlowModeWaitError{Seconds: waitSeconds}
-			}
+		if e = slowModeWait(state); e != nil {
+			return ChannelMessage{}, 0, false, e
 		}
 	}
 
@@ -1145,6 +1166,32 @@ func (s *Store) postChannelMessage(
 	return message, int(b.Pts), false, nil
 }
 
+func channelSlowModeState(ctx context.Context, qtx Querier, channelID, userID int64) (db.ChannelSlowModePostStateRow, error) {
+	state, err := qtx.ChannelSlowModePostState(ctx, db.ChannelSlowModePostStateParams{
+		ChannelID: channelID,
+		UserID:    userID,
+	})
+	switch {
+	case errors.Is(err, pgx.ErrNoRows):
+		return state, ErrNotMember
+	case err != nil:
+		return state, fmt.Errorf("channel slow-mode post state: %w", err)
+	}
+	return state, nil
+}
+
+// slowModeWait returns a SlowModeWaitError while the member's window is open.
+func slowModeWait(state db.ChannelSlowModePostStateRow) error {
+	if state.SlowmodeSeconds <= 0 || !state.LastPostAt.Valid {
+		return nil
+	}
+	remaining := time.Duration(state.SlowmodeSeconds)*time.Second - state.CheckedAt.Time.Sub(state.LastPostAt.Time)
+	if remaining <= 0 {
+		return nil
+	}
+	return &SlowModeWaitError{Seconds: int((remaining + time.Second - 1) / time.Second)}
+}
+
 func channelPostAuthorName(ctx context.Context, qtx Querier, userID int64) (string, error) {
 	user, err := qtx.UserByID(ctx, userID)
 	if err != nil {
@@ -1167,7 +1214,9 @@ func channelMessageRetry(
 	if err != nil {
 		return ChannelMessage{}, 0, false, fmt.Errorf("random_id lookup: %w", err)
 	}
-	if existing.Deleted || existing.FromID != fromID || existing.ActionType != int16(ChannelMessageActionNone) {
+	// A forward's post shares the random_id space but is no send's replay.
+	if existing.Deleted || existing.FromID != fromID || existing.ActionType != int16(ChannelMessageActionNone) ||
+		existing.FwdDate.Valid {
 		return ChannelMessage{}, 0, false, ErrRandomIDDuplicate
 	}
 	var retryPoll *Poll
@@ -1681,6 +1730,11 @@ func (s *Store) ChannelRepliesWithOffset(
 			Entities:     row.Entities,
 
 			QuoteText: row.QuoteText, QuoteEntities: row.QuoteEntities, QuoteOffset: row.QuoteOffset,
+			FwdFromID:      row.FwdFromID,
+			FwdDate:        row.FwdDate,
+			FwdChannelID:   row.FwdChannelID,
+			FwdChannelPost: row.FwdChannelPost,
+			FwdPostAuthor:  row.FwdPostAuthor,
 		}))
 	}
 	return snapshot, nil

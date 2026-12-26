@@ -565,6 +565,7 @@ func TestSmokeClientRequestFixturesHaveRecordedShapes(t *testing.T) {
 		"messages_sendMessage.customEmoji.private.1",
 		"messages_sendMessage.customEmoji.group.1",
 		"messages_sendMessage.customEmoji.channel.1",
+		"messages_forwardMessages.channel.1",
 		"messages_saveGif.1",
 		"messages_saveGif.2",
 		"messages_getSavedGifs.1",

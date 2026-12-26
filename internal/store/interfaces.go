@@ -96,12 +96,14 @@ type Querier interface {
 	ArchiveUserCreatedStickerSetItem(ctx context.Context, arg db.ArchiveUserCreatedStickerSetItemParams) (int64, error)
 	AuthKeyByID(ctx context.Context, arg db.AuthKeyByIDParams) (db.AuthKeyByIDRow, error)
 	AuthKeyOwner(ctx context.Context, id int64) (int64, error)
+	ChannelNewMessagePtsByLocalIDs(ctx context.Context, arg db.ChannelNewMessagePtsByLocalIDsParams) ([]db.ChannelNewMessagePtsByLocalIDsRow, error)
 	DeleteBlocksForBlocker(ctx context.Context, blockerID int64) error
 	DeleteContactsForOwner(ctx context.Context, ownerID int64) error
 	DeleteDialogsForOwner(ctx context.Context, ownerID int64) error
 	DeleteEncryptedEventsForOwner(ctx context.Context, ownerID int64) error
 	DeleteEncryptedSendAnswersForRecipient(ctx context.Context, recipientID int64) error
 	DocumentPreviewChunk(ctx context.Context, arg db.DocumentPreviewChunkParams) ([]byte, error)
+	InsertChannelForwardMessages(ctx context.Context, arg db.InsertChannelForwardMessagesParams) error
 	ScrubMessagesForOwner(ctx context.Context, ownerID int64) error
 	DeletePrivacyRulesForOwner(ctx context.Context, ownerID int64) error
 	DeleteSRPChallengesForUser(ctx context.Context, userID int64) error
@@ -537,12 +539,12 @@ type Querier interface {
 	LockAuthKeyForResetAuthorization(ctx context.Context, arg db.LockAuthKeyForResetAuthorizationParams) (int64, error)
 	LockChannel(ctx context.Context, id int64) (db.Channel, error)
 	LockChannelForReaction(ctx context.Context, channelID int64) (int64, error)
+	LockFilesForReference(ctx context.Context, ids []int64) ([]int64, error)
 	LockLiveUsers(ctx context.Context, ids []int64) ([]int64, error)
 	LockChannelInvites(ctx context.Context, channelID int64) ([]string, error)
 	LockChannelState(ctx context.Context, channelID int64) (db.ChannelState, error)
 	LockChannelStateForPostSummaryInitialization(ctx context.Context, channelID int64) (int64, error)
 	LockFileForErase(ctx context.Context, id int64) (db.LockFileForEraseRow, error)
-	LockFileForReference(ctx context.Context, id int64) (int64, error)
 	LockFileForUploadGrantCleanup(ctx context.Context, id int64) (int64, error)
 	LockLiveUserStickerSet(ctx context.Context, id int64) (int64, error)
 	LockLiveUserStickerSetReportTargets(ctx context.Context, setIds []int64) ([]int64, error)
@@ -720,6 +722,7 @@ type Querier interface {
 	SetDeleted(ctx context.Context, arg db.SetDeletedParams) (int64, error)
 	SetEditedText(ctx context.Context, arg db.SetEditedTextParams) error
 	SetEditedTextWithEntities(ctx context.Context, arg db.SetEditedTextWithEntitiesParams) error
+	SetFileContentSHA256(ctx context.Context, arg db.SetFileContentSHA256Params) error
 	SetInstalledStickerSetPositions(ctx context.Context, arg db.SetInstalledStickerSetPositionsParams) (int64, error)
 	SetPendingUser(ctx context.Context, arg db.SetPendingUserParams) (db.SetPendingUserRow, error)
 	SetProfileUploadReceiptFile(ctx context.Context, arg db.SetProfileUploadReceiptFileParams) (int64, error)

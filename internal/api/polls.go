@@ -235,7 +235,7 @@ func (h *handlers) sendChannelPoll(
 		return nil, nil, nil, errInternal
 	}
 	if !duplicate {
-		h.notifyChannelPost(r.Ctx, channelID)
+		h.notifyChannelPost(r.Ctx, channelID, pts)
 	}
 	commitSentDraft(r, !duplicate)
 	return h.channelPollSendResponse(r, req, channelID, message, poll, pts)
@@ -489,7 +489,7 @@ func (h *handlers) handleClosePollAfterReplyOnConn(
 			h.log.Error("render closed channel poll message", "channel_id", peerID, "local_id", localID, "err", renderErr)
 			return nil, nil, nil, errInternal
 		}
-		h.notifyChannelPost(r.Ctx, peerID)
+		h.notifyChannelPost(r.Ctx, peerID, pts)
 		return &tg.Updates{
 			Updates: []tg.UpdateClass{&tg.UpdateEditChannelMessage{
 				Message: messageTL,
@@ -938,23 +938,16 @@ func (h *handlers) attachChannelPollViews(ctx context.Context, viewerID, channel
 	if err != nil {
 		return err
 	}
-	for _, localID := range pollIDs {
-		poll, err := h.store.PollForMessage(ctx, viewerID, store.PollMessageRef{
-			PeerType: store.PeerTypeChannel,
-			PeerID:   channelID,
-			LocalID:  localID,
-		})
-		if errors.Is(err, store.ErrNotMember) || errors.Is(err, store.ErrMessageInvalid) {
-			continue
-		}
-		if err != nil {
-			return err
-		}
-		for i := range messages {
-			if messages[i].LocalID == localID {
-				messages[i].Poll = &poll
-				break
-			}
+	if len(pollIDs) == 0 {
+		return nil
+	}
+	polls, err := h.store.ChannelPollViews(ctx, viewerID, channelID, pollIDs)
+	if err != nil {
+		return err
+	}
+	for i := range messages {
+		if poll, ok := polls[messages[i].LocalID]; ok {
+			messages[i].Poll = poll
 		}
 	}
 	return nil

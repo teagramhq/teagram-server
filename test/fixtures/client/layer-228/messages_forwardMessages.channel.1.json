@@ -1,0 +1,32 @@
+{
+  "layer": 228,
+  "client": "gotd v0.162.0",
+  "source": "source-derived/messages_forwardMessages.channel.1.txt",
+  "method": "messages.forwardMessages",
+  "request": {
+    "type": "messages.forwardMessages",
+    "flags": 0,
+    "fields": {
+      "from_peer": {
+        "type": "inputPeerUser",
+        "fields": {
+          "user_id": "<N>",
+          "access_hash": "<N>"
+        }
+      },
+      "id": [
+        "<N>"
+      ],
+      "random_id": [
+        "<N>"
+      ],
+      "to_peer": {
+        "type": "inputPeerChannel",
+        "fields": {
+          "channel_id": "<N>",
+          "access_hash": "<N>"
+        }
+      }
+    }
+  }
+}

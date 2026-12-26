@@ -196,7 +196,12 @@ SELECT c.id AS channel_id,
        top.post_author AS top_post_author,
        top.quote_text AS top_quote_text,
        top.quote_entities AS top_quote_entities,
-       top.quote_offset AS top_quote_offset
+       top.quote_offset AS top_quote_offset,
+       top.fwd_from_id AS top_fwd_from_id,
+       top.fwd_date AS top_fwd_date,
+       top.fwd_channel_id AS top_fwd_channel_id,
+       top.fwd_channel_post AS top_fwd_channel_post,
+       top.fwd_post_author AS top_fwd_post_author
 FROM members AS p
 JOIN channels AS c ON c.id = p.channel_id
 JOIN channel_state ON channel_state.channel_id = c.id

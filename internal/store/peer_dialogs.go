@@ -507,5 +507,10 @@ func channelMessageFromPeerDialogRow(row db.PeerChannelDialogsForOwnerRow) Chann
 		QuoteText:         row.TopQuoteText,
 		QuoteEntities:     row.TopQuoteEntities,
 		QuoteOffset:       row.TopQuoteOffset,
+		FwdFromID:         row.TopFwdFromID,
+		FwdDate:           row.TopFwdDate,
+		FwdChannelID:      row.TopFwdChannelID,
+		FwdChannelPost:    row.TopFwdChannelPost,
+		FwdPostAuthor:     row.TopFwdPostAuthor,
 	})
 }

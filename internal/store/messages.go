@@ -2142,7 +2142,14 @@ type ForwardSource struct {
 	StickerDocumentID int64
 	// GroupedID is the source's album id; 0 = not part of an album.
 	GroupedID int64
+	// SourceID is the id the caller named the source by.
+	SourceID int64
 }
+
+// lockedForwardSource is a source as a forward may write it: a channel source
+// as its locked row reads, any other as the caller resolved it from its own
+// copy. Only lockChannelForwardSources makes one.
+type lockedForwardSource ForwardSource
 
 // ForwardedMessage is one forwarded message returned by ForwardMessages, carrying
 // the stored row and the pts at which it was inserted for the caller.
@@ -2239,7 +2246,8 @@ func (s *Store) ForwardMessages(ctx context.Context, fromID int64, destPeerType 
 			return nil, nil, err
 		}
 	}
-	if err = lockChannelForwardSources(ctx, qtx, fromID, sources); err != nil {
+	locked, err := lockChannelForwardSources(ctx, qtx, fromID, sources)
+	if err != nil {
 		return nil, nil, err
 	}
 	// Rows already held under this batch's random_ids, read under the sender's
@@ -2258,12 +2266,12 @@ func (s *Store) ForwardMessages(ctx context.Context, fromID int64, destPeerType 
 		}
 	}
 	// After the channel snapshot, which is what names a channel source's album.
-	albumIDs, err := forwardAlbumIDs(sources, randomIDs, held)
+	albumIDs, err := forwardAlbumIDs(locked, randomIDs, held)
 	if err != nil {
 		return nil, nil, err
 	}
-	stickerDocumentIDs := make([]int64, 0, len(sources))
-	for _, src := range sources {
+	stickerDocumentIDs := make([]int64, 0, len(locked))
+	for _, src := range locked {
 		if src.StickerDocumentID > 0 {
 			stickerDocumentIDs = append(stickerDocumentIDs, src.StickerDocumentID)
 		}
@@ -2278,8 +2286,8 @@ func (s *Store) ForwardMessages(ctx context.Context, fromID int64, destPeerType 
 	// read the caller did on the source messages happened in another
 	// transaction and decides nothing — this is what the forward is predicated
 	// on. A batch carrying no media takes no lock and issues no query.
-	fileIDs := make([]int64, 0, len(sources))
-	for _, src := range sources {
+	fileIDs := make([]int64, 0, len(locked))
+	for _, src := range locked {
 		if src.FileID != 0 {
 			fileIDs = append(fileIDs, src.FileID)
 		}
@@ -2319,7 +2327,7 @@ func (s *Store) ForwardMessages(ctx context.Context, fromID int64, destPeerType 
 	blockChecked, withhold := false, false
 	postingBucketsLocked := false
 
-	for i, src := range sources {
+	for i, src := range locked {
 		randomID := randomIDs[i]
 		var stickerDocumentID *int64
 		if src.StickerDocumentID != 0 {
@@ -2512,7 +2520,7 @@ func (s *Store) ForwardMessages(ctx context.Context, fromID int64, destPeerType 
 // least two items of, keyed by the source's grouped id. A lone item forwards as
 // a plain message. An item whose random_id is held, or repeats an earlier one in
 // the batch, inserts nothing and does not count.
-func forwardAlbumIDs(sources []ForwardSource, randomIDs []int64, held map[int64]db.Message) (map[int64]int64, error) {
+func forwardAlbumIDs[T any](sources []lockedForwardSource, randomIDs []int64, held map[int64]T) (map[int64]int64, error) {
 	items := make(map[int64]int)
 	ids := make(map[int64]int64)
 	seen := make(map[int64]bool)
@@ -2546,42 +2554,48 @@ func forwardAlbumIDs(sources []ForwardSource, randomIDs []int64, held map[int64]
 // block a forward or form a cycle with the eraser. The caller holds destination
 // chat and advisory owner locks first, and takes file-reference locks only
 // after this function succeeds.
-func lockChannelForwardSources(ctx context.Context, qtx Querier, fromID int64, sources []ForwardSource) error {
+func lockChannelForwardSources(
+	ctx context.Context, qtx Querier, fromID int64, sources []ForwardSource,
+) ([]lockedForwardSource, error) {
 	channelID := int64(0)
 	for _, src := range sources {
 		if src.ChannelID == 0 {
 			if channelID != 0 {
-				return ErrMessageInvalid
+				return nil, ErrMessageInvalid
 			}
 			continue
 		}
 		if src.ChannelID < 0 || src.ChannelPost <= 0 || (channelID != 0 && src.ChannelID != channelID) {
-			return ErrMessageInvalid
+			return nil, ErrMessageInvalid
 		}
 		channelID = src.ChannelID
 	}
+	locked := make([]lockedForwardSource, len(sources))
+	for i, src := range sources {
+		locked[i] = lockedForwardSource(src)
+	}
 	if channelID == 0 {
-		return nil
+		return locked, nil
 	}
 	for _, src := range sources {
 		if src.ChannelID != channelID {
-			return ErrMessageInvalid
+			return nil, ErrMessageInvalid
 		}
 	}
 
 	if _, err := qtx.ChannelParticipantForForward(ctx, db.ChannelParticipantForForwardParams{
 		ChannelID: channelID, UserID: fromID,
 	}); errors.Is(err, pgx.ErrNoRows) {
-		return ErrNotMember
+		return nil, ErrNotMember
 	} else if err != nil {
-		return fmt.Errorf("authorize channel forward source: %w", err)
+		return nil, fmt.Errorf("authorize channel forward source: %w", err)
 	}
 	channel, err := qtx.ChannelByID(ctx, channelID)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return ErrNotMember
+		return nil, ErrNotMember
 	}
 	if err != nil {
-		return fmt.Errorf("load channel forward source kind: %w", err)
+		return nil, fmt.Errorf("load channel forward source kind: %w", err)
 	}
 
 	postIDs := make([]int64, len(sources))
@@ -2595,7 +2609,7 @@ func lockChannelForwardSources(ctx context.Context, qtx Querier, fromID int64, s
 		LocalIds:  postIDs,
 	})
 	if err != nil {
-		return fmt.Errorf("lock channel forward source posts: %w", err)
+		return nil, fmt.Errorf("lock channel forward source posts: %w", err)
 	}
 	posts := make(map[int64]db.ChannelMessagesForForwardRow, len(rows))
 	for _, row := range rows {
@@ -2604,29 +2618,29 @@ func lockChannelForwardSources(ctx context.Context, qtx Querier, fromID int64, s
 	for i, src := range sources {
 		row, ok := posts[int64(src.ChannelPost)]
 		if !ok {
-			return ErrMessageInvalid
+			return nil, ErrMessageInvalid
 		}
-		sources[i].FromID = row.FromID
+		locked[i].FromID = row.FromID
 		if !channel.Megagroup {
-			sources[i].FromID = 0
+			locked[i].FromID = 0
 		}
-		sources[i].Date = row.Date.Time
-		sources[i].Text = row.Message
-		sources[i].ChannelID = row.ChannelID
-		sources[i].ChannelPost = int32(row.LocalID) //nolint:gosec // G115: channel ids fit int32 on the wire
-		sources[i].PostAuthor = row.PostAuthor
-		sources[i].FileID = 0
+		locked[i].Date = row.Date.Time
+		locked[i].Text = row.Message
+		locked[i].ChannelID = row.ChannelID
+		locked[i].ChannelPost = int32(row.LocalID) //nolint:gosec // G115: channel ids fit int32 on the wire
+		locked[i].PostAuthor = row.PostAuthor
+		locked[i].FileID = 0
 		if row.FileID != nil {
-			sources[i].FileID = *row.FileID
+			locked[i].FileID = *row.FileID
 		}
-		sources[i].StickerDocumentID = 0
+		locked[i].StickerDocumentID = 0
 		if row.StickerDocumentID != nil {
-			sources[i].StickerDocumentID = *row.StickerDocumentID
+			locked[i].StickerDocumentID = *row.StickerDocumentID
 		}
-		sources[i].GroupedID = 0
+		locked[i].GroupedID = 0
 		if row.GroupedID != nil {
-			sources[i].GroupedID = *row.GroupedID
+			locked[i].GroupedID = *row.GroupedID
 		}
 	}
-	return nil
+	return locked, nil
 }

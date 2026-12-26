@@ -364,3 +364,76 @@ func TestPublicChannelPollsMatchMemberPollViews(t *testing.T) {
 		}
 	}
 }
+
+// The batch read of a page's polls shows each viewer what PollForMessage does:
+// nothing to an outsider or a banned member, and nothing before the history a
+// member joined at.
+func TestChannelPollViewsKeepMemberAndHistoryChecks(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	s := open(t)
+	creator := mustUser(t, s, "+15555662051")
+	late := mustUser(t, s, "+15555662052")
+	banned := mustUser(t, s, "+15555662053")
+	outsider := mustUser(t, s, "+15555662054")
+	channel, err := s.CreateChannel(ctx, creator.ID, "poll views", "", true)
+	if err != nil {
+		t.Fatalf("create channel: %v", err)
+	}
+	hash, err := s.CreateChannelInvite(ctx, channel.ID, creator.ID)
+	if err != nil {
+		t.Fatalf("invite: %v", err)
+	}
+	join := func(userID int64) {
+		t.Helper()
+		if _, _, err := s.JoinChannelByInvite(ctx, hash, userID); err != nil {
+			t.Fatalf("join: %v", err)
+		}
+	}
+	var ids []int64
+	post := func() {
+		t.Helper()
+		message, _, _, _, err := s.PostChannelPollAs(ctx, channel.ID, creator.ID, int64(len(ids)+1), "", ordinaryPollDraft(), 0, store.QuoteRequest{})
+		if err != nil {
+			t.Fatalf("post poll: %v", err)
+		}
+		ids = append(ids, message.LocalID)
+	}
+	join(banned.ID)
+	post()
+	if _, _, _, err = s.SetChannelPreHistoryHidden(ctx, channel.ID, creator.ID, true); err != nil {
+		t.Fatalf("hide history: %v", err)
+	}
+	join(late.ID)
+	post()
+	if err = s.SetChannelBan(ctx, channel.ID, creator.ID, banned.ID, nil, true); err != nil {
+		t.Fatalf("ban: %v", err)
+	}
+
+	for name, c := range map[string]struct {
+		viewerID int64
+		want     []int64
+	}{
+		"creator":     {viewerID: creator.ID, want: ids},
+		"late member": {viewerID: late.ID, want: ids[1:]},
+		"banned":      {viewerID: banned.ID},
+		"outsider":    {viewerID: outsider.ID},
+	} {
+		views, err := s.ChannelPollViews(ctx, c.viewerID, channel.ID, ids)
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if len(views) != len(c.want) {
+			t.Fatalf("%s: %d polls, want %d", name, len(views), len(c.want))
+		}
+		for _, id := range c.want {
+			single, err := s.PollForMessage(ctx, c.viewerID, store.PollMessageRef{PeerType: store.PeerTypeChannel, PeerID: channel.ID, LocalID: id})
+			if err != nil {
+				t.Fatalf("%s: single view of %d: %v", name, id, err)
+			}
+			if views[id] == nil || !reflect.DeepEqual(*views[id], single) {
+				t.Fatalf("%s: batch view of %d = %+v, single %+v", name, id, views[id], single)
+			}
+		}
+	}
+}

@@ -103,26 +103,33 @@ func messageToTLWithStickerCatalog(m store.Message, createUsers []int64, media *
 	} else if media, ok := files[m.FileID]; ok && m.FileID != 0 {
 		msg.SetMedia(media)
 	}
-	if m.FwdFromID != 0 || !m.FwdDate.IsZero() {
-		fwd := tg.MessageFwdHeader{
-			Date: int(m.FwdDate.Unix()),
-		}
-		if m.FwdChannelID != 0 {
-			// Channel source: FromID is the channel, not a user.
-			fwd.SetFromID(&tg.PeerChannel{ChannelID: m.FwdChannelID})
-			fwd.SetChannelPost(int(m.FwdChannelPost))
-			if m.FwdPostAuthor != nil {
-				fwd.SetPostAuthor(*m.FwdPostAuthor)
-			}
-		} else if m.FwdFromID != 0 {
-			fwd.SetFromID(&tg.PeerUser{UserID: m.FwdFromID})
-		}
+	if fwd, ok := fwdHeaderToTL(m.FwdFromID, m.FwdDate, m.FwdChannelID, m.FwdChannelPost, m.FwdPostAuthor); ok {
 		msg.SetFwdFrom(fwd)
 	}
 	if len(reactions) > 0 {
 		msg.SetReactions(reactionsToTL(reactions, m.OwnerID, m.PeerType == store.PeerTypeChat))
 	}
 	return msg
+}
+
+// fwdHeaderToTL is the forward header of a stored message or channel post, and
+// false when it is not a forward.
+func fwdHeaderToTL(fromID int64, date time.Time, channelID int64, channelPost int32, postAuthor *string) (tg.MessageFwdHeader, bool) {
+	if fromID == 0 && date.IsZero() {
+		return tg.MessageFwdHeader{}, false
+	}
+	fwd := tg.MessageFwdHeader{Date: int(date.Unix())}
+	if channelID != 0 {
+		// Channel source: FromID is the channel, not a user.
+		fwd.SetFromID(&tg.PeerChannel{ChannelID: channelID})
+		fwd.SetChannelPost(int(channelPost))
+		if postAuthor != nil {
+			fwd.SetPostAuthor(*postAuthor)
+		}
+	} else if fromID != 0 {
+		fwd.SetFromID(&tg.PeerUser{UserID: fromID})
+	}
+	return fwd, true
 }
 
 func (h *handlers) messageToTL(m store.Message, createUsers []int64, media *messageMedia, reactions []store.Reaction, dcIDs ...int) tg.MessageClass {
@@ -285,6 +292,9 @@ func channelMessageToTLWithStickerCatalog(m store.ChannelMessage, viewerID int64
 	}
 	if m.GroupedID != nil {
 		msg.SetGroupedID(*m.GroupedID)
+	}
+	if fwd, ok := fwdHeaderToTL(m.FwdFromID, m.FwdDate, m.FwdChannelID, m.FwdChannelPost, m.FwdPostAuthor); ok {
+		msg.SetFwdFrom(fwd)
 	}
 	if m.ReplyToMsgID > 0 {
 		hdr := new(tg.MessageReplyHeader)
@@ -1395,11 +1405,13 @@ func (h *handlers) buildChannelUpdates(ctx context.Context, channelID, viewerID 
 	if err != nil {
 		return channelBatch{}, err
 	}
+	channelRefs := map[int64]bool{channelID: true}
+	addChannelEventForwardRefs(visibleEvents, msgs, peers, channelRefs)
 	b.users, err = h.loadUsers(ctx, peers, viewerID)
 	if err != nil {
 		return channelBatch{}, err
 	}
-	b.chats, err = h.loadChannels(ctx, map[int64]bool{channelID: true}, viewerID)
+	b.chats, err = h.loadChannels(ctx, channelRefs, viewerID)
 	if err != nil {
 		return channelBatch{}, err
 	}

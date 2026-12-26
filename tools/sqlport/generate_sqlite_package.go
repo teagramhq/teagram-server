@@ -671,6 +671,50 @@ var sqliteCustomQueryBodies = map[string]string{
 	)
 	return err
 `,
+	"InsertChannelForwardMessages": `
+	if err := ValidateMessageWriteArrayLengths("InsertChannelForwardMessages",
+		MessageWriteArrayLength{Name: "LocalIds", Length: len(arg.LocalIds)},
+		MessageWriteArrayLength{Name: "Texts", Length: len(arg.Texts)},
+		MessageWriteArrayLength{Name: "RandomIds", Length: len(arg.RandomIds)},
+		MessageWriteArrayLength{Name: "FileIds", Length: len(arg.FileIds)},
+		MessageWriteArrayLength{Name: "StickerDocumentIds", Length: len(arg.StickerDocumentIds)},
+		MessageWriteArrayLength{Name: "GroupedIds", Length: len(arg.GroupedIds)},
+		MessageWriteArrayLength{Name: "FwdFromIds", Length: len(arg.FwdFromIds)},
+		MessageWriteArrayLength{Name: "FwdDates", Length: len(arg.FwdDates)},
+		MessageWriteArrayLength{Name: "FwdChannelIds", Length: len(arg.FwdChannelIds)},
+		MessageWriteArrayLength{Name: "FwdChannelPosts", Length: len(arg.FwdChannelPosts)},
+		MessageWriteArrayLength{Name: "FwdPostAuthors", Length: len(arg.FwdPostAuthors)},
+	); err != nil {
+		return err
+	}
+	if err := sqliteGeneratedValidateTextValues("Texts", arg.Texts); err != nil {
+		return err
+	}
+	if err := sqliteGeneratedValidateTextValues("FwdPostAuthors", arg.FwdPostAuthors); err != nil {
+		return err
+	}
+	if arg.PostAuthor != nil {
+		if err := sqliteGeneratedValidateTextValues("PostAuthor", []string{*arg.PostAuthor}); err != nil {
+			return err
+		}
+	}
+	rows := make([][]any, len(arg.LocalIds))
+	for i, localID := range arg.LocalIds {
+		rows[i] = []any{
+			localID, arg.Texts[i], arg.RandomIds[i], arg.FileIds[i], arg.StickerDocumentIds[i], arg.GroupedIds[i],
+			arg.FwdFromIds[i], arg.FwdDates[i].Time.UnixMicro(), arg.FwdChannelIds[i], arg.FwdChannelPosts[i],
+			arg.FwdPostAuthors[i],
+		}
+	}
+	encodedRows, err := encodeSQLiteGeneratedRows(rows)
+	if err != nil {
+		return err
+	}
+	_, err = q.db.ExecContext(ctx, insertChannelForwardMessages,
+		arg.ChannelID, encodedRows, arg.FromID, nil, nil, nil, nil, nil, arg.PostAuthor, nil, nil, nil, nil, nil,
+	)
+	return err
+`,
 	"InsertNewMessageEvents": `
 	if err := ValidateMessageWriteArrayLengths("InsertNewMessageEvents",
 		MessageWriteArrayLength{Name: "OwnerIds", Length: len(arg.OwnerIds)},

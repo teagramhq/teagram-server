@@ -271,6 +271,7 @@ func (h *handlers) globalSearchSlice(r *mtproto.Request, hits []store.GlobalSear
 
 	msgs := make([]tg.MessageClass, 0, len(hits))
 	users := map[int64]bool{r.UserID: true}
+	fwdChannels := make(map[int64]bool)
 	for _, hit := range hits {
 		switch {
 		case hit.Post != nil:
@@ -285,6 +286,7 @@ func (h *handlers) globalSearchSlice(r *mtproto.Request, hits []store.GlobalSear
 			if !broadcasts[post.ChannelID] {
 				users[hit.Post.FromID] = true
 			}
+			addChannelForwardRefs(post, users, fwdChannels)
 		case hit.Owned != nil:
 			if poll, ok := pollViews[hit.Owned.LocalID]; ok {
 				message, renderErr := messageToTLWithPoll(*hit.Owned, createUsers[hit.PeerID], ownedFiles, nil, poll)
@@ -318,11 +320,16 @@ func (h *handlers) globalSearchSlice(r *mtproto.Request, hits []store.GlobalSear
 		h.log.Error("search global users", "err", err)
 		return nil, errInternal
 	}
+	allChats, err := h.appendForwardChannels(r.Ctx, append(chats, channels...), fwdChannels, r.UserID)
+	if err != nil {
+		h.log.Error("search global forward channels", "user_id", r.UserID, "err", err)
+		return nil, errInternal
+	}
 	res := &tg.MessagesMessagesSlice{
 		Inexact:  true,
 		Count:    len(msgs),
 		Messages: msgs,
-		Chats:    append(chats, channels...),
+		Chats:    allChats,
 		Users:    tlUsers,
 	}
 	// next_rate is the date of the last row served, so the cursor a client sends
