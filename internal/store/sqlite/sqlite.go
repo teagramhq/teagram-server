@@ -1351,6 +1351,7 @@ func registerSchemaFunctions(conn *sqlite3.Conn) error {
 		{"sqlite_message_has_url", 1, sqlite3.DETERMINISTIC | sqlite3.INNOCUOUS, sqliteMessageHasURL},
 		{"sqlite_unescape_like", 1, sqlite3.DETERMINISTIC | sqlite3.INNOCUOUS, sqliteUnescapeLike},
 		{"sqlite_blob_byte", 2, sqlite3.DETERMINISTIC | sqlite3.INNOCUOUS, sqliteBlobByte},
+		{"sqlite_base64", 1, sqlite3.DETERMINISTIC | sqlite3.INNOCUOUS, sqliteBase64},
 		{"sqlite_now_unix_micros", 0, sqlite3.INNOCUOUS, sqliteNowUnixMicros},
 	}
 	for _, function := range functions {
@@ -1712,6 +1713,25 @@ func sqliteBlobByte(ctx sqlite3.Context, args ...sqlite3.Value) {
 		return
 	}
 	ctx.ResultInt(int(value[index]))
+}
+
+// sqliteBase64 matches PostgreSQL encode(value, 'base64'), which ends every
+// 76-character line with a newline.
+func sqliteBase64(ctx sqlite3.Context, args ...sqlite3.Value) {
+	if args[0].Type() == sqlite3.NULL {
+		ctx.ResultNull()
+		return
+	}
+	const lineLength = 76
+	encoded := base64.StdEncoding.EncodeToString(args[0].RawBlob())
+	var wrapped strings.Builder
+	for len(encoded) >= lineLength {
+		wrapped.WriteString(encoded[:lineLength])
+		wrapped.WriteByte('\n')
+		encoded = encoded[lineLength:]
+	}
+	wrapped.WriteString(encoded)
+	ctx.ResultText(wrapped.String())
 }
 
 func sqliteNowUnixMicros(ctx sqlite3.Context, _ ...sqlite3.Value) {

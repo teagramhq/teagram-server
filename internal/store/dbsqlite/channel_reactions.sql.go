@@ -7,6 +7,8 @@ package dbsqlite
 
 import (
 	"context"
+
+	"github.com/jackc/pgx/v5/pgtype"
 )
 
 const bumpChannelVersionForAvailableReactions = `-- name: BumpChannelVersionForAvailableReactions :execrows
@@ -50,6 +52,102 @@ func (q *Queries) ChannelAvailableReactionsByIDs(ctx context.Context, channelIds
 			&i.Reactions,
 			&i.AllowCustom,
 			&i.CustomEmojiIds,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const channelMessageReactionListForMember = `-- name: ChannelMessageReactionListForMember :many
+WITH visible_message AS MATERIALIZED (
+    SELECT message.channel_id, message.local_id
+    FROM channel_messages AS message
+    JOIN channels AS channel ON channel.id = message.channel_id
+    JOIN channel_participants AS participant
+      ON participant.channel_id = message.channel_id
+     AND participant.user_id = ?1
+    WHERE message.channel_id = ?2
+      AND message.local_id = ?3
+      AND (participant.banned_until IS NULL OR participant.banned_until <= sqlite_now_unix_micros())
+      AND message.local_id > participant.available_min_id
+      AND message.deleted = false
+      AND message.action_type = 0
+      AND (message.expires_at IS NULL OR message.expires_at > sqlite_now_unix_micros())
+      AND channel.deleted_at IS NULL
+      AND EXISTS (
+          SELECT 1 FROM users AS viewer
+          WHERE viewer.id = ?1 AND viewer.deleted_at IS NULL
+      )
+      AND channel.megagroup = true
+), matching AS MATERIALIZED (
+    SELECT reaction.reactor_id, reaction.reaction, reaction.created_at
+    FROM visible_message AS message
+    CROSS JOIN channel_message_reactions AS reaction
+      ON reaction.channel_id = message.channel_id
+     AND reaction.local_id = message.local_id
+    WHERE ?4 = ''
+       OR reaction.reaction = ?4
+), page AS MATERIALIZED (
+    SELECT reactor_id, reaction, created_at
+    FROM matching
+    WHERE reactor_id > ?5
+    ORDER BY reactor_id
+    LIMIT ?6
+)
+SELECT EXISTS (SELECT 1 FROM visible_message) AS message_visible,
+       (SELECT count(*) FROM matching) AS reaction_count,
+       page.reactor_id,
+       page.reaction,
+       page.created_at
+FROM (SELECT 1) AS requested
+LEFT JOIN page ON true
+ORDER BY page.reactor_id NULLS LAST;
+`
+
+type ChannelMessageReactionListForMemberParams struct {
+	UserID          int64
+	ChannelID       int64
+	LocalID         int64
+	Reaction        string
+	OffsetReactorID int64
+	PageSize        int64
+}
+
+type ChannelMessageReactionListForMemberRow struct {
+	MessageVisible bool
+	ReactionCount  int64
+	ReactorID      *int64
+	Reaction       *string
+	CreatedAt      pgtype.Timestamptz
+}
+
+func (q *Queries) ChannelMessageReactionListForMember(ctx context.Context, arg ChannelMessageReactionListForMemberParams) ([]ChannelMessageReactionListForMemberRow, error) {
+	rows, err := q.db.QueryContext(ctx, channelMessageReactionListForMember,
+		arg.UserID,
+		arg.ChannelID,
+		arg.LocalID,
+		arg.Reaction,
+		arg.OffsetReactorID,
+		arg.PageSize,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ChannelMessageReactionListForMemberRow
+	for rows.Next() {
+		var i ChannelMessageReactionListForMemberRow
+		if err := rows.Scan(
+			&i.MessageVisible,
+			&i.ReactionCount,
+			&i.ReactorID,
+			&i.Reaction,
+			&i.CreatedAt,
 		); err != nil {
 			return nil, err
 		}
@@ -302,6 +400,34 @@ func (q *Queries) LockChannelForReaction(ctx context.Context, channelID int64) (
 	var id int64
 	err := row.Scan(&id)
 	return id, err
+}
+
+const setChannelAvailableReactions = `-- name: SetChannelAvailableReactions :exec
+INSERT INTO channel_available_reactions (channel_id, mode, reactions, allow_custom, custom_emoji_ids)
+VALUES (?1, ?2, ?3,
+        ?4, ?5)
+ON CONFLICT (channel_id)
+DO UPDATE SET mode = EXCLUDED.mode, reactions = EXCLUDED.reactions,
+              allow_custom = EXCLUDED.allow_custom, custom_emoji_ids = EXCLUDED.custom_emoji_ids;
+`
+
+type SetChannelAvailableReactionsParams struct {
+	ChannelID      int64
+	Mode           string
+	Reactions      []string
+	AllowCustom    bool
+	CustomEmojiIds []int64
+}
+
+func (q *Queries) SetChannelAvailableReactions(ctx context.Context, arg SetChannelAvailableReactionsParams) error {
+	_, err := q.db.ExecContext(ctx, setChannelAvailableReactions,
+		arg.ChannelID,
+		arg.Mode,
+		arg.Reactions,
+		arg.AllowCustom,
+		arg.CustomEmojiIds,
+	)
+	return err
 }
 
 const upsertChannelMessageReaction = `-- name: UpsertChannelMessageReaction :exec

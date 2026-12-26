@@ -97,7 +97,6 @@ TestChannelHistoryPageCostIgnoresExpiredUnsweptPosts	uses PostgreSQL channel sav
 TestChannelHistoryPageCostIgnoresExpiredUnsweptPostsBelowOffset	uses PostgreSQL channel savepoints and raw fixtures
 TestChannelHistoryPageUnexpiredMatchesWalk	uses PostgreSQL channel savepoints and raw fixtures
 TestChannelHistoryPageUsesWalkWithoutBacklog	uses PostgreSQL channel savepoints and raw fixtures
-TestChannelHistoryUserEntitlementRequiresLiveViewer	uses the PostgreSQL-only ChannelHistoryUsersForViewer query
 TestDeletedChannelCreatorCannotReadAdminPostsInVisibilityQueries	inspects the PostgreSQL-only visibility query results
 TestChannelMutationsRejectNonMemberBeforeTheRowLock	uses PostgreSQL row locks to verify concurrent unauthorized mutations
 TestChannelParticipantCountTracksMutationsAndConcurrentJoinsAndLeaves	uses PostgreSQL connections and row locks for concurrent membership changes
@@ -576,7 +575,6 @@ TestSetChannelPinnedMessageRejectsBannedAdmin	uses PostgreSQL row-lock wait intr
 TestSetChannelPinnedMessageRejectsDemotedAdmin	uses PostgreSQL row-lock wait introspection for membership revalidation
 TestSetChatAboutRejectsRestrictedMember	calls SQLite PENDING chat queries or uses PostgreSQL row-lock fixtures
 TestSetChatAboutStoresAndClearsWithoutPTS	calls SQLite PENDING chat queries or uses PostgreSQL row-lock fixtures
-TestSetChatAvailableReactionsPersistsForMemberSnapshot	calls SQLite PENDING query SetChatAvailableReactions
 TestSetChatPinnedMessageRejectsWrongPeerMessage	calls SQLite PENDING chat queries or uses PostgreSQL row-lock fixtures
 TestSetChatTitleRejectsRestrictedMember	calls SQLite PENDING chat queries or uses PostgreSQL row-lock fixtures
 TestSetPendingUserPersistsAndRefreshesDatabaseStart	uses SQLite PENDING auth-key queries or raw PostgreSQL fixtures

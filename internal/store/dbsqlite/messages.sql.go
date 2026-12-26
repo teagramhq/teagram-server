@@ -694,6 +694,108 @@ func (q *Queries) HistoryPage(ctx context.Context, arg HistoryPageParams) ([]Mes
 	return items, nil
 }
 
+const historyPageAround = `-- name: HistoryPageAround :many
+WITH clock AS MATERIALIZED (
+    SELECT sqlite_now_unix_micros() AS now
+), shifted_window AS MATERIALIZED (
+    SELECT local_id
+    FROM messages
+    WHERE owner_id = ?1
+      AND peer_type = ?2
+      AND peer_id = ?3
+      AND deleted = false
+      AND (expires_at IS NULL OR expires_at > (SELECT now FROM clock))
+      AND local_id >= ?6
+    ORDER BY local_id ASC
+    LIMIT max(0, -?4)
+)
+SELECT m.owner_id, m.local_id, m.peer_id, m.from_id, m.date, m.message, m.out, m.edit_date, m.deleted, m.random_id, m.peer_local_id, m.peer_type, m.fanout_id, m.action_type, m.action_user_id, m.file_id, m.reply_to_msg_id, m.fwd_from_id, m.fwd_date, m.fwd_channel_id, m.fwd_channel_post, m.message_tsv, m.reply_to_trusted, m.grouped_id, m.fwd_post_author, m.ttl_period, m.expires_at, m.entities, m.sticker_document_id, m.quote_text, m.quote_entities, m.quote_offset
+FROM messages AS m
+WHERE m.owner_id = ?1
+  AND m.peer_type = ?2
+  AND m.peer_id = ?3
+  AND m.deleted = false
+  AND (m.expires_at IS NULL OR m.expires_at > (SELECT now FROM clock))
+  AND m.local_id <= COALESCE(
+      (SELECT max(local_id) FROM shifted_window
+       HAVING count(*) = -?4),
+      9223372036854775807
+  )
+ORDER BY m.local_id DESC
+LIMIT ?5;
+`
+
+type HistoryPageAroundParams struct {
+	OwnerID   int64
+	PeerType  int16
+	PeerID    int64
+	AddOffset int64
+	Lim       int32
+	OffsetID  int64
+}
+
+// HistoryPageAround shifts a negative add_offset with a bounded ascending
+// index walk from offset_id before reading the requested page.
+func (q *Queries) HistoryPageAround(ctx context.Context, arg HistoryPageAroundParams) ([]Message, error) {
+	rows, err := q.db.QueryContext(ctx, historyPageAround,
+		arg.OwnerID,
+		arg.PeerType,
+		arg.PeerID,
+		arg.AddOffset,
+		arg.Lim,
+		arg.OffsetID,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []Message
+	for rows.Next() {
+		var i Message
+		if err := rows.Scan(
+			&i.OwnerID,
+			&i.LocalID,
+			&i.PeerID,
+			&i.FromID,
+			&i.Date,
+			&i.Message,
+			&i.Out,
+			&i.EditDate,
+			&i.Deleted,
+			&i.RandomID,
+			&i.PeerLocalID,
+			&i.PeerType,
+			&i.FanoutID,
+			&i.ActionType,
+			&i.ActionUserID,
+			&i.FileID,
+			&i.ReplyToMsgID,
+			&i.FwdFromID,
+			&i.FwdDate,
+			&i.FwdChannelID,
+			&i.FwdChannelPost,
+			&i.MessageTsv,
+			&i.ReplyToTrusted,
+			&i.GroupedID,
+			&i.FwdPostAuthor,
+			&i.TtlPeriod,
+			&i.ExpiresAt,
+			&i.Entities,
+			&i.StickerDocumentID,
+			&i.QuoteText,
+			&i.QuoteEntities,
+			&i.QuoteOffset,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const historyPageByDate = `-- name: HistoryPageByDate :many
 SELECT * FROM messages
 WHERE owner_id = ?1
@@ -1903,6 +2005,212 @@ func (q *Queries) SearchMessagesByPostings(ctx context.Context, arg SearchMessag
 			&i.QuoteText,
 			&i.QuoteEntities,
 			&i.QuoteOffset,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const searchResultsCalendarCount = `-- name: SearchResultsCalendarCount :one
+SELECT COUNT(*)
+FROM messages AS m
+WHERE m.owner_id = ?1
+  AND m.peer_type = ?2
+  AND m.peer_id = ?3
+  AND m.peer_type IN (1, 2)
+  AND m.deleted = false
+  AND (m.expires_at IS NULL OR m.expires_at > sqlite_now_unix_micros())
+  AND m.file_id <> 0
+  AND (m.peer_type <> 2 OR EXISTS (
+      SELECT 1 FROM chat_participants cp
+      WHERE cp.chat_id = m.peer_id AND cp.user_id = m.owner_id
+  ))
+  AND EXISTS (
+      SELECT 1 FROM files f
+      WHERE f.id = m.file_id AND f.stored = true
+        AND (f.media_kind = 'photo' OR sqlite_text_array_contains(f.subtype_rights, 'send_videos'))
+  );
+`
+
+type SearchResultsCalendarCountParams struct {
+	OwnerID  int64
+	PeerType int16
+	PeerID   int64
+}
+
+// SearchResultsCalendar is the date picker's per-day photo/video preview. Keep
+// file_id <> 0 as a top-level predicate so the partial messages_file_idx can
+// serve a large text-only history without scanning its message rows.
+// Count the full filter here; offset cursors apply only to periods and messages.
+func (q *Queries) SearchResultsCalendarCount(ctx context.Context, arg SearchResultsCalendarCountParams) (int64, error) {
+	row := q.db.QueryRowContext(ctx, searchResultsCalendarCount, arg.OwnerID, arg.PeerType, arg.PeerID)
+	var column_1 int64
+	err := row.Scan(&column_1)
+	return column_1, err
+}
+
+const searchResultsCalendarPage = `-- name: SearchResultsCalendarPage :many
+SELECT m.owner_id, m.local_id, m.peer_id, m.from_id, m.date, m.message, m.out, m.edit_date, m.deleted, m.random_id, m.peer_local_id, m.peer_type, m.fanout_id, m.action_type, m.action_user_id, m.file_id, m.reply_to_msg_id, m.fwd_from_id, m.fwd_date, m.fwd_channel_id, m.fwd_channel_post, m.message_tsv, m.reply_to_trusted, m.grouped_id, m.fwd_post_author, m.ttl_period, m.expires_at, m.entities, m.sticker_document_id, m.quote_text, m.quote_entities, m.quote_offset
+FROM messages AS m
+WHERE m.owner_id = ?1
+  AND m.peer_type = ?2
+  AND m.peer_id = ?3
+  AND m.peer_type IN (1, 2)
+  AND m.deleted = false
+  AND (m.expires_at IS NULL OR m.expires_at > sqlite_now_unix_micros())
+  AND m.file_id <> 0
+  AND (?4 = 0 OR m.date <= ?4 * 1000000)
+  AND (?5 = 0 OR m.local_id < ?5)
+  AND (m.peer_type <> 2 OR EXISTS (
+      SELECT 1 FROM chat_participants cp
+      WHERE cp.chat_id = m.peer_id AND cp.user_id = m.owner_id
+  ))
+  AND EXISTS (
+      SELECT 1 FROM files f
+      WHERE f.id = m.file_id AND f.stored = true
+        AND (f.media_kind = 'photo' OR sqlite_text_array_contains(f.subtype_rights, 'send_videos'))
+  )
+ORDER BY m.date DESC, m.local_id DESC
+LIMIT ?6;
+`
+
+type SearchResultsCalendarPageParams struct {
+	OwnerID    int64
+	PeerType   int16
+	PeerID     int64
+	OffsetDate int64
+	OffsetID   int64
+	Lim        int32
+}
+
+func (q *Queries) SearchResultsCalendarPage(ctx context.Context, arg SearchResultsCalendarPageParams) ([]Message, error) {
+	rows, err := q.db.QueryContext(ctx, searchResultsCalendarPage,
+		arg.OwnerID,
+		arg.PeerType,
+		arg.PeerID,
+		arg.OffsetDate,
+		arg.OffsetID,
+		arg.Lim,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []Message
+	for rows.Next() {
+		var i Message
+		if err := rows.Scan(
+			&i.OwnerID,
+			&i.LocalID,
+			&i.PeerID,
+			&i.FromID,
+			&i.Date,
+			&i.Message,
+			&i.Out,
+			&i.EditDate,
+			&i.Deleted,
+			&i.RandomID,
+			&i.PeerLocalID,
+			&i.PeerType,
+			&i.FanoutID,
+			&i.ActionType,
+			&i.ActionUserID,
+			&i.FileID,
+			&i.ReplyToMsgID,
+			&i.FwdFromID,
+			&i.FwdDate,
+			&i.FwdChannelID,
+			&i.FwdChannelPost,
+			&i.MessageTsv,
+			&i.ReplyToTrusted,
+			&i.GroupedID,
+			&i.FwdPostAuthor,
+			&i.TtlPeriod,
+			&i.ExpiresAt,
+			&i.Entities,
+			&i.StickerDocumentID,
+			&i.QuoteText,
+			&i.QuoteEntities,
+			&i.QuoteOffset,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const searchResultsCalendarPeriods = `-- name: SearchResultsCalendarPeriods :many
+SELECT (m.date / 86400000000) * 86400 AS date,
+       MIN(m.local_id) AS min_msg_id,
+       MAX(m.local_id) AS max_msg_id,
+       COUNT(*) AS count
+FROM messages AS m
+WHERE m.owner_id = ?1
+  AND m.peer_type = ?2
+  AND m.peer_id = ?3
+  AND m.peer_type IN (1, 2)
+  AND m.deleted = false
+  AND (m.expires_at IS NULL OR m.expires_at > sqlite_now_unix_micros())
+  AND m.file_id <> 0
+  AND (?4 = 0 OR m.date <= ?4 * 1000000)
+  AND (?5 = 0 OR m.local_id < ?5)
+  AND (m.peer_type <> 2 OR EXISTS (
+      SELECT 1 FROM chat_participants cp
+      WHERE cp.chat_id = m.peer_id AND cp.user_id = m.owner_id
+  ))
+  AND EXISTS (
+      SELECT 1 FROM files f
+      WHERE f.id = m.file_id AND f.stored = true
+        AND (f.media_kind = 'photo' OR sqlite_text_array_contains(f.subtype_rights, 'send_videos'))
+  )
+GROUP BY m.date / 86400000000
+ORDER BY 1 DESC;
+`
+
+type SearchResultsCalendarPeriodsParams struct {
+	OwnerID    int64
+	PeerType   int16
+	PeerID     int64
+	OffsetDate int64
+	OffsetID   int64
+}
+
+type SearchResultsCalendarPeriodsRow struct {
+	Date     int64
+	MinMsgID int64
+	MaxMsgID int64
+	Count    int32
+}
+
+func (q *Queries) SearchResultsCalendarPeriods(ctx context.Context, arg SearchResultsCalendarPeriodsParams) ([]SearchResultsCalendarPeriodsRow, error) {
+	rows, err := q.db.QueryContext(ctx, searchResultsCalendarPeriods,
+		arg.OwnerID,
+		arg.PeerType,
+		arg.PeerID,
+		arg.OffsetDate,
+		arg.OffsetID,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []SearchResultsCalendarPeriodsRow
+	for rows.Next() {
+		var i SearchResultsCalendarPeriodsRow
+		if err := rows.Scan(
+			&i.Date,
+			&i.MinMsgID,
+			&i.MaxMsgID,
+			&i.Count,
 		); err != nil {
 			return nil, err
 		}

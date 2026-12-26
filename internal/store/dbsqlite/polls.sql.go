@@ -314,11 +314,24 @@ func (q *Queries) PollByMessage(ctx context.Context, arg PollByMessageParams) (P
 }
 
 const pollIDsForMessageCopies = `-- name: PollIDsForMessageCopies :many
+WITH requested AS MATERIALIZED (
+    
+    
+    SELECT max(CASE WHEN field = 1 THEN value END) AS owner_id,
+           max(CASE WHEN field = 2 THEN value END) AS local_id
+    FROM (
+        SELECT key AS position, 1 AS field, CAST(value AS INTEGER) AS value
+        FROM json_each(?1)
+        UNION ALL
+        SELECT key AS position, 2 AS field, CAST(value AS INTEGER) AS value
+        FROM json_each(?2)
+    )
+    GROUP BY position
+)
 SELECT DISTINCT c.poll_id
-FROM json_each(?1) AS owner
-JOIN json_each(?2) AS local ON owner.key = local.key
-JOIN poll_message_copies AS c
-  ON c.owner_id = CAST(owner.value AS INTEGER) AND c.local_id = CAST(local.value AS INTEGER)
+FROM requested
+CROSS JOIN poll_message_copies AS c
+  ON c.owner_id = requested.owner_id AND c.local_id = requested.local_id
 ORDER BY c.poll_id;
 `
 
@@ -658,6 +671,72 @@ func (q *Queries) PollVoterCountForOption(ctx context.Context, arg PollVoterCoun
 	var column_1 int64
 	err := row.Scan(&column_1)
 	return column_1, err
+}
+
+const pollVotersPage = `-- name: PollVotersPage :many
+SELECT v.voter_id, v.first_voted_at,
+       COALESCE(group_concat(sqlite_base64(selected.option), '.' ORDER BY selected.option)
+           FILTER (WHERE selected.option IS NOT NULL), '') AS options
+FROM poll_votes v
+LEFT JOIN poll_vote_options selected
+  ON selected.poll_id = v.poll_id AND selected.voter_id = v.voter_id
+WHERE v.poll_id = ?1
+  AND (length(?2) = 0 OR EXISTS (
+      SELECT 1 FROM poll_vote_options filtered
+      WHERE filtered.poll_id = v.poll_id
+        AND filtered.voter_id = v.voter_id
+        AND filtered.option = ?2
+  ))
+  AND (NOT ?3 OR
+       (v.first_voted_at, v.voter_id) <
+       (?4, ?5))
+GROUP BY v.voter_id, v.first_voted_at
+ORDER BY v.first_voted_at DESC, v.voter_id DESC
+LIMIT ?6;
+`
+
+type PollVotersPageParams struct {
+	PollID       int64
+	Option       []byte
+	HasCursor    bool
+	CursorAt     pgtype.Timestamptz
+	CursorUserID int64
+	Lim          int32
+}
+
+type PollVotersPageRow struct {
+	VoterID      int64
+	FirstVotedAt pgtype.Timestamptz
+	Options      interface{}
+}
+
+// PollVotersPage returns one row per voter. The composite first-vote timestamp
+// and voter id cursor is stable even when multiple votes share one timestamp.
+func (q *Queries) PollVotersPage(ctx context.Context, arg PollVotersPageParams) ([]PollVotersPageRow, error) {
+	rows, err := q.db.QueryContext(ctx, pollVotersPage,
+		arg.PollID,
+		arg.Option,
+		arg.HasCursor,
+		arg.CursorAt,
+		arg.CursorUserID,
+		arg.Lim,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []PollVotersPageRow
+	for rows.Next() {
+		var i PollVotersPageRow
+		if err := rows.Scan(&i.VoterID, &i.FirstVotedAt, &i.Options); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
 }
 
 const pollsByIDsForUpdate = `-- name: PollsByIDsForUpdate :many

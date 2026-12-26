@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"os"
 	"testing"
 	"time"
 
@@ -192,14 +191,11 @@ func TestStoredReplyQuoteOnEveryChannelRead(t *testing.T) {
 		t.Fatalf("dialogs = %+v, %v", dialogs, err)
 	}
 	check("dialogs", []store.ChannelMessage{*dialogs[0].Top}, nil)
-	// Peer dialogs are not ported to SQLite (CloudDraftsForPeers is pending).
-	if os.Getenv("TG_DIALECT") != "sqlite" {
-		snapshot, err := f.s.PeerDialogsSnapshot(ctx, owner.ID, []store.PeerDialogKey{{PeerType: store.PeerTypeChannel, PeerID: channel.ID}})
-		if err != nil || len(snapshot.Dialogs) != 1 || snapshot.Dialogs[0].ChannelMessage == nil {
-			t.Fatalf("peer dialogs = %+v, %v", snapshot.Dialogs, err)
-		}
-		check("peer dialogs", []store.ChannelMessage{*snapshot.Dialogs[0].ChannelMessage}, nil)
+	snapshot, err := f.s.PeerDialogsSnapshot(ctx, owner.ID, []store.PeerDialogKey{{PeerType: store.PeerTypeChannel, PeerID: channel.ID}})
+	if err != nil || len(snapshot.Dialogs) != 1 || snapshot.Dialogs[0].ChannelMessage == nil {
+		t.Fatalf("peer dialogs = %+v, %v", snapshot.Dialogs, err)
 	}
+	check("peer dialogs", []store.ChannelMessage{*snapshot.Dialogs[0].ChannelMessage}, nil)
 }
 
 // Poll replies keep their quote, and a quote of a poll's description takes the

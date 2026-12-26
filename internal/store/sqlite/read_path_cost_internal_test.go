@@ -1,0 +1,224 @@
+package sqlite
+
+import (
+	_ "embed"
+	"fmt"
+	"maps"
+	"math"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+)
+
+var (
+	//go:embed queries/HistoryPageAround.sql
+	historyPageAroundSQL string
+	//go:embed queries/SearchResultsCalendarCount.sql
+	calendarCountSQL string
+	//go:embed queries/SearchResultsCalendarPage.sql
+	calendarPageSQL string
+	//go:embed queries/SearchResultsCalendarPeriods.sql
+	calendarPeriodsSQL string
+	//go:embed queries/ChannelHistoryUsersForViewer.sql
+	channelHistoryUsersSQL string
+	//go:embed queries/CloudDraftsForPeers.sql
+	cloudDraftsForPeersSQL string
+	//go:embed queries/DialogUnreadMarksForPeers.sql
+	unreadMarksForPeersSQL string
+	//go:embed queries/PollIDsForMessageCopies.sql
+	pollIDsForCopiesSQL string
+	//go:embed queries/PollVotersPage.sql
+	pollVotersPageSQL string
+	//go:embed queries/MessageReactionListForOwner.sql
+	messageReactionListSQL string
+	//go:embed queries/ChannelMessageReactionListForMember.sql
+	channelReactionListSQL string
+	//go:embed queries/SetChannelAvailableReactions.sql
+	setChannelReactionsSQL string
+	//go:embed queries/SetChatAvailableReactions.sql
+	setChatReactionsSQL string
+)
+
+// readPathCostStore gives user 1 own messages with user 2, all carrying a photo
+// and a poll copy, own dialog peers with a draft and an unread mark, own voters
+// on poll 1 and own reactions on one chat message and one group post. The other
+// rows of each kind belong to other users, peers, polls and messages.
+func readPathCostStore(t *testing.T, own, other int) *DB {
+	t.Helper()
+	store, err := Open(filepath.Join(t.TempDir(), "read-path-cost.db"), make([]byte, 32), Options{})
+	if err != nil {
+		t.Fatalf("open SQLite store: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := store.Close(); err != nil {
+			t.Errorf("close SQLite store: %v", err)
+		}
+	})
+
+	// Own rows use ids from 1 (users and peers from 1000), other rows from 100000.
+	ownSeq := fmt.Sprintf(`WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < %d) `, own)
+	otherSeq := fmt.Sprintf(`WITH RECURSIVE seq(n) AS (SELECT 100001 UNION ALL SELECT n + 1 FROM seq WHERE n < %d) `, 100000+other)
+	peers := func(seq, ownerID, peerID string) []string {
+		return []string{
+			seq + `INSERT INTO dialogs (owner_id, peer_type, peer_id, top_message) SELECT ` + ownerID + `, 1, ` + peerID + `, 1 FROM seq`,
+			seq + `INSERT INTO cloud_drafts (owner_id, peer_type, peer_id, message, updated_at) SELECT ` + ownerID + `, 1, ` + peerID + `, 'd', 1 FROM seq`,
+			seq + `INSERT INTO user_dialog_unread_marks (owner_id, peer_type, peer_id, unread, changed_at) SELECT ` + ownerID + `, 1, ` + peerID + `, 1, 1 FROM seq`,
+		}
+	}
+	messages := func(seq, ownerID, peerID string) []string {
+		return []string{
+			seq + `INSERT INTO messages (owner_id, local_id, peer_type, peer_id, from_id, date, message, "out", file_id)
+				SELECT ` + ownerID + `, n, 1, ` + peerID + `, ` + ownerID + `, n * 1000000, 'm', 1, 1 FROM seq`,
+			seq + `INSERT INTO poll_message_copies (owner_id, local_id, poll_id) SELECT ` + ownerID + `, n, 2 FROM seq`,
+		}
+	}
+	votes := func(seq, pollID, voterID string) []string {
+		return []string{
+			seq + `INSERT INTO poll_votes (poll_id, voter_id, first_voted_at) SELECT ` + pollID + `, ` + voterID + `, n FROM seq`,
+			seq + `INSERT INTO poll_vote_options (poll_id, voter_id, option) SELECT ` + pollID + `, ` + voterID + `, x'01' FROM seq`,
+		}
+	}
+	statements := slices.Concat(
+		[]string{
+			`INSERT INTO users (id, kind) VALUES (1, 'bot'), (2, 'bot'), (3, 'bot')`,
+			ownSeq + `INSERT INTO users (id, kind) SELECT 1000 + n, 'bot' FROM seq`,
+			otherSeq + `INSERT INTO users (id, kind) SELECT n, 'bot' FROM seq`,
+			`INSERT INTO files (id, uploader_id, access_hash, size, mime_type, file_name, stored, media_kind, width, height, subtype_rights)
+				VALUES (1, 1, 1, 1, 'image/jpeg', 'photo', 1, 'photo', 10, 10, '["send_photos"]')`,
+			`INSERT INTO polls (id, creator_id, random_id, source_local_id, question) VALUES (1, 1, 1, 1, 'q'), (2, 1, 2, 2, 'q'), (3, 1, 3, 3, 'q')`,
+			`INSERT INTO poll_options (poll_id, option, text, position) VALUES (1, x'01', 'a', 0), (3, x'01', 'a', 0)`,
+			`INSERT INTO chats (id, title, creator_id) VALUES (1, 'chat', 1)`,
+			`INSERT INTO chat_participants (chat_id, user_id, inviter_id) VALUES (1, 1, 1)`,
+			`INSERT INTO channels (id, title, creator_id, megagroup) VALUES (1, 'group', 1, 1)`,
+			`INSERT INTO channel_state (channel_id) VALUES (1)`,
+			`INSERT INTO channel_participants (channel_id, user_id) VALUES (1, 1)`,
+			`INSERT INTO channel_messages (channel_id, local_id, from_id, message) VALUES (1, 1, 1, 'post'), (1, 2, 1, 'post')`,
+			`INSERT INTO messages (owner_id, local_id, peer_type, peer_id, from_id, message, "out")
+				VALUES (1, 900001, 2, 1, 1, 'm', 1), (1, 900002, 2, 1, 1, 'm', 1)`,
+		},
+		peers(ownSeq, "1", "1000 + n"),
+		peers(otherSeq, "n", "2"),
+		messages(ownSeq, "1", "2"),
+		messages(otherSeq, "3", "n"),
+		votes(ownSeq, "1", "1000 + n"),
+		votes(otherSeq, "3", "n"),
+		[]string{
+			ownSeq + `INSERT INTO message_reactions (owner_id, local_id, reactor_id, reaction) SELECT 1, 900001, 1000 + n, 'x' FROM seq`,
+			otherSeq + `INSERT INTO message_reactions (owner_id, local_id, reactor_id, reaction) SELECT 1, 900002, n, 'x' FROM seq`,
+			ownSeq + `INSERT INTO channel_message_reactions (channel_id, local_id, reactor_id, reaction) SELECT 1, 1, 1000 + n, 'x' FROM seq`,
+			otherSeq + `INSERT INTO channel_message_reactions (channel_id, local_id, reactor_id, reaction) SELECT 1, 2, n, 'x' FROM seq`,
+		},
+	)
+	for _, statement := range statements {
+		if _, err := store.ExecContext(t.Context(), statement); err != nil {
+			t.Fatalf("seed read path fixture %q: %v", statement, err)
+		}
+	}
+	return store
+}
+
+// TestReadPathQueryCostFollowsOwnRows bounds each override the way indexes bound
+// its Postgres query: unrelated rows never show in the cost, a fixed page stays
+// fixed, and the rest grows at most linearly with the caller's rows or input.
+func TestReadPathQueryCostFollowsOwnRows(t *testing.T) {
+	const own, other = 100, 100
+	base := readPathCostStore(t, own, other)
+	moreOwn := readPathCostStore(t, 4*own, other)
+	moreOther := readPathCostStore(t, own, 16*other)
+
+	calendar := func(int) map[string]any {
+		return map[string]any{
+			"owner_id": int64(1), "peer_type": int64(1), "peer_id": int64(2),
+			"offset_date": int64(0), "offset_id": int64(0), "lim": int64(10),
+		}
+	}
+	forPeers := func(n int) map[string]any {
+		types := strings.TrimSuffix(strings.Repeat("1,", n), ",")
+		return map[string]any{"owner_id": int64(1), "peer_types": "[" + types + "]", "peer_ids": pairingArray(1001, n)}
+	}
+	reactionPage := func(extra map[string]any) func(int) map[string]any {
+		return func(int) map[string]any {
+			args := map[string]any{"reaction": "", "offset_reactor_id": int64(0), "page_size": int64(10), "local_id": int64(1)}
+			maps.Copy(args, extra)
+			return args
+		}
+	}
+	setReactions := func(column string) func(int) map[string]any {
+		return func(int) map[string]any {
+			return map[string]any{
+				column: int64(1), "mode": "some", "reactions": `["x"]`,
+				"allow_custom": int64(0), "custom_emoji_ids": "[]",
+			}
+		}
+	}
+	one := func(int) int { return 1 }
+	ten := func(int) int { return 10 }
+	each := func(n int) int { return n }
+	for _, query := range []struct {
+		name  string
+		sql   string
+		args  func(n int) map[string]any
+		rows  func(n int) int
+		fixed bool // cost must not grow with the caller's rows either
+	}{
+		{"HistoryPageAround", historyPageAroundSQL, func(int) map[string]any {
+			return map[string]any{
+				"owner_id": int64(1), "peer_type": int64(1), "peer_id": int64(2),
+				"offset_id": int64(50), "add_offset": int64(-5), "lim": int64(10),
+			}
+		}, ten, true},
+		{"SearchResultsCalendarCount", calendarCountSQL, calendar, one, false},
+		{"SearchResultsCalendarPage", calendarPageSQL, calendar, ten, true},
+		{"SearchResultsCalendarPeriods", calendarPeriodsSQL, calendar, one, false},
+		{"ChannelHistoryUsersForViewer", channelHistoryUsersSQL, func(n int) map[string]any {
+			return map[string]any{"viewer_id": int64(1), "ids": pairingArray(1001, n)}
+		}, each, false},
+		{"CloudDraftsForPeers", cloudDraftsForPeersSQL, forPeers, each, false},
+		{"DialogUnreadMarksForPeers", unreadMarksForPeersSQL, forPeers, each, false},
+		{"PollIDsForMessageCopies", pollIDsForCopiesSQL, func(n int) map[string]any {
+			owners := strings.TrimSuffix(strings.Repeat("1,", n), ",")
+			return map[string]any{"owner_ids": "[" + owners + "]", "local_ids": pairingArray(1, n)}
+		}, one, false},
+		{"PollVotersPage", pollVotersPageSQL, func(int) map[string]any {
+			return map[string]any{
+				"poll_id": int64(1), "option": []byte{}, "has_cursor": int64(0),
+				"cursor_at": int64(math.MaxInt64), "cursor_user_id": int64(0), "lim": int64(10),
+			}
+		}, ten, false},
+		{"MessageReactionListForOwner", messageReactionListSQL, reactionPage(map[string]any{
+			"owner_id": int64(1), "chat_id": int64(1), "local_id": int64(900001),
+		}), ten, false},
+		{"ChannelMessageReactionListForMember", channelReactionListSQL, reactionPage(map[string]any{
+			"user_id": int64(1), "channel_id": int64(1),
+		}), ten, false},
+		{"SetChannelAvailableReactions", setChannelReactionsSQL, setReactions("channel_id"), one, true},
+		{"SetChatAvailableReactions", setChatReactionsSQL, setReactions("chat_id"), one, true},
+	} {
+		t.Run(query.name, func(t *testing.T) {
+			measure := func(store *DB, n int) int {
+				rows, steps := pairingSteps(t, store, query.sql, query.args(n))
+				if rows != query.rows(n) {
+					t.Fatalf("rows = %d, want %d", rows, query.rows(n))
+				}
+				return steps
+			}
+			small := measure(base, own)
+			grown := measure(moreOwn, 4*own)
+			crowded := measure(moreOther, own)
+			slack := small/4 + 10
+			if query.fixed && grown > small+slack {
+				t.Errorf("VM steps grew from %d to %d for four times the own rows of a fixed page", small, grown)
+			}
+			// Four times the caller's rows: about four times the steps when
+			// linear, about sixteen when quadratic.
+			if grown >= 6*small {
+				t.Errorf("VM steps grew from %d to %d for four times the own rows", small, grown)
+			}
+			// Sixteen times the unrelated rows must not show: a table scan would.
+			if crowded > small+slack {
+				t.Errorf("VM steps grew from %d to %d for sixteen times the unrelated rows", small, crowded)
+			}
+		})
+	}
+}
