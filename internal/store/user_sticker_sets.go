@@ -1524,47 +1524,70 @@ func validateLiveUserCustomEmojiDocuments(ctx context.Context, qtx Querier, docu
 // references to user-set documents. It resolves each positive document through
 // active set membership and holds its live set FOR SHARE until commit.
 func lockLiveUserStickerDocuments(ctx context.Context, qtx Querier, documentIDs ...int64) error {
-	var ids []int64
-	for _, id := range documentIDs {
+	_, err := lockUserStickerDocuments(ctx, qtx, documentIDs, nil)
+	return err
+}
+
+// lockUserStickerDocuments is lockLiveUserStickerDocuments with a second list
+// whose documents are dropped, not refused, once they are gone. Both lists share
+// one ascending lock pass. It returns the documents found live under the locks,
+// which holds every required one.
+func lockUserStickerDocuments(ctx context.Context, qtx Querier, required, optional []int64) (map[int64]bool, error) {
+	var need, ids []int64
+	for _, id := range required {
+		if id > 0 {
+			need = append(need, id)
+		}
+	}
+	ids = append(ids, need...)
+	for _, id := range optional {
 		if id > 0 {
 			ids = append(ids, id)
 		}
 	}
 	ids = ascendingUnique(ids)
+	live := make(map[int64]bool, len(ids))
 	if len(ids) == 0 {
-		return nil
+		return live, nil
 	}
 	rows, err := qtx.UserStickerDocumentSetIDs(ctx, ids)
 	if err != nil {
-		return fmt.Errorf("resolve user sticker set membership: %w", err)
-	}
-	if len(rows) != len(ids) {
-		return ErrMediaInvalid
+		return nil, fmt.Errorf("resolve user sticker set membership: %w", err)
 	}
 	var setIDs []int64
 	for _, row := range rows {
 		setIDs = append(setIDs, row.SetID)
 	}
-	setIDs = ascendingUnique(setIDs)
-	// One statement locks them in ascending id order, leaving out any not live.
-	locked, err := qtx.LockLiveUserStickerSetReportTargets(ctx, setIDs)
-	if err != nil {
-		return fmt.Errorf("lock live user sticker sets: %w", err)
-	}
-	if len(locked) != len(setIDs) {
-		return ErrMediaInvalid
+	locked := make(map[int64]bool, len(setIDs))
+	if len(setIDs) > 0 {
+		// One query takes every set lock in ascending id order: a send holds its
+		// conversation locks here, and may name as many sets as an account has.
+		liveSetIDs, err := qtx.LockLiveUserStickerSetReportTargets(ctx, ascendingUnique(setIDs))
+		if err != nil {
+			return nil, fmt.Errorf("lock live user sticker sets: %w", err)
+		}
+		for _, setID := range liveSetIDs {
+			locked[setID] = true
+		}
 	}
 	// A remover can acquire the set row before this transaction and commit while
 	// this send waits on FOR SHARE. Re-resolve after all locks so a removed item
 	// cannot slip through on the pre-lock snapshot.
 	rows, err = qtx.UserStickerDocumentSetIDs(ctx, ids)
 	if err != nil {
-		return fmt.Errorf("recheck user sticker set membership: %w", err)
+		return nil, fmt.Errorf("recheck user sticker set membership: %w", err)
 	}
-	if len(rows) != len(ids) {
-		return ErrMediaInvalid
+	for _, row := range rows {
+		if locked[row.SetID] {
+			live[row.FileID] = true
+		}
 	}
-	return nil
+	for _, id := range need {
+		if !live[id] {
+			return nil, ErrMediaInvalid
+		}
+	}
+	return live, nil
 }
 
 // UserStickerSetShortNameExists checks the full stored namespace, including

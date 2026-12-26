@@ -289,14 +289,14 @@ func (h *handlers) globalSearchSlice(r *mtproto.Request, hits []store.GlobalSear
 			addChannelForwardRefs(post, users, fwdChannels)
 		case hit.Owned != nil:
 			if poll, ok := pollViews[hit.Owned.LocalID]; ok {
-				message, renderErr := messageToTLWithPoll(*hit.Owned, createUsers[hit.PeerID], ownedFiles, nil, nil, poll)
+				message, renderErr := messageToTLWithPoll(*hit.Owned, createUsers[hit.PeerID], ownedFiles, nil, poll)
 				if renderErr != nil {
 					h.log.Error("render global poll description", "user_id", r.UserID, "local_id", hit.Owned.LocalID, "err", renderErr)
 					return nil, errInternal
 				}
 				msgs = append(msgs, message)
 			} else {
-				msgs = append(msgs, h.messageToTL(*hit.Owned, createUsers[hit.PeerID], ownedFiles, nil, nil, h.dcID))
+				msgs = append(msgs, h.messageToTL(*hit.Owned, createUsers[hit.PeerID], ownedFiles, nil, h.dcID))
 			}
 			users[hit.Owned.FromID] = true
 			// A service row names people the row itself does not author, and a

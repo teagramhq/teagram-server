@@ -63,7 +63,7 @@ func TestDirectSendsWithheldFromRecipientWhoBlockedSender(t *testing.T) {
 		}},
 		{"poll", func(t *testing.T) ([]store.Message, map[int64]int) {
 			t.Helper()
-			m, perOwner, _, dup, err := s.SendUserPollMessage(ctx, a.ID, b.ID, 1862102, "q", ordinaryPollDraft())
+			m, perOwner, _, dup, err := s.SendUserPollMessage(ctx, a.ID, b.ID, 1862102, "q", ordinaryPollDraft(), 0, store.QuoteRequest{})
 			if err != nil || dup {
 				t.Fatalf("poll: dup=%v err=%v", dup, err)
 			}
@@ -146,7 +146,7 @@ func TestDirectSendsRefusedWhenSenderBlockedRecipient(t *testing.T) {
 			if _, _, _, _, err := s.SendMessage(ctx, a.ID, b.ID, "hi", 1862201, 0, 0); !errors.Is(err, store.ErrYouBlockedUser) {
 				t.Errorf("message = %v, want ErrYouBlockedUser", err)
 			}
-			if _, _, _, _, err := s.SendUserPollMessage(ctx, a.ID, b.ID, 1862202, "q", ordinaryPollDraft()); !errors.Is(err, store.ErrYouBlockedUser) {
+			if _, _, _, _, err := s.SendUserPollMessage(ctx, a.ID, b.ID, 1862202, "q", ordinaryPollDraft(), 0, store.QuoteRequest{}); !errors.Is(err, store.ErrYouBlockedUser) {
 				t.Errorf("poll = %v, want ErrYouBlockedUser", err)
 			}
 			if _, err := s.SendUserAlbum(ctx, b.ID, albumOf(a.ID, 1863, 1862210, files...)); !errors.Is(err, store.ErrYouBlockedUser) {
@@ -302,7 +302,7 @@ func TestWithheldPollVoteAndCloseReachOnlySender(t *testing.T) {
 	ctx := context.Background()
 	a, b := mustUser(t, s, "+15551862701"), mustUser(t, s, "+15551862702")
 	mustBlock(t, s, b.ID, a.ID)
-	m, perOwner, _, _, err := s.SendUserPollMessage(ctx, a.ID, b.ID, 1862701, "q", ordinaryPollDraft())
+	m, perOwner, _, _, err := s.SendUserPollMessage(ctx, a.ID, b.ID, 1862701, "q", ordinaryPollDraft(), 0, store.QuoteRequest{})
 	if err != nil {
 		t.Fatalf("withheld poll: %v", err)
 	}

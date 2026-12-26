@@ -561,6 +561,10 @@ var sqliteCustomQueryBodies = map[string]string{
 		MessageWriteArrayLength{Name: "PeerLocalIds", Length: len(arg.PeerLocalIds)},
 		MessageWriteArrayLength{Name: "FanoutIds", Length: len(arg.FanoutIds)},
 		MessageWriteArrayLength{Name: "FileIds", Length: len(arg.FileIds)},
+		MessageWriteArrayLength{Name: "ReplyToMsgIds", Length: len(arg.ReplyToMsgIds)},
+		MessageWriteArrayLength{Name: "QuoteTexts", Length: len(arg.QuoteTexts)},
+		MessageWriteArrayLength{Name: "QuoteEntities", Length: len(arg.QuoteEntities)},
+		MessageWriteArrayLength{Name: "QuoteOffsets", Length: len(arg.QuoteOffsets)},
 	); err != nil {
 		return err
 	}
@@ -568,6 +572,12 @@ var sqliteCustomQueryBodies = map[string]string{
 		return err
 	}
 	if err := sqliteGeneratedValidateEntities(arg.Entities); err != nil {
+		return err
+	}
+	if err := sqliteGeneratedValidateTextValues("QuoteTexts", arg.QuoteTexts); err != nil {
+		return err
+	}
+	if err := sqliteGeneratedValidateEntities(arg.QuoteEntities); err != nil {
 		return err
 	}
 	rows := make([][]any, len(arg.OwnerIds))
@@ -583,7 +593,12 @@ var sqliteCustomQueryBodies = map[string]string{
 		if err != nil {
 			return err
 		}
+		replyValues, err := sqliteGeneratedArrayValues(i, arg.ReplyToMsgIds, arg.QuoteTexts, arg.QuoteEntities, arg.QuoteOffsets)
+		if err != nil {
+			return err
+		}
 		arrayValues = append(arrayValues, entities)
+		arrayValues = append(arrayValues, replyValues...)
 		rows[i] = append([]any{ownerID}, arrayValues...)
 	}
 	encodedRows, err := encodeSQLiteGeneratedRows(rows)
@@ -592,6 +607,7 @@ var sqliteCustomQueryBodies = map[string]string{
 	}
 	_, err = q.db.ExecContext(ctx, insertAlbumMessages,
 		encodedRows, nil, arg.PeerType, nil, arg.FromID, nil, nil, nil, nil, nil, nil, arg.GroupedID, nil,
+		nil, nil, nil, nil,
 	)
 	return err
 `,
@@ -620,6 +636,14 @@ var sqliteCustomQueryBodies = map[string]string{
 			return err
 		}
 	}
+	if arg.QuoteText != nil {
+		if err := sqliteGeneratedValidateTextValues("QuoteText", []string{*arg.QuoteText}); err != nil {
+			return err
+		}
+	}
+	if err := sqliteGeneratedValidateEntities([]string{arg.QuoteEntities}); err != nil {
+		return err
+	}
 	rows := make([][]any, len(arg.LocalIds))
 	for i, localID := range arg.LocalIds {
 		arrayValues, err := sqliteGeneratedArrayValues(i, arg.Texts, arg.RandomIds)
@@ -643,6 +667,7 @@ var sqliteCustomQueryBodies = map[string]string{
 	}
 	_, err = q.db.ExecContext(ctx, insertChannelAlbumMessages,
 		arg.ChannelID, encodedRows, arg.FromID, nil, nil, nil, arg.ReplyToMsgID, arg.GroupedID, arg.PostAuthor, nil,
+		arg.QuoteText, arg.QuoteEntities, arg.QuoteOffset,
 	)
 	return err
 `,

@@ -73,7 +73,8 @@ RETURNING pts, (next_local_id - 1)::bigint AS local_id;
 -- statement. The arrays are parallel, one element per row.
 -- name: InsertAlbumMessages :exec
 INSERT INTO messages (owner_id, local_id, peer_type, peer_id, from_id, message, out, random_id, peer_local_id,
-                      fanout_id, file_id, grouped_id, entities)
+                      fanout_id, file_id, grouped_id, entities, reply_to_msg_id, reply_to_trusted,
+                      quote_text, quote_entities, quote_offset)
 SELECT unnest(sqlc.arg(owner_ids)::bigint[]),
        unnest(sqlc.arg(local_ids)::bigint[]),
        sqlc.arg(peer_type)::smallint,
@@ -86,7 +87,12 @@ SELECT unnest(sqlc.arg(owner_ids)::bigint[]),
        unnest(sqlc.arg(fanout_ids)::bigint[]),
        unnest(sqlc.arg(file_ids)::bigint[]),
        sqlc.arg(grouped_id)::bigint,
-       NULLIF(unnest(sqlc.arg(entities)::text[]), '')::jsonb;
+       NULLIF(unnest(sqlc.arg(entities)::text[]), '')::jsonb,
+       NULLIF(unnest(sqlc.arg(reply_to_msg_ids)::int[]), 0),
+       unnest(sqlc.arg(reply_to_msg_ids)::int[]) <> 0,
+       NULLIF(unnest(sqlc.arg(quote_texts)::text[]), ''),
+       NULLIF(unnest(sqlc.arg(quote_entities)::text[]), '')::jsonb,
+       NULLIF(unnest(sqlc.arg(quote_offsets)::int[]), -1);
 
 -- InsertNewMessageEvents writes one new-message event per album row.
 -- name: InsertNewMessageEvents :exec
@@ -149,7 +155,8 @@ RETURNING pts, (next_local_id - 1)::bigint AS local_id;
 -- InsertChannelAlbumMessages writes every post of one channel album.
 -- name: InsertChannelAlbumMessages :exec
 INSERT INTO channel_messages (
-    channel_id, local_id, from_id, message, random_id, file_id, reply_to_msg_id, grouped_id, post_author, entities
+    channel_id, local_id, from_id, message, random_id, file_id, reply_to_msg_id, grouped_id, post_author, entities,
+    quote_text, quote_entities, quote_offset
 )
 SELECT sqlc.arg(channel_id)::bigint,
        unnest(sqlc.arg(local_ids)::bigint[]),
@@ -160,7 +167,10 @@ SELECT sqlc.arg(channel_id)::bigint,
        sqlc.narg(reply_to_msg_id)::int,
        sqlc.arg(grouped_id)::bigint,
        sqlc.narg(post_author)::text,
-       NULLIF(unnest(sqlc.arg(entities)::text[]), '')::jsonb;
+       NULLIF(unnest(sqlc.arg(entities)::text[]), '')::jsonb,
+       sqlc.narg(quote_text)::text,
+       NULLIF(sqlc.arg(quote_entities)::text, '')::jsonb,
+       sqlc.narg(quote_offset)::int;
 
 -- InsertChannelNewMessageEvents writes one new-message event per album post.
 -- name: InsertChannelNewMessageEvents :exec
@@ -175,7 +185,7 @@ SELECT sqlc.arg(channel_id)::bigint,
 -- name: ChannelMessagesByRandomIDs :many
 SELECT channel_id, local_id, from_id, date, message, edit_date, deleted,
        random_id, grouped_id, file_id, sticker_document_id, reply_to_msg_id,
-       action_type, ttl_period, post_author, entities,
+       action_type, ttl_period, post_author, entities, quote_text, quote_entities, quote_offset,
        fwd_from_id, fwd_date, fwd_channel_id, fwd_channel_post, fwd_post_author
 FROM channel_messages
 WHERE channel_id = sqlc.arg(channel_id)::bigint

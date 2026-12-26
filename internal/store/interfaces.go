@@ -177,7 +177,7 @@ type Querier interface {
 	ChannelPollParticipantForUpdate(ctx context.Context, arg db.ChannelPollParticipantForUpdateParams) (db.ChannelParticipant, error)
 	ChannelPostDate(ctx context.Context, arg db.ChannelPostDateParams) (pgtype.Timestamptz, error)
 	ChannelPostDefaults(ctx context.Context, id int64) (db.ChannelPostDefaultsRow, error)
-	ChannelPostExistsActive(ctx context.Context, arg db.ChannelPostExistsActiveParams) (int64, error)
+	ChannelPostExistsActive(ctx context.Context, arg db.ChannelPostExistsActiveParams) (db.ChannelPostExistsActiveRow, error)
 	ChannelPostExpiringSummaryPendingChannels(ctx context.Context, batchSize int32) ([]int64, error)
 	ChannelPostExpiringSummaryPendingCount(ctx context.Context) (int64, error)
 	ChannelPostSummaryReadinessByChannel(ctx context.Context, channelID int64) (db.ChannelPostSummaryReadinessByChannelRow, error)

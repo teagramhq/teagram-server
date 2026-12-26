@@ -2324,23 +2324,23 @@ func (q *sqliteQuerier) ChannelPostDefaults(ctx context.Context, id int64) (db.C
 	return convertedResult, nil
 }
 
-func (q *sqliteQuerier) ChannelPostExistsActive(ctx context.Context, arg db.ChannelPostExistsActiveParams) (int64, error) {
+func (q *sqliteQuerier) ChannelPostExistsActive(ctx context.Context, arg db.ChannelPostExistsActiveParams) (db.ChannelPostExistsActiveRow, error) {
 	sqliteArg0, err := sqliteConvert[dbsqlite.ChannelPostExistsActiveParams](arg)
 	if err != nil {
 		err = normalizeSQLiteQueryError(err)
-		var zero int64
+		var zero db.ChannelPostExistsActiveRow
 		return zero, err
 	}
 	sqliteResult, err := q.queries.ChannelPostExistsActive(ctx, sqliteArg0)
 	if err != nil {
 		err = normalizeSQLiteQueryError(err)
-		var zero int64
+		var zero db.ChannelPostExistsActiveRow
 		return zero, err
 	}
-	convertedResult, err := sqliteConvert[int64](sqliteResult)
+	convertedResult, err := sqliteConvert[db.ChannelPostExistsActiveRow](sqliteResult)
 	if err != nil {
 		err = normalizeSQLiteQueryError(err)
-		var zero int64
+		var zero db.ChannelPostExistsActiveRow
 		return zero, err
 	}
 	return convertedResult, nil

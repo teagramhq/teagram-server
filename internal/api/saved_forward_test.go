@@ -210,7 +210,7 @@ func TestForwardMessagesToSelfFromEverySource(t *testing.T) {
 			t.Fatalf("send private: %v", err)
 		}
 	}
-	if _, _, _, _, err := s.SendStickerMessageWithEntities(ctx, other.ID, me.ID, "", 103, sticker, 0, nil); err != nil {
+	if _, _, _, _, err := s.SendStickerMessageWithEntities(ctx, other.ID, me.ID, "", 103, sticker, 0, nil, store.QuoteRequest{}); err != nil {
 		t.Fatalf("send private sticker: %v", err)
 	}
 	if _, err := s.SendUserAlbum(ctx, me.ID, savedForwardAlbum(t, s, other.ID, 110)); err != nil {
@@ -259,10 +259,10 @@ func TestForwardMessagesToSelfFromEverySource(t *testing.T) {
 	if _, _, _, err = s.PostChannelMessage(ctx, channel.ID, other.ID, "channel file", 302, &channelFile, 0); err != nil {
 		t.Fatalf("post file: %v", err)
 	}
-	if _, _, _, err = s.PostChannelStickerAsWithEntities(ctx, channel.ID, other.ID, "", 303, sticker, 0, nil); err != nil {
+	if _, _, _, err = s.PostChannelStickerAsWithEntities(ctx, channel.ID, other.ID, "", 303, sticker, 0, nil, store.QuoteRequest{}); err != nil {
 		t.Fatalf("post sticker: %v", err)
 	}
-	if _, err = s.PostChannelAlbumAs(ctx, channel.ID, 0, savedForwardAlbum(t, s, other.ID, 310)); err != nil {
+	if _, err = s.PostChannelAlbumAs(ctx, channel.ID, savedForwardAlbum(t, s, other.ID, 310)); err != nil {
 		t.Fatalf("post album: %v", err)
 	}
 

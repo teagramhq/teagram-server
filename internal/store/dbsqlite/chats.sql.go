@@ -1467,6 +1467,9 @@ func (q *Queries) SearchPinnedChatMessageForOwner(ctx context.Context, arg Searc
 			&i.ExpiresAt,
 			&i.Entities,
 			&i.StickerDocumentID,
+			&i.QuoteText,
+			&i.QuoteEntities,
+			&i.QuoteOffset,
 		); err != nil {
 			return nil, err
 		}

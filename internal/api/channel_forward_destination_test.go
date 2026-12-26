@@ -207,7 +207,7 @@ func runForwardIntoChannelFromEverySource(t *testing.T, megagroup bool) {
 	chatText(t, s, forwarder.ID, other.ID, 101, "private text", 0)
 	chatText(t, s, forwarder.ID, other.ID, 102, "private photo", photo.ID)
 	chatText(t, s, forwarder.ID, other.ID, 103, "private file", file.ID)
-	if _, _, _, _, err := s.SendStickerMessageWithEntities(ctx, other.ID, forwarder.ID, "", 104, sticker, 0, nil); err != nil {
+	if _, _, _, _, err := s.SendStickerMessageWithEntities(ctx, other.ID, forwarder.ID, "", 104, sticker, 0, nil, store.QuoteRequest{}); err != nil {
 		t.Fatalf("send private sticker: %v", err)
 	}
 	if _, err := s.SendUserAlbum(ctx, forwarder.ID, savedForwardAlbum(t, s, other.ID, 110)); err != nil {
@@ -248,10 +248,10 @@ func runForwardIntoChannelFromEverySource(t *testing.T, megagroup bool) {
 	if _, _, _, err = s.PostChannelMessage(ctx, source.ID, other.ID, "channel file", 302, &channelFile, 0); err != nil {
 		t.Fatalf("post file: %v", err)
 	}
-	if _, _, _, err = s.PostChannelStickerAsWithEntities(ctx, source.ID, other.ID, "", 303, sticker, 0, nil); err != nil {
+	if _, _, _, err = s.PostChannelStickerAsWithEntities(ctx, source.ID, other.ID, "", 303, sticker, 0, nil, store.QuoteRequest{}); err != nil {
 		t.Fatalf("post sticker: %v", err)
 	}
-	if _, err = s.PostChannelAlbumAs(ctx, source.ID, 0, savedForwardAlbum(t, s, other.ID, 310)); err != nil {
+	if _, err = s.PostChannelAlbumAs(ctx, source.ID, savedForwardAlbum(t, s, other.ID, 310)); err != nil {
 		t.Fatalf("post album: %v", err)
 	}
 
@@ -468,7 +468,7 @@ func TestForwardIntoSupergroupAppliesDefaultRestrictions(t *testing.T) {
 		t.Fatalf("store document: %v", err)
 	}
 	file := chatText(t, s, c.member.ID, other.ID, 3, "file", document.ID)
-	if _, _, _, _, err := s.SendStickerMessageWithEntities(ctx, other.ID, c.member.ID, "", 4, sticker.ID, 0, nil); err != nil {
+	if _, _, _, _, err := s.SendStickerMessageWithEntities(ctx, other.ID, c.member.ID, "", 4, sticker.ID, 0, nil, store.QuoteRequest{}); err != nil {
 		t.Fatalf("send sticker: %v", err)
 	}
 	history := oldestFirstHistory(t, s, c.member.ID, from)
@@ -1087,7 +1087,7 @@ func TestForwardChannelPollIntoChannelIsRefused(t *testing.T) {
 	poll, _, pts, duplicate, err := s.PostChannelPollAs(ctx, source.ID, other.ID, 2, "caption", store.PollDraft{
 		Question: []byte("Which?"),
 		Answers:  []store.PollAnswer{{Option: []byte("a"), Text: []byte("A")}, {Option: []byte("b"), Text: []byte("B")}},
-	})
+	}, 0, store.QuoteRequest{})
 	if err != nil || duplicate || pts == 0 {
 		t.Fatalf("post poll: pts %d, duplicate %v, %v", pts, duplicate, err)
 	}

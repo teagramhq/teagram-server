@@ -72,7 +72,7 @@ func (h *handlers) chatMembershipUpdates(ctx context.Context, selfID, target int
 	return &tg.Updates{
 		Updates: []tg.UpdateClass{
 			// A service message never carries media.
-			&tg.UpdateNewMessage{Message: h.messageToTL(sender, nil, nil, nil, nil, h.dcID), Pts: perOwner[selfID], PtsCount: 1},
+			&tg.UpdateNewMessage{Message: h.messageToTL(sender, nil, nil, nil, h.dcID), Pts: perOwner[selfID], PtsCount: 1},
 		},
 		Users: users,
 		Chats: chats,

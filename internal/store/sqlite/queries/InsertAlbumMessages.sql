@@ -13,10 +13,15 @@ WITH args AS MATERIALIZED (
            sqlc.arg(file_ids) AS file_ids,
            sqlc.arg(grouped_id) AS grouped_id,
            sqlc.arg(entities) AS entities,
+           sqlc.arg(reply_to_msg_ids) AS reply_to_msg_ids,
+           sqlc.arg(quote_texts) AS quote_texts,
+           sqlc.arg(quote_entities) AS quote_entities,
+           sqlc.arg(quote_offsets) AS quote_offsets,
            sqlite_now_unix_micros() AS date
 )
 INSERT INTO messages (owner_id, local_id, peer_type, peer_id, from_id, message, out, random_id, peer_local_id, date,
-                      fanout_id, file_id, grouped_id, entities)
+                      fanout_id, file_id, grouped_id, entities, reply_to_msg_id, reply_to_trusted,
+                      quote_text, quote_entities, quote_offset)
 SELECT CAST(json_extract(batch_rows.value, '$[0]') AS INTEGER),
        CAST(json_extract(batch_rows.value, '$[1]') AS INTEGER),
        args.peer_type,
@@ -30,5 +35,10 @@ SELECT CAST(json_extract(batch_rows.value, '$[0]') AS INTEGER),
        CAST(json_extract(batch_rows.value, '$[7]') AS INTEGER),
        CAST(json_extract(batch_rows.value, '$[8]') AS INTEGER),
        args.grouped_id,
-       NULLIF(json_extract(batch_rows.value, '$[9]'), '')
+       NULLIF(json_extract(batch_rows.value, '$[9]'), ''),
+       NULLIF(CAST(json_extract(batch_rows.value, '$[10]') AS INTEGER), 0),
+       CAST(json_extract(batch_rows.value, '$[10]') AS INTEGER) <> 0,
+       NULLIF(json_extract(batch_rows.value, '$[11]'), ''),
+       NULLIF(json_extract(batch_rows.value, '$[12]'), ''),
+       NULLIF(CAST(json_extract(batch_rows.value, '$[13]') AS INTEGER), -1)
 FROM args, json_each(args.rows) AS batch_rows;

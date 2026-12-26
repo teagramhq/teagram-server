@@ -68,7 +68,7 @@ func (h *handlers) setUserHistoryTTLAfterReply(
 	}
 	result := &tg.Updates{
 		Updates: []tg.UpdateClass{&tg.UpdateNewMessage{
-			Message: h.messageToTL(sender, nil, nil, nil, nil, h.dcID), Pts: senderPts, PtsCount: 1,
+			Message: h.messageToTL(sender, nil, nil, nil, h.dcID), Pts: senderPts, PtsCount: 1,
 		}},
 		Users: users,
 		Date:  int(sender.Date.Unix()),

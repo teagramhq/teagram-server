@@ -1,4 +1,4 @@
-h1:K+X4QOb6R3JeYDuJ1dbPx1n4ak5QG9ZL8PurtxndSGY=
+h1:TVH+VYdm9WckSRMlzOh8IHHwSMojuCbGiuR81ITTDkw=
 20260721000001_baseline.sql h1:cnO6K1z0Uv3goEvecgJixKSio6ziaB1rF7cQLoCWOxs=
 20260721000002_auth_keys.sql h1:+vNabm6vdEAgu3H5ZGw2Wr8D/Y6i4ikAAUO3JbfZQeE=
 20260721000003_code_hardening.sql h1:8pbAqUpqcwOONUfac+qC51QjfC1JnObNCcXa1HC/dr0=
@@ -202,4 +202,6 @@ h1:K+X4QOb6R3JeYDuJ1dbPx1n4ak5QG9ZL8PurtxndSGY=
 20261224000012_document_preview_size.sql h1:7GFDkz3220EO+vdpVX/4xQtlm2CI8Se83CcEBnszGx4=
 20261224000013_validate_document_preview_size.sql h1:FmLDMUZT0paD/cG8VqG/3gbtznAmT3zVKmA6Sm1eTng=
 20261225000001_channel_readers.sql h1:le1evNuIpINcG4sh1ya0Ov9XNvkF7yuP9rX/53hosc4=
-20261225000002_channel_post_forward_headers.sql h1:nORDf8TXHfg8SaeYEi8FkemkGi/q4QBMvh7EB6x89yw=
+20261226000001_reply_quotes.sql h1:RGaRIg9Sff0BU6lqHmp31mNU6vPQ3CstHc9QjrhdSvA=
+20261226000002_validate_reply_quotes.sql h1:7pvllKyBD0MC/liqD+IUJ73UwB3X98Yo7ZB+db45vkg=
+20261226000003_channel_post_forward_headers.sql h1:h0S956i8QuJin0f6TjyBiTlJs0XmRmDd/ZGHmV4o3WQ=

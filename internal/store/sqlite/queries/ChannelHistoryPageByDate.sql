@@ -309,7 +309,7 @@ WITH clock AS MATERIALIZED (SELECT sqlite_now_unix_micros() AS now), member AS M
 ), page AS (
     SELECT cm.channel_id, cm.local_id, cm.from_id, cm.date, cm.message, cm.edit_date, cm.deleted,
            cm.random_id, cm.grouped_id, cm.file_id, cm.sticker_document_id, cm.reply_to_msg_id,
-           cm.action_type, cm.ttl_period, cm.expires_at, cm.post_author, cm.entities,
+           cm.action_type, cm.ttl_period, cm.expires_at, cm.post_author, cm.entities, cm.quote_text, cm.quote_entities, cm.quote_offset,
        cm.fwd_from_id, cm.fwd_date, cm.fwd_channel_id, cm.fwd_channel_post, cm.fwd_post_author
     FROM channel_messages cm
     JOIN member ON cm.channel_id = member.channel_id AND cm.local_id > member.available_min_id
@@ -328,7 +328,7 @@ WITH clock AS MATERIALIZED (SELECT sqlite_now_unix_micros() AS now), member AS M
 )
 SELECT channel_id, local_id, from_id, date, message, edit_date, deleted,
        random_id, grouped_id, file_id, sticker_document_id, reply_to_msg_id,
-       action_type, ttl_period, post_author, entities,
+       action_type, ttl_period, post_author, entities, quote_text, quote_entities, quote_offset,
        fwd_from_id, fwd_date, fwd_channel_id, fwd_channel_post, fwd_post_author
 FROM page
 WHERE (sqlc.arg(max_id) <= 0 OR local_id < sqlc.arg(max_id))

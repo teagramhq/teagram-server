@@ -22,6 +22,11 @@ name: teagram-demo
 
 x-dsn: &dsn "postgres://postgres:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in the lima env file}@postgres:5432/teagram?sslmode=disable"
 
+# The server's connections keep no server-side prepared statements: cached plans
+# for them filled the postgres cap during the demo seed. migrate uses the plain
+# DSN because Atlas would pass this pgx parameter on to PostgreSQL.
+x-server-dsn: &server-dsn "postgres://postgres:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in the lima env file}@postgres:5432/teagram?sslmode=disable&default_query_exec_mode=cache_describe"
+
 x-public-dns: &public-dns
   - 1.1.1.1
   - 1.0.0.1
@@ -38,7 +43,7 @@ x-nofile: &nofile
     hard: 1048576
 
 x-server-environment: &server-environment
-  TG_POSTGRES_DSN: *dsn
+  TG_POSTGRES_DSN: *server-dsn
   TG_PG_MAX_CONNS: "3"
   TG_PUBLIC_LINK_PREFIX: ${TG_PUBLIC_LINK_PREFIX:?set TG_PUBLIC_LINK_PREFIX in the lima env file}
   TG_FRAGMENT_LINK_HOST: ${TG_FRAGMENT_LINK_HOST:?set TG_FRAGMENT_LINK_HOST in the lima env file}

@@ -230,7 +230,7 @@ func TestPollDrawUsesControlledSource(t *testing.T) {
 		drawCount++
 		return id, nil
 	})
-	_, channelPoll, _, duplicate, err := s.PostChannelPollAs(ctx, channel.ID, creator.ID, 140035, "channel poll", ordinaryPollDraft())
+	_, channelPoll, _, duplicate, err := s.PostChannelPollAs(ctx, channel.ID, creator.ID, 140035, "channel poll", ordinaryPollDraft(), 0, store.QuoteRequest{})
 	if err != nil || duplicate || channelPoll.ID != 75 || drawCount != 2 {
 		t.Fatalf("channel poll after a controlled collision = %+v duplicate=%v draws=%d err=%v, want poll 75 after two draws",
 			channelPoll, duplicate, drawCount, err)
@@ -253,7 +253,7 @@ func TestChannelPollAnswerMediaURLSurvivesCreationRetryAndReloadedHistory(t *tes
 	draft.Answers[0].MediaURL = &mediaURL
 
 	createdMessage, created, _, duplicate, err := s.PostChannelPollAs(
-		ctx, channel.ID, creator.ID, randomID, "linked answer", draft,
+		ctx, channel.ID, creator.ID, randomID, "linked answer", draft, 0, store.QuoteRequest{},
 	)
 	if err != nil || duplicate {
 		t.Fatalf("create channel poll = duplicate %v, err %v", duplicate, err)
@@ -379,7 +379,7 @@ func TestPollSendValidationFailureLeavesNoMessageOrPoll(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Saved Messages history before rejected poll: %v", err)
 	}
-	if _, _, _, _, err = s.SendSavedPollMessage(ctx, creator.ID, 140124, "", draft); !errors.Is(err, store.ErrPollInvalid) {
+	if _, _, _, _, err = s.SendSavedPollMessage(ctx, creator.ID, 140124, "", draft, 0, store.QuoteRequest{}); !errors.Is(err, store.ErrPollInvalid) {
 		t.Fatalf("Saved Messages poll with a close date outside the allowed window = %v, want ErrPollInvalid", err)
 	}
 	assertPollUpdateStateUnchanged(t, s, map[int64]pollUpdateState{creator.ID: savedBefore})

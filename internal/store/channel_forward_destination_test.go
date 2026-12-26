@@ -482,7 +482,7 @@ func TestChannelSendsAndForwardsDoNotReplayEachOther(t *testing.T) {
 	}
 	newPhoto := savedForwardPhoto(t, s, owner.ID)
 	for name, send := range map[string]func() error{
-		"album": func() error { _, err := s.PostChannelAlbumAs(ctx, channel.ID, 0, album); return err },
+		"album": func() error { _, err := s.PostChannelAlbumAs(ctx, channel.ID, album); return err },
 		"album retry": func() error {
 			_, err := s.ChannelAlbumRetryAs(ctx, channel.ID, owner.ID, []int64{3, 4})
 			return err

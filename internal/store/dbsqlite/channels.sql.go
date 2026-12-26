@@ -515,6 +515,9 @@ SELECT c.id AS channel_id,
        coalesce(top.ttl_period, 0) AS top_ttl_period,
        top.post_author AS top_post_author,
        top.entities AS top_entities,
+       top.quote_text AS top_quote_text,
+       top.quote_entities AS top_quote_entities,
+       top.quote_offset AS top_quote_offset,
        top.fwd_from_id AS top_fwd_from_id,
        top.fwd_date AS top_fwd_date,
        top.fwd_channel_id AS top_fwd_channel_id,
@@ -621,6 +624,9 @@ type ChannelDialogsForUserRow struct {
 	TopTtlPeriod         int32
 	TopPostAuthor        *string
 	TopEntities          []byte
+	TopQuoteText         *string
+	TopQuoteEntities     []byte
+	TopQuoteOffset       *int32
 	TopFwdFromID         *int64
 	TopFwdDate           pgtype.Timestamptz
 	TopFwdChannelID      *int64
@@ -686,6 +692,9 @@ func (q *Queries) ChannelDialogsForUser(ctx context.Context, arg ChannelDialogsF
 			&i.TopTtlPeriod,
 			&i.TopPostAuthor,
 			&i.TopEntities,
+			&i.TopQuoteText,
+			&i.TopQuoteEntities,
+			&i.TopQuoteOffset,
 			&i.TopFwdFromID,
 			&i.TopFwdDate,
 			&i.TopFwdChannelID,
