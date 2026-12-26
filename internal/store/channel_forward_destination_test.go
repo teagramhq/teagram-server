@@ -253,7 +253,7 @@ func TestForwardChannelMessagesRightsRetryAndBatch(t *testing.T) {
 	}
 	refused := errors.New("refused by policy")
 	_, err = s.ForwardChannelMessages(ctx, group.ID, member.ID, two, []int64{11, 12}, store.ChannelForwardOptions{
-		Admit: func([]store.ChannelForwardItem) ([]store.RateLimitCharge, error) { return nil, refused },
+		DemoGeneralAdmit: func([]store.ChannelForwardItem) ([]store.RateLimitCharge, error) { return nil, refused },
 	})
 	if !errors.Is(err, refused) {
 		t.Fatalf("refused batch = %v", err)
@@ -537,4 +537,150 @@ func savedForwardPhoto(t *testing.T, s *store.Store, ownerID int64) store.File {
 		t.Fatalf("store photo: %v", err)
 	}
 	return file
+}
+
+// One account forwarding two channels into each other holds a participant row
+// in each. Both forwards take the rows by ascending channel id, so neither
+// waits for a row the other holds.
+func TestForwardChannelMessagesBetweenTwoChannelsDoesNotDeadlock(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	dsn := pgtest.DSN(t)
+	if strings.HasPrefix(dsn, "sqlite:") {
+		t.Skip("the race is set up through PostgreSQL row locks")
+	}
+	s, err := store.Open(ctx, dsn, pgtest.EncKey(), store.WithoutBlobStore())
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := s.Close(); err != nil {
+			t.Errorf("close: %v", err)
+		}
+	})
+	admin := mustUser(t, s, "+15559320051")
+	var channels [2]store.Channel
+	for i := range channels {
+		if channels[i], err = s.CreateChannel(ctx, admin.ID, fmt.Sprintf("channel %d", i), "", false); err != nil {
+			t.Fatalf("create channel: %v", err)
+		}
+	}
+	if channels[0].ID > channels[1].ID {
+		channels[0], channels[1] = channels[1], channels[0]
+	}
+	var sources [2]store.ForwardSource
+	for i, channel := range channels {
+		post, _, _, err := s.PostChannelMessage(ctx, channel.ID, admin.ID, fmt.Sprintf("post %d", i), 1, nil, 0)
+		if err != nil {
+			t.Fatalf("post: %v", err)
+		}
+		sources[i] = store.ForwardSource{
+			ChannelID: channel.ID, ChannelPost: testChannelPostID(post.LocalID), SourceID: post.LocalID,
+		}
+	}
+
+	// Holding the lower channel's row parks both forwards at it, the one into
+	// that channel first, so it is also the one woken first.
+	blocker, err := pgx.Connect(ctx, dsn)
+	if err != nil {
+		t.Fatalf("connect blocker: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := blocker.Close(context.Background()); err != nil {
+			t.Errorf("close blocker: %v", err)
+		}
+	})
+	tx, err := blocker.Begin(ctx)
+	if err != nil {
+		t.Fatalf("begin blocker: %v", err)
+	}
+	if _, err = tx.Exec(ctx, `SELECT 1 FROM channel_participants WHERE channel_id = $1 AND user_id = $2 FOR UPDATE`,
+		channels[0].ID, admin.ID); err != nil {
+		t.Fatalf("lock participant: %v", err)
+	}
+	observer, err := pgx.Connect(ctx, dsn)
+	if err != nil {
+		t.Fatalf("connect observer: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := observer.Close(context.Background()); err != nil {
+			t.Errorf("close observer: %v", err)
+		}
+	})
+
+	var done [2]chan error
+	for into := range channels {
+		done[into] = make(chan error, 1)
+		go func() {
+			_, err := s.ForwardChannelMessages(ctx, channels[into].ID, admin.ID,
+				[]store.ForwardSource{sources[1-into]}, []int64{2}, store.ChannelForwardOptions{})
+			done[into] <- err
+		}()
+		for waiting := 0; waiting != into+1; {
+			if err := observer.QueryRow(ctx, `SELECT count(*) FROM pg_stat_activity
+				WHERE datname = current_database() AND wait_event_type = 'Lock'`).Scan(&waiting); err != nil {
+				t.Fatalf("wait for forward %d to block: %v", into, err)
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
+	if err = tx.Commit(ctx); err != nil {
+		t.Fatalf("release participant: %v", err)
+	}
+	for into, result := range done {
+		if err := <-result; err != nil {
+			t.Errorf("forward into channel %d: %v", into, err)
+		}
+	}
+	for into, channel := range channels {
+		history, err := s.ChannelHistory(ctx, channel.ID, 0, 10)
+		if err != nil {
+			t.Fatalf("history: %v", err)
+		}
+		// The channel's creation message, its post and the forward.
+		if len(history) != 3 || history[0].Message != fmt.Sprintf("post %d", 1-into) {
+			t.Fatalf("channel %d history = %+v, want its post and one forward", into, history)
+		}
+	}
+}
+
+// The demo General chat's one flag both refuses a file and lets a sticker
+// through a send_docs ban.
+func TestForwardChannelMessagesDemoGeneralPolicy(t *testing.T) {
+	t.Parallel()
+	s := open(t)
+	ctx := context.Background()
+	owner := mustUser(t, s, "+15559320061")
+	member := mustUser(t, s, "+15559320062")
+	group, err := s.CreateChannel(ctx, owner.ID, "general", "", true)
+	if err != nil {
+		t.Fatalf("create supergroup: %v", err)
+	}
+	seat(t, s, group, owner.ID, member.ID, 0)
+	data := []byte("hello world")
+	sticker := stickerSetFileWithBytes(t, s, owner, data)
+	if _, err = createOneFileStickerSet(ctx, s, owner, sticker, "Set", "forward_general", data); err != nil {
+		t.Fatalf("create sticker set: %v", err)
+	}
+	if _, _, err = s.SetChannelDefaultBannedRights(ctx, group.ID, owner.ID, []string{"send_docs"}); err != nil {
+		t.Fatalf("ban documents: %v", err)
+	}
+	general := store.ChannelForwardOptions{
+		DemoGeneralAdmit: func([]store.ChannelForwardItem) ([]store.RateLimitCharge, error) { return nil, nil },
+	}
+	stickers := []store.ForwardSource{{FromID: owner.ID, Date: time.Now(), StickerDocumentID: sticker.ID, SourceID: 1}}
+
+	_, err = s.ForwardChannelMessages(ctx, group.ID, member.ID, stickers, []int64{1}, store.ChannelForwardOptions{})
+	if !errors.Is(err, store.ErrChatWriteForbidden) {
+		t.Fatalf("sticker outside General = %v, want ErrChatWriteForbidden", err)
+	}
+	if _, err = s.ForwardChannelMessages(ctx, group.ID, member.ID, stickers, []int64{1}, general); err != nil {
+		t.Fatalf("sticker into General: %v", err)
+	}
+	// Ahead of the channel's permissions, which exempt the creator.
+	file := []store.ForwardSource{{FromID: owner.ID, Date: time.Now(), FileID: storedFile(t, s, owner.ID).ID, SourceID: 2}}
+	if _, err = s.ForwardChannelMessages(ctx, group.ID, owner.ID, file, []int64{2}, general); !errors.Is(err, store.ErrNotMember) {
+		t.Fatalf("file into General = %v, want ErrNotMember", err)
+	}
 }

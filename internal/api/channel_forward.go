@@ -91,12 +91,11 @@ func (h *handlers) channelForwardOptions(
 		return store.ChannelForwardOptions{}, err
 	}
 	return store.ChannelForwardOptions{
-		DemoGeneralStickers: true, RefuseFiles: true,
-		Admit: demoGeneralForwardAdmit(h.demoGeneralChatPolicy, r.Tailnet(), r.UserID, digests, h.log),
+		DemoGeneralAdmit: demoGeneralForwardAdmit(h.demoGeneralChatPolicy, r.Tailnet(), r.UserID, digests, h.log),
 	}, nil
 }
 
-// demoGeneralForwardAdmit is the demo General chat's Admit. It runs inside the
+// demoGeneralForwardAdmit is the demo General chat's DemoGeneralAdmit. It runs inside the
 // forward's write transaction, so it takes values only and cannot reach the
 // store.
 func demoGeneralForwardAdmit(
@@ -194,7 +193,7 @@ func (h *handlers) forwardPhotoDigests(
 	return digests, nil
 }
 
-// channelForwardError maps a refused channel forward to the wire. Admit's
+// channelForwardError maps a refused channel forward to the wire. DemoGeneralAdmit's
 // errors are already wire errors and pass through.
 func (h *handlers) channelForwardError(r *mtproto.Request, channelID int64, err error) error {
 	if slowModeWait, ok := errors.AsType[*store.SlowModeWaitError](err); ok {

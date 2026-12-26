@@ -16,7 +16,9 @@ import (
 var ErrSlowModeMultiMessages = errors.New("store: slow mode allows one message or one album")
 
 // ChannelForwardedPost is one post a forward into a channel stored, or had
-// already stored under its random_id.
+// already stored under its random_id. Duplicate is set when the post was stored
+// before this request, or by an earlier item of its batch with the same
+// random_id.
 type ChannelForwardedPost struct {
 	Message   ChannelMessage
 	Pts       int
@@ -36,16 +38,15 @@ type ChannelForwardItem struct {
 
 // ChannelForwardOptions carries the policy of one destination channel.
 type ChannelForwardOptions struct {
-	// DemoGeneralStickers lets a sticker through a send_docs ban in the demo
-	// General chat, as a sticker send does.
-	DemoGeneralStickers bool
-	// RefuseFiles refuses a file that is not a photo or a sticker from a set
-	// with ErrNotMember, ahead of what the channel's permissions say.
-	RefuseFiles bool
-	// Admit decides the whole batch before anything is written and returns the
-	// rate limit charges to commit with it. It runs inside the write
-	// transaction, so it must not query the store. Its error is returned as is.
-	Admit func([]ChannelForwardItem) ([]RateLimitCharge, error)
+	// DemoGeneralAdmit is set if and only if the destination is the demo
+	// General chat. A forward there refuses a file that is not a photo or a
+	// sticker from a set with ErrNotMember, ahead of what the channel's
+	// permissions say, and lets a sticker through a send_docs ban, as a sticker
+	// send does. The function decides the whole batch before anything is
+	// written and returns the rate limit charges to commit with it. It runs
+	// inside the write transaction, so it must not query the store. Its error
+	// is returned as is.
+	DemoGeneralAdmit func([]ChannelForwardItem) ([]RateLimitCharge, error)
 }
 
 // ChannelForwardRetry answers a forward whose every random_id is already stored
@@ -243,15 +244,15 @@ func (s *Store) ForwardChannelMessages(
 		return posts, nil
 	}
 
-	locked, err := lockChannelForwardSources(ctx, qtx, userID, sources)
+	resolved, err := lockChannelForwardSources(ctx, qtx, userID, sources)
 	if err != nil {
 		return nil, err
 	}
 	// A poll is linked to its source post and would arrive as a bare caption.
-	if sourceID := locked[0].ChannelID; sourceID != 0 {
+	if sourceID := resolved[0].source.ChannelID; sourceID != 0 {
 		postIDs := make([]int64, len(fresh))
 		for j, i := range fresh {
-			postIDs[j] = int64(locked[i].ChannelPost)
+			postIDs[j] = int64(resolved[i].source.ChannelPost)
 		}
 		polls, err := qtx.ChannelPollMessageLocalIDs(ctx, db.ChannelPollMessageLocalIDsParams{
 			ChannelID: sourceID, LocalIds: postIDs,
@@ -263,16 +264,16 @@ func (s *Store) ForwardChannelMessages(
 			return nil, ErrMessageInvalid
 		}
 	}
-	albumIDs, err := forwardAlbumIDs(locked, randomIDs, held)
+	albumIDs, err := forwardAlbumIDs(resolved, randomIDs, held)
 	if err != nil {
 		return nil, err
 	}
 	var stickerIDs, fileIDs []int64
 	for _, i := range fresh {
-		if id := locked[i].StickerDocumentID; id > 0 {
+		if id := resolved[i].source.StickerDocumentID; id > 0 {
 			stickerIDs = append(stickerIDs, id)
 		}
-		if id := locked[i].FileID; id != 0 {
+		if id := resolved[i].source.FileID; id != 0 {
 			fileIDs = append(fileIDs, id)
 		}
 	}
@@ -300,22 +301,17 @@ func (s *Store) ForwardChannelMessages(
 	if err != nil {
 		return nil, fmt.Errorf("channel forward defaults: %w", err)
 	}
-	if opts.RefuseFiles {
+	demoGeneral := opts.DemoGeneralAdmit != nil
+	if demoGeneral {
 		for _, file := range files {
 			if FileKind(file.MediaKind) != FileKindPhoto {
 				return nil, ErrNotMember
 			}
 		}
 	}
-	demoStickers := false
-	if opts.DemoGeneralStickers && channel.Megagroup && hasChatRight(channel.DefaultBannedRights, "send_docs") {
-		if demoStickers, err = isDemoGeneralChatChannel(ctx, qtx, channelID); err != nil {
-			return nil, err
-		}
-	}
 	items := make([]ChannelForwardItem, 0, len(fresh))
 	for _, i := range fresh {
-		src := locked[i]
+		src := resolved[i].source
 		item := ChannelForwardItem{Text: src.Text, StickerDocumentID: src.StickerDocumentID}
 		var mediaRights []string
 		if src.FileID != 0 {
@@ -331,20 +327,20 @@ func (s *Store) ForwardChannelMessages(
 		}
 		if channel.Megagroup {
 			if err = checkChannelForwardRestriction(channel.DefaultBannedRights,
-				role >= channelRoleAdmin, src, mediaRights, demoStickers); err != nil {
+				role >= channelRoleAdmin, src, mediaRights, demoGeneral); err != nil {
 				return nil, err
 			}
 		}
 		items = append(items, item)
 	}
 	if channel.Megagroup && role == channelRoleMember {
-		if err = checkChannelForwardSlowMode(ctx, qtx, channelID, userID, locked); err != nil {
+		if err = checkChannelForwardSlowMode(ctx, qtx, channelID, userID, resolved); err != nil {
 			return nil, err
 		}
 	}
 	var charges []RateLimitCharge
-	if opts.Admit != nil {
-		if charges, err = opts.Admit(items); err != nil {
+	if demoGeneral {
+		if charges, err = opts.DemoGeneralAdmit(items); err != nil {
 			return nil, err
 		}
 	}
@@ -362,7 +358,7 @@ func (s *Store) ForwardChannelMessages(
 	if err = requireChannelStateCapacity(channelID, state.Pts, state.NextLocalID, int64(len(fresh)), int64(len(fresh))); err != nil {
 		return nil, err
 	}
-	inserted, err := insertChannelForwards(ctx, qtx, channelID, userID, randomIDs, locked, fresh, albumIDs, postAuthor)
+	inserted, err := insertChannelForwards(ctx, qtx, channelID, userID, randomIDs, resolved, fresh, albumIDs, postAuthor)
 	if err != nil {
 		return nil, err
 	}
@@ -401,10 +397,10 @@ func (s *Store) ForwardChannelMessages(
 // checkChannelForwardRestriction applies a supergroup's default restrictions to
 // one forwarded item as to a send of it.
 func checkChannelForwardRestriction(
-	banned []string, exempt bool, src lockedForwardSource, mediaRights []string, demoGeneralStickers bool,
+	banned []string, exempt bool, src ForwardSource, mediaRights []string, demoGeneral bool,
 ) error {
 	restriction := checkDefaultMessageRestriction
-	if demoGeneralStickers && src.StickerDocumentID != 0 {
+	if demoGeneral && src.StickerDocumentID != 0 {
 		restriction = checkDemoGeneralChatStickerRestriction
 	}
 	return restriction(banned, exempt, src.FileID != 0 || src.StickerDocumentID != 0, mediaRights)
@@ -412,7 +408,7 @@ func checkChannelForwardRestriction(
 
 // checkChannelForwardSlowMode holds a plain member to one message or one album
 // per slow mode window.
-func checkChannelForwardSlowMode(ctx context.Context, qtx Querier, channelID, userID int64, sources []lockedForwardSource) error {
+func checkChannelForwardSlowMode(ctx context.Context, qtx Querier, channelID, userID int64, sources []resolvedForwardSource) error {
 	state, err := channelSlowModeState(ctx, qtx, channelID, userID)
 	if err != nil {
 		return err
@@ -429,16 +425,16 @@ func checkChannelForwardSlowMode(ctx context.Context, qtx Querier, channelID, us
 // oneAlbum reports whether sources are distinct messages of one album. The size
 // and distinctness bounds matter: a batch repeating its ids forwards as a
 // single group larger than any album.
-func oneAlbum(sources []lockedForwardSource) bool {
-	if len(sources) > MaxAlbumItems || sources[0].GroupedID == 0 {
+func oneAlbum(sources []resolvedForwardSource) bool {
+	if len(sources) > MaxAlbumItems || sources[0].source.GroupedID == 0 {
 		return false
 	}
 	seen := make(map[int64]bool, len(sources))
-	for _, src := range sources {
-		if src.GroupedID != sources[0].GroupedID || seen[src.SourceID] {
+	for _, r := range sources {
+		if r.source.GroupedID != sources[0].source.GroupedID || seen[r.source.SourceID] {
 			return false
 		}
-		seen[src.SourceID] = true
+		seen[r.source.SourceID] = true
 	}
 	return true
 }
@@ -446,7 +442,7 @@ func oneAlbum(sources []lockedForwardSource) bool {
 // insertChannelForwards stores the sources fresh indexes as consecutive posts,
 // one pts step each, in a fixed number of statements.
 func insertChannelForwards(
-	ctx context.Context, qtx Querier, channelID, userID int64, randomIDs []int64, sources []lockedForwardSource,
+	ctx context.Context, qtx Querier, channelID, userID int64, randomIDs []int64, sources []resolvedForwardSource,
 	fresh []int, albumIDs map[int64]int64, postAuthor *string,
 ) ([]ChannelForwardedPost, error) {
 	n := len(fresh)
@@ -463,7 +459,7 @@ func insertChannelForwards(
 	}
 	pts := make([]int64, n)
 	for j, i := range fresh {
-		src := sources[i]
+		src := sources[i].source
 		params.LocalIds[j] = bumped.LocalID - int64(n-1-j)
 		pts[j] = bumped.Pts - int64(n-1-j)
 		params.Texts[j], params.RandomIds[j] = src.Text, randomIDs[i]
