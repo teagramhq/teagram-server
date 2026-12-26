@@ -17,9 +17,19 @@ var (
 	ErrMessageNotModified = errors.New("message not modified")
 	// ErrPollTextEdit refuses an edit of a poll's text.
 	ErrPollTextEdit = errors.New("poll text cannot be edited")
+	// ErrTextTooLong refuses a text over the limit for a post without media.
+	ErrTextTooLong = errors.New("message text too long")
 	// ErrCaptionTooLong refuses a text over the limit for a post with media.
 	ErrCaptionTooLong = errors.New("media caption too long")
 )
+
+// ChannelEditLimits bounds the new text of one edit. Only the locked row tells
+// which of the two lengths applies, and whether the text changes.
+type ChannelEditLimits struct {
+	Text, Caption int
+	// NewText is consumed by an edit that changes the text, and by no other.
+	NewText []RateLimitCharge
+}
 
 // ChannelEdit is one committed edit of a channel post.
 type ChannelEdit struct {
@@ -31,8 +41,7 @@ type ChannelEdit struct {
 }
 
 // EditChannelMessage replaces the text and formatting of one live post and
-// appends one edit event. captionLimit bounds the text of a post with media,
-// which only the locked row can tell.
+// appends one edit event.
 //
 // A broadcast channel's creator and admins may edit any post. In a supergroup
 // only the author may edit a message, under the default restrictions of a send.
@@ -40,7 +49,7 @@ type ChannelEdit struct {
 // row, then the post, the order DeleteChannelMessages takes.
 func (s *Store) EditChannelMessage(
 	ctx context.Context, channelID, userID, localID int64,
-	text string, entities []PollDescriptionEntity, captionLimit int,
+	text string, entities []PollDescriptionEntity, limits ChannelEditLimits,
 ) (ChannelEdit, error) {
 	entityData, err := EncodeMessageEntities(entities)
 	if err != nil {
@@ -115,8 +124,12 @@ func (s *Store) EditChannelMessage(
 			return ChannelEdit{}, err
 		}
 	}
-	if isMedia && utf8.RuneCountInString(text) > captionLimit {
-		return ChannelEdit{}, ErrCaptionTooLong
+	limit, tooLong := limits.Text, ErrTextTooLong
+	if isMedia {
+		limit, tooLong = limits.Caption, ErrCaptionTooLong
+	}
+	if utf8.RuneCountInString(text) > limit {
+		return ChannelEdit{}, tooLong
 	}
 
 	previous := DecodeMessageEntities(post.Entities)
@@ -158,6 +171,11 @@ func (s *Store) EditChannelMessage(
 		LocalID:   localID,
 	}); err != nil {
 		return ChannelEdit{}, fmt.Errorf("insert channel edit event %d: %w", localID, err)
+	}
+	if post.Message != text {
+		if err = s.consumeRateLimitChargesTx(ctx, qtx, userID, limits.NewText); err != nil {
+			return ChannelEdit{}, fmt.Errorf("charge channel edit rate limits: %w", err)
+		}
 	}
 	if err = tx.Commit(ctx); err != nil {
 		return ChannelEdit{}, fmt.Errorf("commit channel message edit: %w", err)

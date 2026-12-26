@@ -73,7 +73,7 @@ func newEditPushFixture(t *testing.T, members int, options ...store.Option) edit
 
 func (f editPushFixture) edit(t *testing.T, text string) {
 	t.Helper()
-	if _, err := f.s.EditChannelMessage(context.Background(), f.channel, f.creator, f.post, text, nil, captionLengthMax); err != nil {
+	if _, err := f.s.EditChannelMessage(context.Background(), f.channel, f.creator, f.post, text, nil, store.ChannelEditLimits{Text: messageLengthMax, Caption: captionLengthMax}); err != nil {
 		t.Fatalf("edit to %q: %v", text, err)
 	}
 }

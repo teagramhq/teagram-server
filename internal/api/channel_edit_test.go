@@ -6,6 +6,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -773,6 +774,15 @@ func TestEditChannelPostKeepsTextWhenNoneIsSent(t *testing.T) {
 		Peer: api.InputPeerChannel(f.creator.ID, f.channel.ID), ID: channelMessageFromSendResult(t, sent).ID, Media: closed,
 	}
 	richClose.SetRichMessage(&tg.InputRichMessageHTML{HTML: "<b>new</b>"})
+	invertClose := &tg.MessagesEditMessageRequest{Peer: richClose.Peer, ID: richClose.ID, Media: closed}
+	invertClose.SetInvertMedia(true)
+	invertWithText := f.request(f.creator.ID, video.LocalID, "new caption")
+	invertWithText.SetInvertMedia(true)
+	invertAlone := f.request(f.creator.ID, video.LocalID, "caption")
+	invertAlone.SetInvertMedia(true)
+	markup := f.request(f.creator.ID, post.LocalID, "new text")
+	markup.SetReplyMarkup(&tg.ReplyInlineMarkup{})
+	emptyLink := f.request(f.creator.ID, post.LocalID, "new text", &tg.MessageEntityTextURL{Length: 1})
 	before := f.state(t)
 	entitiesOnly := bare()
 	entitiesOnly.SetEntities([]tg.MessageEntityClass{&tg.MessageEntityItalic{Length: 4}})
@@ -783,6 +793,11 @@ func TestEditChannelPostKeepsTextWhenNoneIsSent(t *testing.T) {
 		{"rich message", "INPUT_REQUEST_INVALID", rich},
 		{"rich message with text", "INPUT_REQUEST_INVALID", richWithText},
 		{"rich message with a poll close", "INPUT_REQUEST_INVALID", richClose},
+		{"inverted media with a new caption", "INPUT_REQUEST_INVALID", invertWithText},
+		{"inverted media alone", "INPUT_REQUEST_INVALID", invertAlone},
+		{"inverted media with a poll close", "INPUT_REQUEST_INVALID", invertClose},
+		{"reply markup", "INPUT_REQUEST_INVALID", markup},
+		{"link without a target", "INPUT_REQUEST_INVALID", emptyLink},
 		{"no fields", "MESSAGE_EMPTY", bare()},
 		{"entities without text", "MESSAGE_EMPTY", entitiesOnly},
 	} {
@@ -792,6 +807,9 @@ func TestEditChannelPostKeepsTextWhenNoneIsSent(t *testing.T) {
 	}
 	if got := f.stored(t, post.LocalID); got.Message != stored.Message || got.Entities != stored.Entities || f.state(t) != before {
 		t.Fatalf("refused edits changed the post: %q %q pts %d, want %d", got.Message, got.Entities, f.state(t), before)
+	}
+	if got := f.stored(t, video.LocalID); got.Message != "caption" || got.EditDate != nil {
+		t.Fatalf("refused edits changed the caption: %q", got.Message)
 	}
 
 	// Sending the empty string clears a caption.
@@ -1001,4 +1019,140 @@ func TestEditChannelPostRefusesAPostThatExpiredWhileWaiting(t *testing.T) {
 	if f.state(t) != before {
 		t.Fatalf("expired post edit moved channel pts to %d, want %d", f.state(t), before)
 	}
+}
+
+type contentQueryCounter struct{ n atomic.Int64 }
+
+func (c *contentQueryCounter) TraceQueryStart(ctx context.Context, _ *pgx.Conn, data pgx.TraceQueryStartData) context.Context {
+	for _, table := range []string{"channel_events", "channel_messages", "channel_message_reactions"} {
+		if strings.Contains(data.SQL, table) {
+			c.n.Add(1)
+			break
+		}
+	}
+	return ctx
+}
+
+func (*contentQueryCounter) TraceQueryEnd(context.Context, *pgx.Conn, pgx.TraceQueryEndData) {}
+
+// A banned reader is refused on the participant row alone, before any event,
+// post or reaction is read for them.
+func TestChannelDifferenceReadsNoContentForABannedReader(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	counter := &contentQueryCounter{}
+	s, _ := openStoreDSNWithOptions(t, store.WithQueryTracer(counter))
+	users := make([]store.User, 2)
+	for i, phone := range []string{"+15556490301", "+15556490302"} {
+		user, err := s.CreateUser(ctx, phone)
+		if err != nil {
+			t.Fatalf("create user %s: %v", phone, err)
+		}
+		users[i] = user
+	}
+	channel, err := s.CreateChannel(ctx, users[0].ID, "Banned reader", "", false)
+	if err != nil {
+		t.Fatalf("create channel: %v", err)
+	}
+	joinChannelByInvite(t, s, channel, users[1].ID)
+	f := channelEditFixture{s: s, creator: users[0], member: users[1], channel: channel}
+	post := f.post(t, f.creator.ID, "original", 5649030)
+	before := f.state(t)
+	if _, err = f.edit(f.creator.ID, post.LocalID, "edited"); err != nil {
+		t.Fatalf("edit: %v", err)
+	}
+	difference := func() (int64, error) {
+		queries := counter.n.Load()
+		_, err := api.GetChannelDifferenceForTest(s, f.member.ID, &tg.UpdatesGetChannelDifferenceRequest{
+			Channel: api.InputChannel(f.member.ID, channel.ID),
+			Filter:  &tg.ChannelMessagesFilterEmpty{}, Pts: before, Limit: 100,
+		})
+		return counter.n.Load() - queries, err
+	}
+	if queries, err := difference(); err != nil || queries == 0 {
+		t.Fatalf("difference before the ban: %d content queries, err %v, want some", queries, err)
+	}
+	if err = s.SetChannelBan(ctx, channel.ID, f.creator.ID, f.member.ID, nil, true); err != nil {
+		t.Fatalf("ban: %v", err)
+	}
+	queries, err := difference()
+	rpcError(t, err, "PEER_ID_INVALID")
+	if queries != 0 {
+		t.Fatalf("banned reader ran %d content queries, want 0", queries)
+	}
+}
+
+// Demo General caps a guest's text and refuses a repeat of it, by edit as by send.
+func TestEditChannelPostKeepsDemoGeneralLimits(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	s := openStore(t)
+	channel := createGeneralChat(t, s)
+	guest, err := s.CreateUser(ctx, "+15556490303")
+	if err != nil {
+		t.Fatalf("create guest: %v", err)
+	}
+	if _, _, err = s.JoinChannelByUsername(ctx, channel.ID, guest.ID); err != nil {
+		t.Fatalf("join General: %v", err)
+	}
+	f := channelEditFixture{s: s, creator: guest, channel: channel}
+	send := func(text string, randomID int64) (store.ChannelMessage, error) {
+		sent, err := api.SendMessageForTestWithDemoGeneralChat(s, guest.ID, &tg.MessagesSendMessageRequest{
+			Peer: api.InputPeerChannel(guest.ID, channel.ID), Message: text, RandomID: randomID,
+		})
+		if err != nil {
+			return store.ChannelMessage{}, err
+		}
+		return f.stored(t, int64(channelMessageFromSendResult(t, sent).ID)), nil
+	}
+	edit := func(localID int64, text string, entities ...tg.MessageEntityClass) error {
+		_, err := api.EditMessageForTestWithDemoGeneralChat(s, guest.ID, f.request(guest.ID, localID, text, entities...))
+		return err
+	}
+	if _, err = send("first note", 5649031); err != nil {
+		t.Fatalf("send first note: %v", err)
+	}
+	second, err := send("second note", 5649032)
+	if err != nil {
+		t.Fatalf("send second note: %v", err)
+	}
+	body := jpegPhotoPayload(t, 64, 48)
+	saveParts(t, s, guest.ID, 5649033, body)
+	sent, err := api.SendMediaForTestWithDemoGeneralChat(s, guest.ID, newBlobs(t), api.TestMaxUserStorageBytes, &tg.MessagesSendMediaRequest{
+		Peer:  api.InputPeerChannel(guest.ID, channel.ID),
+		Media: uploadedPhoto(5649033, 1, "photo.jpg", jpegPhotoMD5(body)), Message: "caption", RandomID: 5649033,
+	})
+	if err != nil {
+		t.Fatalf("send photo: %v", err)
+	}
+	posted, _ := channelPhotoPostOf(t, sent)
+	photo := f.stored(t, int64(posted.ID))
+
+	before := f.state(t)
+	long := strings.Repeat("x", 1001)
+	rpcError(t, edit(second.LocalID, long), "MESSAGE_TOO_LONG")
+	rpcError(t, edit(photo.LocalID, long), "MEDIA_CAPTION_TOO_LONG")
+	rpcError(t, edit(second.LocalID, "first note"), "FLOOD_WAIT_30")
+	rpcError(t, edit(photo.LocalID, "first note"), "FLOOD_WAIT_30")
+	for localID, want := range map[int64]string{second.LocalID: "second note", photo.LocalID: "caption"} {
+		if got := f.stored(t, localID); got.Message != want || got.EditDate != nil {
+			t.Fatalf("refused edit changed post %d to %q", localID, got.Message)
+		}
+	}
+	if got := f.state(t); got != before {
+		t.Fatalf("refused edits moved channel pts to %d, want %d", got, before)
+	}
+
+	// Reformatting repeats no text.
+	if err = edit(second.LocalID, "second note", &tg.MessageEntityBold{Length: 6}); err != nil {
+		t.Fatalf("reformat: %v", err)
+	}
+	if err = edit(photo.LocalID, long[:1000]); err != nil {
+		t.Fatalf("caption at the cap: %v", err)
+	}
+	if err = edit(second.LocalID, "third note"); err != nil {
+		t.Fatalf("new text: %v", err)
+	}
+	_, err = send("third note", 5649034)
+	rpcError(t, err, "FLOOD_WAIT_30")
 }

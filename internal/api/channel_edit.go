@@ -46,7 +46,15 @@ func (h *handlers) editChannelMessage(r *mtproto.Request, channelID int64, req *
 		return nil, err
 	}
 
-	edit, err := h.store.EditChannelMessage(r.Ctx, channelID, r.UserID, int64(req.ID), text, entities, captionLengthMax)
+	limits, err := h.channelEditLimits(r, channelID, text)
+	if err != nil {
+		return nil, err
+	}
+
+	edit, err := h.store.EditChannelMessage(r.Ctx, channelID, r.UserID, int64(req.ID), text, entities, limits)
+	if mapped, ok := h.demoGeneralChatRateLimitError(r, err); ok {
+		return nil, mapped
+	}
 	switch {
 	case errors.Is(err, store.ErrNotMember):
 		return nil, errPeerIDInvalid
@@ -56,6 +64,8 @@ func (h *handlers) editChannelMessage(r *mtproto.Request, channelID int64, req *
 		return nil, errPollEdit
 	case errors.Is(err, store.ErrChatWriteForbidden):
 		return nil, errChatWriteForbidden
+	case errors.Is(err, store.ErrTextTooLong):
+		return nil, errMessageTooLong
 	case errors.Is(err, store.ErrCaptionTooLong):
 		return nil, errMediaCaptionTooLong
 	case errors.Is(err, store.ErrMessageNotModified):

@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"slices"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 
@@ -92,9 +93,10 @@ type ChannelUpdatesRead struct {
 
 // ReadChannelUpdates reads for userIDs the events window selects from the
 // members and pts found: those after fromPts, at most limit of them. With no
-// member among userIDs it reads nothing further.
+// member among userIDs who is free of a ban at now it reads nothing further, so
+// a caller refuses the banned at that same now.
 func (s *Store) ReadChannelUpdates(
-	ctx context.Context, channelID int64, userIDs []int64,
+	ctx context.Context, channelID int64, userIDs []int64, now time.Time,
 	window func(members []ChannelMember, pts int) (fromPts, limit int),
 ) (ChannelUpdatesRead, error) {
 	var read ChannelUpdatesRead
@@ -112,7 +114,7 @@ func (s *Store) ReadChannelUpdates(
 	if err != nil {
 		return ChannelUpdatesRead{}, err
 	}
-	if len(read.Members) > 0 {
+	if slices.ContainsFunc(read.Members, func(m ChannelMember) bool { return !m.Banned(now) }) {
 		fromPts, limit := window(read.Members, read.Pts)
 		if fromPts < read.Pts {
 			read.Log, err = readChannelLog(ctx, qtx, channelID, userIDs, fromPts, read.Pts, limit)

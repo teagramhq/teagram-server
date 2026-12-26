@@ -1265,9 +1265,11 @@ func (h *handlers) handleEditMessageAfterReplyOnConn(c *mtproto.Conn, r *mtproto
 		if editsAnotherIDSpace(&req) {
 			return nil, nil, nil, errInputRequestInvalid
 		}
-		// Rich text is not stored; ignoring it would report a change that never
-		// happened.
-		if _, rich := req.GetRichMessage(); rich {
+		// Rich text, a caption's placement and buttons are not stored; ignoring
+		// one would report a change that never happened.
+		_, rich := req.GetRichMessage()
+		_, markup := req.GetReplyMarkup()
+		if rich || markup || req.GetInvertMedia() {
 			return nil, nil, nil, errInputRequestInvalid
 		}
 		pollMedia, isPoll := req.Media.(*tg.InputMediaPoll)

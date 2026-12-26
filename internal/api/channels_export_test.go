@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"log/slog"
+	"time"
 
 	"github.com/gotd/td/bin"
 	"github.com/gotd/td/tg"
@@ -233,7 +234,7 @@ func BuildChannelUpdatesForTest(s *store.Store, userID, channelID int64, fromPts
 	if err != nil {
 		return nil, err
 	}
-	read, err := s.ReadChannelUpdates(ctx, channelID, []int64{userID},
+	read, err := s.ReadChannelUpdates(ctx, channelID, []int64{userID}, time.Now(),
 		func([]store.ChannelMember, int) (int, int) { return fromPts, limit + 1 })
 	if err != nil {
 		return nil, err

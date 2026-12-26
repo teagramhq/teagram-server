@@ -6,10 +6,13 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/teagramhq/teagram-server/internal/pgtest"
 	"github.com/teagramhq/teagram-server/internal/store"
 )
+
+var editLimits = store.ChannelEditLimits{Text: 4096, Caption: 1024}
 
 type channelEditStore struct {
 	s                      *store.Store
@@ -85,7 +88,7 @@ func TestEditChannelMessageReplacesTextInOneStep(t *testing.T) {
 	before, pts := f.read(t, localID)
 
 	bold := []store.PollDescriptionEntity{{Type: store.PollDescriptionEntityBold, Length: 7}}
-	edit, err := f.s.EditChannelMessage(ctx, f.channel.ID, f.admin.ID, localID, "narwhal news", bold, 1024)
+	edit, err := f.s.EditChannelMessage(ctx, f.channel.ID, f.admin.ID, localID, "narwhal news", bold, editLimits)
 	if err != nil {
 		t.Fatalf("edit: %v", err)
 	}
@@ -160,12 +163,12 @@ func TestEditChannelMessageAppliesSameSpanFormattingChanges(t *testing.T) {
 			ctx := context.Background()
 			f := newChannelEditStore(t, false)
 			localID := f.post(t, f.creator.ID, "original", 1)
-			if _, err := f.s.EditChannelMessage(ctx, f.channel.ID, f.creator.ID, localID, "original", tc.from, 1024); err != nil {
+			if _, err := f.s.EditChannelMessage(ctx, f.channel.ID, f.creator.ID, localID, "original", tc.from, editLimits); err != nil {
 				t.Fatalf("format: %v", err)
 			}
 			_, pts := f.read(t, localID)
 
-			if _, err := f.s.EditChannelMessage(ctx, f.channel.ID, f.creator.ID, localID, "original", tc.to, 1024); err != nil {
+			if _, err := f.s.EditChannelMessage(ctx, f.channel.ID, f.creator.ID, localID, "original", tc.to, editLimits); err != nil {
 				t.Fatalf("reformat: %v", err)
 			}
 			after, afterPts := f.read(t, localID)
@@ -173,6 +176,62 @@ func TestEditChannelMessageAppliesSameSpanFormattingChanges(t *testing.T) {
 				t.Fatalf("entities = %#v pts %d, want %#v pts %d", got, afterPts, tc.to, pts+1)
 			}
 		})
+	}
+}
+
+// The same spans in another order change nothing.
+func TestEditChannelMessageIgnoresEntityOrder(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	f := newChannelEditStore(t, false)
+	localID := f.post(t, f.creator.ID, "one two", 1)
+	bold := store.PollDescriptionEntity{Type: store.PollDescriptionEntityBold, Length: 3}
+	italic := store.PollDescriptionEntity{Type: store.PollDescriptionEntityItalic, Offset: 4, Length: 3}
+	if _, err := f.s.EditChannelMessage(ctx, f.channel.ID, f.creator.ID, localID, "one two",
+		[]store.PollDescriptionEntity{bold, italic}, editLimits); err != nil {
+		t.Fatalf("format: %v", err)
+	}
+	before, pts := f.read(t, localID)
+
+	_, err := f.s.EditChannelMessage(ctx, f.channel.ID, f.creator.ID, localID, "one two",
+		[]store.PollDescriptionEntity{italic, bold}, editLimits)
+	if !errors.Is(err, store.ErrMessageNotModified) {
+		t.Fatalf("reorder = %v, want ErrMessageNotModified", err)
+	}
+	after, afterPts := f.read(t, localID)
+	if after.Entities != before.Entities || !after.EditDate.Equal(*before.EditDate) || afterPts != pts {
+		t.Fatalf("refused edit changed the post: %q pts %d, want %q pts %d", after.Entities, afterPts, before.Entities, pts)
+	}
+}
+
+// A caption is refused under the right its stored media needs.
+func TestEditChannelMessageRefusesCaptionUnderMediaRestriction(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	f := newChannelEditStore(t, true)
+	file, err := f.s.AllocateAndCompleteFile(
+		ctx, f.member.ID, 7, "video/mp4", "clip.mp4", 1<<20,
+		[]string{"send_videos"}, nil, func(store.File) error { return nil },
+	)
+	if err != nil {
+		t.Fatalf("allocate video: %v", err)
+	}
+	post, _, _, err := f.s.PostChannelMessage(ctx, f.channel.ID, f.member.ID, "original", 1, &file.ID, 0)
+	if err != nil {
+		t.Fatalf("post video: %v", err)
+	}
+	if _, _, err = f.s.SetChannelDefaultBannedRights(ctx, f.channel.ID, f.creator.ID, []string{"send_videos"}); err != nil {
+		t.Fatalf("ban videos: %v", err)
+	}
+	_, pts := f.read(t, post.LocalID)
+
+	_, err = f.s.EditChannelMessage(ctx, f.channel.ID, f.member.ID, post.LocalID, "changed", nil, editLimits)
+	if !errors.Is(err, store.ErrChatWriteForbidden) {
+		t.Fatalf("edit = %v, want ErrChatWriteForbidden", err)
+	}
+	after, afterPts := f.read(t, post.LocalID)
+	if after.Message != "original" || after.EditDate != nil || afterPts != pts {
+		t.Fatalf("refused edit changed the post: %q pts %d, want pts %d", after.Message, afterPts, pts)
 	}
 }
 
@@ -243,7 +302,7 @@ func TestEditChannelMessageRefusals(t *testing.T) {
 			f := newChannelEditStore(t, tc.megagroup)
 			userID, localID := tc.arrange(t, f)
 			before, pts := f.read(t, localID)
-			_, err := f.s.EditChannelMessage(ctx, f.channel.ID, userID, localID, "changed", nil, 1024)
+			_, err := f.s.EditChannelMessage(ctx, f.channel.ID, userID, localID, "changed", nil, editLimits)
 			if !errors.Is(err, tc.want) {
 				t.Fatalf("edit = %v, want %v", err, tc.want)
 			}
@@ -262,7 +321,7 @@ func TestEditChannelMessageRefusesCustomEmojiThatIsNotLive(t *testing.T) {
 	_, pts := f.read(t, localID)
 
 	emoji := []store.PollDescriptionEntity{{Type: store.PollDescriptionEntityCustomEmoji, Length: 1, Argument: 987654321}}
-	_, err := f.s.EditChannelMessage(context.Background(), f.channel.ID, f.creator.ID, localID, "changed", emoji, 1024)
+	_, err := f.s.EditChannelMessage(context.Background(), f.channel.ID, f.creator.ID, localID, "changed", emoji, editLimits)
 	if !errors.Is(err, store.ErrMediaInvalid) {
 		t.Fatalf("edit = %v, want ErrMediaInvalid", err)
 	}
@@ -285,7 +344,7 @@ func TestPublicChannelDifferenceReadsEditedReactions(t *testing.T) {
 		t.Fatalf("react: %v", err)
 	}
 	_, before := f.read(t, localID)
-	if _, err := f.s.EditChannelMessage(ctx, f.channel.ID, f.creator.ID, localID, "changed", nil, 1024); err != nil {
+	if _, err := f.s.EditChannelMessage(ctx, f.channel.ID, f.creator.ID, localID, "changed", nil, editLimits); err != nil {
 		t.Fatalf("edit: %v", err)
 	}
 	read, err := f.s.PublicChannelDifference(ctx, f.channel.ID, f.outsider.ID, before, 10)
@@ -309,10 +368,10 @@ func TestReadChannelUpdatesMarksEachViewersReactions(t *testing.T) {
 			t.Fatalf("react: %v", err)
 		}
 	}
-	if _, err := f.s.EditChannelMessage(ctx, f.channel.ID, f.creator.ID, localID, "changed", nil, 1024); err != nil {
+	if _, err := f.s.EditChannelMessage(ctx, f.channel.ID, f.creator.ID, localID, "changed", nil, editLimits); err != nil {
 		t.Fatalf("edit: %v", err)
 	}
-	read, err := f.s.ReadChannelUpdates(ctx, f.channel.ID, []int64{f.member.ID, f.admin.ID, f.outsider.ID},
+	read, err := f.s.ReadChannelUpdates(ctx, f.channel.ID, []int64{f.member.ID, f.admin.ID, f.outsider.ID}, time.Now(),
 		func(_ []store.ChannelMember, pts int) (int, int) { return pts - 1, 10 })
 	if err != nil {
 		t.Fatalf("read: %v", err)

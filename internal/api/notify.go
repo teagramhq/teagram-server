@@ -1480,7 +1480,8 @@ func (u *Updater) DeliverChannelPost(ctx context.Context, channelID int64) {
 
 func (u *Updater) deliverChannelPost(ctx context.Context, channelID int64, userIDs []int64, connsFor func(int64) []pushConn) {
 	// Read once for every recipient: the newest event, its post and reactions.
-	read, err := u.h.store.ReadChannelUpdates(ctx, channelID, userIDs,
+	now := time.Now()
+	read, err := u.h.store.ReadChannelUpdates(ctx, channelID, userIDs, now,
 		func(_ []store.ChannelMember, pts int) (int, int) { return pts - 1, maxDiffEvents + 1 })
 	if err != nil {
 		u.log.Error("deliver channel post snapshot", "channel_id", channelID, "err", err)
@@ -1503,7 +1504,7 @@ func (u *Updater) deliverChannelPost(ctx context.Context, channelID int64, userI
 		availableMinIDs[member.UserID] = member.AvailableMinID
 	}
 
-	u.deliverChannel(ctx, members, time.Now(), connsFor,
+	u.deliverChannel(ctx, members, now, connsFor,
 		func(memberID int64, fromPts int) (channelBatch, error) {
 			return u.h.buildChannelUpdates(ctx, channelID, memberID, read.Log.After(fromPts), maxDiffEvents, currentPts, broadcast, availableMinIDs[memberID])
 		},

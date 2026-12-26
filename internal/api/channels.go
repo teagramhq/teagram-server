@@ -1086,7 +1086,10 @@ func (h *handlers) channelDifference(r *mtproto.Request, channelID int64, req *t
 	// confidentiality control: getHistory serves the full history to such a
 	// member, and the floor filters events whatever the starting pts.
 	var fromPts int
-	read, err := h.store.ReadChannelUpdates(r.Ctx, channelID, []int64{r.UserID},
+	// One instant for the read and the refusal: a ban expiring between two
+	// would move the reader's pts past events that were never read.
+	now := time.Now()
+	read, err := h.store.ReadChannelUpdates(r.Ctx, channelID, []int64{r.UserID}, now,
 		func(members []store.ChannelMember, _ int) (int, int) {
 			fromPts = req.Pts
 			if req.Pts <= 0 || members[0].AvailableMinID > 0 {
@@ -1102,7 +1105,7 @@ func (h *handlers) channelDifference(r *mtproto.Request, channelID int64, req *t
 	if len(members) == 0 {
 		return h.publicChannelDifference(r, channelID, req)
 	}
-	if len(members) != 1 || members[0].UserID != r.UserID || members[0].Banned(time.Now()) {
+	if len(members) != 1 || members[0].UserID != r.UserID || members[0].Banned(now) {
 		return nil, errPeerIDInvalid
 	}
 	member := members[0]

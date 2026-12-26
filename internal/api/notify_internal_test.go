@@ -1913,7 +1913,7 @@ func TestDeliverChannelPostPushesViaRealStore(t *testing.T) {
 	if _, _, _, err = s.PostChannelMessage(ctx, ch.ID, alice.ID, "hello", 1, nil, 0); err != nil {
 		t.Fatalf("post: %v", err)
 	}
-	read, err := s.ReadChannelUpdates(ctx, ch.ID, []int64{alice.ID},
+	read, err := s.ReadChannelUpdates(ctx, ch.ID, []int64{alice.ID}, time.Now(),
 		func(_ []store.ChannelMember, pts int) (int, int) { return pts - 1, maxDiffEvents + 1 })
 	if err != nil {
 		t.Fatalf("channel updates read: %v", err)
@@ -2102,7 +2102,7 @@ func TestDeliverChannelPostPushesTombstoneDeletesToEveryMember(t *testing.T) {
 		t.Fatalf("close tombstone connection: %v", err)
 	}
 
-	read, err := s.ReadChannelUpdates(ctx, channel.ID, []int64{creator.ID, member.ID},
+	read, err := s.ReadChannelUpdates(ctx, channel.ID, []int64{creator.ID, member.ID}, time.Now(),
 		func(_ []store.ChannelMember, pts int) (int, int) { return pts - 1, maxDiffEvents + 1 })
 	if err != nil || len(read.Members) != 2 {
 		t.Fatalf("delivery snapshot = %d members, err %v; want creator and member", len(read.Members), err)
