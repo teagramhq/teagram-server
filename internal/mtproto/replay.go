@@ -255,10 +255,10 @@ type rpcReplayResult struct {
 }
 
 // answers reports whether the result may be sent again to a request from
-// userID. A key with nobody signed in gets another user's result only for the
-// request that removed that user.
+// userID, nobody signed in being a user of its own. A key with nobody signed in
+// gets another user's result only for the request that removed that user.
 func (r *rpcReplayResult) answers(userID int64) bool {
-	return r.userID == 0 || r.userID == userID || (userID == 0 && r.removedUser)
+	return r.userID == userID || (userID == 0 && r.removedUser)
 }
 
 func (r *rpcReplayCache) reset(authKey, session int64) {

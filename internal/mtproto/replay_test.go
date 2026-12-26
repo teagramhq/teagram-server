@@ -159,8 +159,8 @@ func TestResentRequestIsAnsweredFromFirstExecution(t *testing.T) {
 
 // TestResentRequestIsNotAnsweredToAnotherUser covers one key and session moving
 // from one user to another. A stored result goes back only to the user it was
-// produced for, or, on a key with nobody signed in, to a resend of the request
-// that removed that user.
+// produced for, nobody being a user of its own, or, on a key with nobody signed
+// in, to a resend of the request that removed that user.
 func TestResentRequestIsNotAnsweredToAnotherUser(t *testing.T) {
 	t.Parallel()
 	key := rebindTestKey()
@@ -186,6 +186,12 @@ func TestResentRequestIsNotAnsweredToAnotherUser(t *testing.T) {
 			name:    "self-revocation",
 			request: &tg.AccountResetAuthorizationRequest{Hash: mtproto.AuthKeyIDInt64(key.ID)},
 			users:   []int64{7, 0, 9},
+			answers: 2,
+		},
+		{
+			name:    "request run before anyone signed in",
+			request: &tg.HelpGetConfigRequest{},
+			users:   []int64{0, 7, 0, 9},
 			answers: 2,
 		},
 		{

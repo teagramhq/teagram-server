@@ -12,7 +12,8 @@ import (
 // captured on a temporary key cannot run again once the key is bound. Binding
 // changes the key's authorization identity but not its cipher key or session,
 // so the replay cache must survive it: a resend of the captured msg_id after
-// the bind is answered from the first execution, never dispatched a second time.
+// the bind is never dispatched a second time, and the result produced before
+// anyone was signed in is not sent to the user the bind brought.
 func TestCapturedPreBindRequestIsNotRerunAfterBind(t *testing.T) {
 	t.Parallel()
 	const user int64 = 7
@@ -45,7 +46,7 @@ func TestCapturedPreBindRequestIsNotRerunAfterBind(t *testing.T) {
 	if got := h.calls[bindMsgID]; got != 1 {
 		t.Fatalf("bind handler ran %d times, want 1", got)
 	}
-	if results := resultsFor(bodies, preBindMsgID); len(results) != 2 {
-		t.Fatalf("got %d results for the pre-bind msg_id, want 2 (original and resend)", len(results))
+	if results := resultsFor(bodies, preBindMsgID); len(results) != 1 {
+		t.Fatalf("got %d results for the pre-bind msg_id, want 1 (the original only)", len(results))
 	}
 }
