@@ -664,7 +664,7 @@ func (c *bodyChanges) add(inspection *frameInspection, body *bin.Buffer, message
 // reports whether there may be more than it can visit. keyKind is the kind of
 // the key the frame was encrypted with; AuthKeyUnknown counts every change. A
 // msg_id older than oldest is refused unexecuted, so it changes nothing; oldest
-// is zero when msg_id time is not checked. So does one in answered, or one
+// is zero when msg_id time is not checked. So does one answered refuses, or one
 // waiting on a request that failed. With signUpClosed the listener refuses every
 // auth.signUp.
 func (c *bodyChanges) judge(authorizationID int64, keyKind AuthKeyKind, signUpClosed bool, oldest time.Time, answered *answeredRequests, visit func(authorizationChange)) bool {
@@ -672,7 +672,7 @@ func (c *bodyChanges) judge(authorizationID int64, keyKind AuthKeyKind, signUpCl
 	for _, request := range c.requests {
 		// Dispatch refuses such a message, whatever it holds, without running it.
 		if (!oldest.IsZero() && msgIDTime(request.msgID).Before(oldest)) ||
-			answered.contains(request.msgID) || answered.failed(request.after) {
+			answered.refuses(request.msgID) || answered.failed(request.after) {
 			continue
 		}
 		switch {

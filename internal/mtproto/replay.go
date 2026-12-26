@@ -201,14 +201,17 @@ type rpcReplayCache struct {
 
 // answeredRequests lists the latest requests answered in one cipher key and
 // session, and which of them got an rpc_error. A copy of one is never run
-// again. It is written under writeMu and read by the peer reader, which must
-// not wait for that lock. A nil list holds nothing.
+// again, nor is anything at or below the replay cache's low-water mark. It is
+// written under writeMu and read by the peer reader, which must not wait for
+// that lock. A nil list holds nothing.
 type answeredRequests struct {
 	all, errored msgIDRing
+	lowWater     atomic.Int64
 }
 
-func (a *answeredRequests) contains(msgID int64) bool {
-	return a != nil && a.all.contains(msgID)
+// refuses reports whether replay admission will not execute msgID again.
+func (a *answeredRequests) refuses(msgID int64) bool {
+	return a != nil && (msgID <= a.lowWater.Load() || a.all.contains(msgID))
 }
 
 func (a *answeredRequests) failed(msgID int64) bool {
@@ -322,6 +325,7 @@ func (r *rpcReplayCache) answeredIn(authKey, session int64) *answeredRequests {
 	}
 	if r.answered == nil {
 		r.answered = new(answeredRequests)
+		r.answered.lowWater.Store(r.lowWater)
 	}
 	return r.answered
 }
@@ -389,6 +393,9 @@ func (r *rpcReplayCache) evict() {
 		}
 		delete(r.results, oldest)
 		r.lowWater = max(r.lowWater, oldest)
+		if r.answered != nil {
+			r.answered.lowWater.Store(r.lowWater)
+		}
 		r.rememberEvicted(oldest)
 	}
 }

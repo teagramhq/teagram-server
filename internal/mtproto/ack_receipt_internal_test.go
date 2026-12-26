@@ -527,12 +527,20 @@ func TestRPCOwnerLedgerRefusesForgottenRequestForAnotherOwner(t *testing.T) {
 // it must not hold the receipts of the requests after it.
 func TestResentAnsweredSignInDoesNotHoldReadAheadAck(t *testing.T) {
 	t.Parallel()
-	for _, contained := range []bool{false, true} {
-		name := "standalone"
-		if contained {
-			name = "container"
-		}
-		t.Run(name, func(t *testing.T) {
+	for _, test := range []struct {
+		name      string
+		contained bool
+		// since is how many requests are answered after the sign-in. From
+		// rpcReplayMaxEntries on, only the replay low-water mark remembers it.
+		since int
+	}{
+		{name: "standalone"},
+		{name: "container", contained: true},
+		{name: "standalone after rollover", since: rpcReplayMaxEntries},
+		{name: "container after rollover", contained: true, since: rpcReplayMaxEntries},
+	} {
+		contained := test.contained
+		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
 			synctest.Test(t, func(t *testing.T) {
 				key := ackTestKey()
@@ -575,6 +583,9 @@ func TestResentAnsweredSignInDoesNotHoldReadAheadAck(t *testing.T) {
 
 				send(ackTestFrame(t, key, firstID, &tg.HelpGetConfigRequest{}))
 				send(ackTestFrame(t, key, signInID, &tg.AuthSignInRequest{}))
+				for i := range int64(test.since) {
+					send(ackTestFrame(t, key, signInID+4*(i+1), &tg.HelpGetConfigRequest{}))
+				}
 				send(ackTestFrame(t, key, slowID, &tg.HelpGetConfigRequest{}))
 				send(resend)
 				send(ackTestFrame(t, key, laterID, &tg.HelpGetConfigRequest{}))
@@ -595,6 +606,23 @@ func TestResentAnsweredSignInDoesNotHoldReadAheadAck(t *testing.T) {
 				}
 			})
 		})
+	}
+}
+
+// A msg_id repeated in one frame is acknowledged through its first receipt.
+func TestRepeatedMessageIDKeepsItsFirstReceipt(t *testing.T) {
+	t.Parallel()
+	c := NewTestConn(newRegistrationTestFrameConn(), ackTestKey())
+	first, second := &readAheadReceipt{messageID: 4}, &readAheadReceipt{messageID: 4}
+	admission := &readAheadAckAdmission{receipts: []*readAheadReceipt{first, second}}
+	c.queueAckRecords(admission, queuedAck{messageID: 4})
+	c.queueAckRecords(admission, queuedAck{messageID: 4})
+
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+	c.ackTimer.Stop()
+	if len(c.pendingAcks) != 1 || c.pendingAcks[0].readAhead != first {
+		t.Errorf("pending = %d, want one acknowledgement through the first receipt", len(c.pendingAcks))
 	}
 }
 

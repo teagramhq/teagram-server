@@ -80,9 +80,18 @@ func (r *peerFrameReader) run() {
 	// Receipts wait on the frame the serve loop has taken, or on a queued one.
 	// taken is the former's hold, under which its container entries wait too.
 	var loopHold, taken *frameHold
+	// unadmitted is the taken frame until dispatch admits it with its own hold.
+	var unadmitted *readAheadAckAdmission
 	// Recheck the queued frames unless the taken one still holds them: a request
 	// may have been answered, or have grown too old to execute.
 	recheck := func() {
+		if unadmitted != nil && loopHold != nil {
+			if held, lapses := r.conn.stillHeld(unadmitted); held {
+				loopHold.lapses.Store(lapses)
+			} else {
+				loopHold = nil
+			}
+		}
 		if loopHold = loopHold.active(); loopHold == nil {
 			r.resumeHeldAcks(queue)
 		}
@@ -174,6 +183,7 @@ func (r *peerFrameReader) run() {
 			}
 			return
 		case loopHold = <-r.prefetchMode:
+			unadmitted = nil
 			taken = loopHold
 			enabled = true
 			// Every request in it may already have been refused.
@@ -208,6 +218,11 @@ func (r *peerFrameReader) run() {
 			buffered -= first.frame.Len()
 			queue[0] = peerFrameResult{}
 			queue = queue[1:]
+			if a := first.ackAdmission; a != nil && a.changes != nil && !a.missingBinding {
+				// A dependency may have failed before the frame left the queue.
+				unadmitted = a
+				recheck()
+			}
 		}
 	}
 }

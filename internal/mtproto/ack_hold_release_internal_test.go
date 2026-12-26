@@ -1188,6 +1188,65 @@ func TestExpiredChangeAtABarrierIsAcknowledged(t *testing.T) {
 	}
 }
 
+// A dependency can fail while dispatch still looks up the key for the frame
+// that waits on it. What that frame held for is then judged again.
+func TestDependencyFailingDuringDispatchLookupReleasesHeldAcks(t *testing.T) {
+	t.Parallel()
+	for name, fails := range map[string]bool{"fails": true, "succeeds": false} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				const countersID, slowID, logOutID, lastID = 1 << 32, 2 << 32, 3 << 32, 4 << 32
+				key := ackTestKey()
+				store := &blockedDispatchStore{
+					logoutReadAheadAckStore: &logoutReadAheadAckStore{key: key},
+					started:                 make(chan struct{}),
+					release:                 make(chan struct{}),
+				}
+				counters, slow := make(chan struct{}), make(chan struct{})
+				s := serveStoreHoldRelease(t, key, store, concurrentCounters(func(c *Conn, req *Request) error {
+					switch req.MsgID {
+					case countersID:
+						<-counters
+						if fails {
+							return c.SendErr(req, tgerr.New(400, "PEER_ID_INVALID"))
+						}
+					case slowID:
+						<-slow
+					}
+					return c.SendResult(req, &tg.BoolTrue{})
+				}))
+
+				s.send(countersID, &tg.MessagesGetSearchCountersRequest{Peer: &tg.InputPeerEmpty{}})
+				s.send(slowID, &tg.HelpGetConfigRequest{})
+				s.send(logOutID, &tg.InvokeAfterMsgRequest{MsgID: countersID, Query: &tg.AuthLogOutRequest{}})
+				// The logOut has been read ahead, so the next lookup is dispatch's.
+				store.blockNext.Store(true)
+				close(slow)
+				synctest.Wait()
+				select {
+				case <-store.started:
+				default:
+					t.Fatal("the dispatch lookup for the logOut did not start")
+				}
+				s.send(lastID, &tg.HelpGetConfigRequest{})
+				if s.ackedAtDeadline(lastID) {
+					t.Error("acknowledged behind a logOut that could still run")
+				}
+
+				close(counters)
+				synctest.Wait()
+				if got := s.ackedAtDeadline(lastID); got != fails {
+					t.Errorf("acknowledged once the dependency finished = %t, want %t", got, fails)
+				}
+
+				close(store.release)
+				s.close()
+			})
+		})
+	}
+}
+
 // A concurrent request finishing does not acknowledge what is behind a change
 // dispatch is still holding for another one.
 func TestFinishedRequestDoesNotAcknowledgePastAChangeAtABarrier(t *testing.T) {

@@ -59,9 +59,29 @@ type readAheadAckAdmission struct {
 	// lapses is the newest msg_id of the changes behind authBinding, 0 when
 	// age alone cannot end that hold.
 	lapses int64
+	// changes is what authBinding was judged from, kept so the reader can judge
+	// it again once dispatch has the frame.
+	changes *bodyChanges
 	// inspection passes to dispatch what has been read out of the frame, and
 	// with it the memory that holds.
 	inspection *frameInspection
+	// byID indexes receipts by msg_id. Built under writeMu once dispatch has
+	// the frame, when receipts no longer change.
+	byID map[int64]*readAheadReceipt
+}
+
+// receipt returns the frame's receipt for msgID, the first where a msg_id
+// repeats, or nil.
+func (a *readAheadAckAdmission) receipt(msgID int64) *readAheadReceipt {
+	if a.byID == nil && len(a.receipts) > 0 {
+		a.byID = make(map[int64]*readAheadReceipt, len(a.receipts))
+		for _, r := range a.receipts {
+			if _, ok := a.byID[r.messageID]; !ok {
+				a.byID[r.messageID] = r
+			}
+		}
+	}
+	return a.byID[msgID]
 }
 
 // readAheadReceipt is the early acknowledgement of one msg_id under one
@@ -133,22 +153,17 @@ func (c *Conn) queueAckRecordsLocked(admission *readAheadAckAdmission, acks ...q
 	// The ordinary ACK of a prefetched request binds its queued copies too.
 	if admission != nil {
 		for i := range acks {
-			if j := slices.IndexFunc(admission.receipts, func(r *readAheadReceipt) bool {
-				return r.messageID == acks[i].messageID
-			}); j >= 0 {
-				acks[i].readAhead = admission.receipts[j]
+			if receipt := admission.receipt(acks[i].messageID); receipt != nil {
+				acks[i].readAhead = receipt
 			}
 		}
 	}
 	c.queueAcksLocked(acks...)
 	// Dispatch can claim a receipt while its flush is reading the key.
 	// Once admitted, the ordinary ACK inherits that expired deadline.
-	if admission == nil {
-		return
-	}
 	expired := false
-	for _, receipt := range admission.receipts {
-		if receipt.due && receipt.binding == c.ackBinding.Load() {
+	for _, ack := range acks {
+		if receipt := ack.readAhead; receipt != nil && receipt.due && receipt.binding == c.ackBinding.Load() {
 			receipt.due = false
 			expired = true
 		}
@@ -834,7 +849,9 @@ func (c *Conn) classifyReadAheadAcks(frame []byte, binding *readAheadAckBinding,
 	changes := inspection.list(body, msg.MessageID, 0, allowReCaptcha)
 	if binds, newest := changes.newest(binding.authorizationID, binding.keyKind, c.signUpClosed,
 		binding.oldestMsgTime(), binding.answered); binds {
-		admission.authBinding, admission.lapses = true, newest
+		// A copy: the listing must not keep the frame's inflated bodies alive.
+		listed := *changes
+		admission.authBinding, admission.lapses, admission.changes = true, newest, &listed
 		return admission
 	}
 	if typeID == proto.MessageContainerTypeID {
@@ -854,6 +871,13 @@ func (c *Conn) classifyReadAheadAcks(frame []byte, binding *readAheadAckBinding,
 		admission.receipts = append(admission.receipts, receipt)
 	}
 	return admission
+}
+
+// stillHeld judges a frame dispatch has taken, but not yet admitted, again: a
+// request it waits on may have failed since. It returns what the hold lapses on.
+func (c *Conn) stillHeld(a *readAheadAckAdmission) (bool, int64) {
+	b := a.binding
+	return a.changes.newest(b.authorizationID, b.keyKind, c.signUpClosed, b.oldestMsgTime(), b.answered)
 }
 
 // stopAcks ends acknowledgement for a connection that has stopped serving, so
