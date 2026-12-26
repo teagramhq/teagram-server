@@ -605,6 +605,7 @@ func TestSmokeClientRequestFixturesAreLayer233Shapes(t *testing.T) {
 		"layer-233/auth.bindTempAuthKey.1",
 		"layer-233/messages_sendMessage.1",
 		"layer-233/messages_sendMessage.reply.1",
+		"layer-233/messages_sendMessage.quote.1",
 		"layer-233/messages_getDialogs.1",
 		"layer-233/users_getUsers.1",
 	} {
@@ -1821,6 +1822,72 @@ func testSmokeClientRequestFixtures(t *testing.T) {
 		}
 	}
 	assertReplyHeader(pushedReply, "layer-233 getDifference push", directRecipientMessageID)
+	quoteRequest := &tg.MessagesSendMessageRequest{
+		Peer:     peerUser(creator.id, member.id),
+		Message:  "Layer 233 fixture quote",
+		RandomID: 13030198,
+	}
+	quotedReply := &tg.InputReplyToMessage{ReplyToMsgID: directMessageID}
+	quotedReply.SetQuoteText("ell")
+	quotedReply.SetQuoteOffset(1)
+	quoteRequest.SetReplyTo(quotedReply)
+	var quoteResult tg.UpdatesClass
+	if err := fixtureClientCall(t, creator, "layer-233/messages_sendMessage.quote.1", func(ctx context.Context, api *tg.Client) error {
+		var err error
+		quoteResult, err = api.MessagesSendMessage(ctx, quoteRequest)
+		return err
+	}); err != nil {
+		t.Fatalf("replay layer-233 quote fixture: %v", err)
+	}
+	assertQuoteHeader := func(message *tg.Message, source string, targetID int) {
+		t.Helper()
+		assertReplyHeader(message, source, targetID)
+		header, ok := message.ReplyTo.(*tg.MessageReplyHeader)
+		if !ok || !header.Quote || header.QuoteText != "ell" || header.QuoteOffset != 1 {
+			t.Fatalf("%s reply header = %#v, want the quote \"ell\" at 1", source, message.ReplyTo)
+		}
+	}
+	quoteMessage, _, ok := outgoingMessage(t, quoteResult, quoteRequest.Message)
+	if !ok {
+		t.Fatalf("layer-233 quote result = %#v, want an outgoing message", quoteResult)
+	}
+	assertQuoteHeader(quoteMessage, "quote RPC result", directMessageID)
+	for {
+		message := recvOrCtx(t, member.lifecycle.ctx, member.push.newMsg, "layer-233 quote getDifference push")
+		if message.Message == quoteRequest.Message {
+			assertQuoteHeader(message, "quote getDifference push", directRecipientMessageID)
+			break
+		}
+	}
+	for _, reader := range []struct {
+		client   *smokeClient
+		peerID   int64
+		targetID int
+	}{{creator, member.id, directMessageID}, {member, creator.id, directRecipientMessageID}} {
+		var found *tg.Message
+		if err := reader.client.call(reader.client.lifecycle.ctx, func(ctx context.Context, api *tg.Client) error {
+			result, err := api.MessagesGetHistory(ctx, &tg.MessagesGetHistoryRequest{Peer: peerUser(reader.client.id, reader.peerID), Limit: 10})
+			if err != nil {
+				return err
+			}
+			history, ok := result.AsModified()
+			if !ok {
+				return fmt.Errorf("getHistory = %T", result)
+			}
+			for _, listed := range history.GetMessages() {
+				if message, ok := listed.(*tg.Message); ok && message.Message == quoteRequest.Message {
+					found = message
+				}
+			}
+			return nil
+		}); err != nil {
+			t.Fatalf("reload quote: %v", err)
+		}
+		if found == nil {
+			t.Fatal("quote reply is missing from history")
+		}
+		assertQuoteHeader(found, "quote history", reader.targetID)
+	}
 	if groupMessageID <= 0 {
 		t.Fatalf("fixture group message id = %d, want positive", groupMessageID)
 	}

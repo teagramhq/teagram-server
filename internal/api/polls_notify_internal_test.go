@@ -232,7 +232,7 @@ func TestChannelPollVoteNotifiesOnceAndSkipsBannedConnectedMember(t *testing.T) 
 			{Option: []byte("a"), Text: []byte("A")},
 			{Option: []byte("b"), Text: []byte("B")},
 		},
-	})
+	}, 0, store.QuoteRequest{})
 	if err != nil || duplicate {
 		t.Fatalf("post channel poll = duplicate %v, err %v", duplicate, err)
 	}
@@ -386,7 +386,7 @@ func TestChannelPollVoteRechecksMembershipBeforePush(t *testing.T) {
 			{Option: []byte("a"), Text: []byte("A")},
 			{Option: []byte("b"), Text: []byte("B")},
 		},
-	})
+	}, 0, store.QuoteRequest{})
 	if err != nil || duplicate {
 		t.Fatalf("post channel poll = duplicate %v, err %v", duplicate, err)
 	}

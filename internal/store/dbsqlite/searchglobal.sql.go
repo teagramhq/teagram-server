@@ -167,6 +167,9 @@ func (q *Queries) OwnedMessagesByLocalIDs(ctx context.Context, arg OwnedMessages
 			&i.ExpiresAt,
 			&i.Entities,
 			&i.StickerDocumentID,
+			&i.QuoteText,
+			&i.QuoteEntities,
+			&i.QuoteOffset,
 		); err != nil {
 			return nil, err
 		}

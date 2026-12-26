@@ -348,7 +348,7 @@ func TestExpiredRandomIDRetriesDoNotReturnMessageContents(t *testing.T) {
 
 	channelAlbumFiles := []store.File{f.granted(t, owner.ID, true), f.granted(t, owner.ID, true)}
 	const channelAlbumRandomID = int64(15200)
-	if _, err = f.s.PostChannelAlbumAs(ctx, channel.ID, 0, albumOf(owner.ID, 152, channelAlbumRandomID, channelAlbumFiles...)); err != nil {
+	if _, err = f.s.PostChannelAlbumAs(ctx, channel.ID, albumOf(owner.ID, 152, channelAlbumRandomID, channelAlbumFiles...)); err != nil {
 		t.Fatalf("post channel album: %v", err)
 	}
 	for _, randomID := range []int64{channelAlbumRandomID, channelAlbumRandomID + 1} {
@@ -364,7 +364,7 @@ func TestExpiredRandomIDRetriesDoNotReturnMessageContents(t *testing.T) {
 		t.Fatalf("expired channel album retry = (%+v, err=%v), want refusal without album contents", channelAlbum, err)
 	}
 	channelRetryFiles := []store.File{f.granted(t, owner.ID, true), f.granted(t, owner.ID, true)}
-	if _, sendErr := f.s.PostChannelAlbumAs(ctx, channel.ID, 0, albumOf(owner.ID, 154, channelAlbumRandomID, channelRetryFiles...)); !errors.Is(sendErr, store.ErrRandomIDDuplicate) {
+	if _, sendErr := f.s.PostChannelAlbumAs(ctx, channel.ID, albumOf(owner.ID, 154, channelAlbumRandomID, channelRetryFiles...)); !errors.Is(sendErr, store.ErrRandomIDDuplicate) {
 		t.Fatalf("expired channel album send retry = %v, want duplicate refusal", sendErr)
 	}
 }
@@ -418,7 +418,7 @@ func TestPostChannelAlbumSharesGroupedIDAndReplays(t *testing.T) {
 	channel := mustChannel(t, f.s, owner.ID, "album channel")
 	files := []store.File{f.granted(t, owner.ID, true), f.granted(t, owner.ID, true)}
 
-	res, err := f.s.PostChannelAlbumAs(ctx, channel.ID, 0, albumOf(owner.ID, 31, 1300, files...))
+	res, err := f.s.PostChannelAlbumAs(ctx, channel.ID, albumOf(owner.ID, 31, 1300, files...))
 	if err != nil {
 		t.Fatalf("post channel album: %v", err)
 	}
@@ -435,7 +435,7 @@ func TestPostChannelAlbumSharesGroupedIDAndReplays(t *testing.T) {
 		t.Fatalf("channel retry = (%+v, %v), want replay at pts %v", replay, err, res.Pts)
 	}
 	doc := f.granted(t, owner.ID, false)
-	if _, err = f.s.PostChannelAlbumAs(ctx, channel.ID, 0, albumOf(owner.ID, 32, 1400, f.granted(t, owner.ID, true), doc)); !errors.Is(err, store.ErrMediaInvalid) {
+	if _, err = f.s.PostChannelAlbumAs(ctx, channel.ID, albumOf(owner.ID, 32, 1400, f.granted(t, owner.ID, true), doc)); !errors.Is(err, store.ErrMediaInvalid) {
 		t.Fatalf("document in channel album = %v, want ErrMediaInvalid", err)
 	}
 }
@@ -470,7 +470,9 @@ func TestPostChannelAlbumReplyRespectsHistoryFloor(t *testing.T) {
 	}
 
 	hiddenFiles := []store.File{f.granted(t, member.ID, true), f.granted(t, member.ID, true)}
-	if _, err = f.s.PostChannelAlbumAs(ctx, channel.ID, hidden.LocalID, albumOf(member.ID, 1582, 1583, hiddenFiles...)); !errors.Is(err, store.ErrMessageInvalid) {
+	hiddenReply := albumOf(member.ID, 1582, 1583, hiddenFiles...)
+	hiddenReply.ReplyToMsgID = hidden.LocalID
+	if _, err = f.s.PostChannelAlbumAs(ctx, channel.ID, hiddenReply); !errors.Is(err, store.ErrMessageInvalid) {
 		t.Fatalf("album reply to floored post = %v, want ErrMessageInvalid", err)
 	}
 	if count := f.grantCount(t, member.ID); count != 2 {
@@ -482,7 +484,9 @@ func TestPostChannelAlbumReplyRespectsHistoryFloor(t *testing.T) {
 		t.Fatalf("post visible target: %v", err)
 	}
 	visibleFiles := []store.File{f.granted(t, member.ID, true), f.granted(t, member.ID, true)}
-	result, err := f.s.PostChannelAlbumAs(ctx, channel.ID, visible.LocalID, albumOf(member.ID, 1585, 1586, visibleFiles...))
+	visibleReply := albumOf(member.ID, 1585, 1586, visibleFiles...)
+	visibleReply.ReplyToMsgID = visible.LocalID
+	result, err := f.s.PostChannelAlbumAs(ctx, channel.ID, visibleReply)
 	if err != nil {
 		t.Fatalf("album reply to visible post: %v", err)
 	}
@@ -514,7 +518,7 @@ func TestPostChannelAlbumReversedGrantOrderAcrossChannels(t *testing.T) {
 		for i := range errs {
 			wg.Go(func() {
 				<-start
-				_, errs[i] = f.s.PostChannelAlbumAs(ctx, channels[i].ID, 0, albums[i])
+				_, errs[i] = f.s.PostChannelAlbumAs(ctx, channels[i].ID, albums[i])
 			})
 		}
 		close(start)
@@ -567,7 +571,7 @@ func TestAlbumGrantsLockInAscendingFileOrder(t *testing.T) {
 
 	done := make(chan error, 1)
 	go func() {
-		_, postErr := f.s.PostChannelAlbumAs(ctx, channel.ID, 0, albumOf(owner.ID, 3000, 30000, high, low))
+		_, postErr := f.s.PostChannelAlbumAs(ctx, channel.ID, albumOf(owner.ID, 3000, 30000, high, low))
 		done <- postErr
 	}()
 	deadline := time.Now().Add(10 * time.Second)

@@ -50,6 +50,11 @@ type AlbumSend struct {
 	Items     []AlbumItem
 	GroupedID int64
 	GrantTTL  time.Duration
+	// ReplyToMsgID is the local id, in the sender's view of the destination, of
+	// the message every item replies to; 0 = no reply. Quote is the part of it
+	// they quote.
+	ReplyToMsgID int64
+	Quote        QuoteRequest
 }
 
 // AlbumResult is the sender's view of an album send or of its replay.
@@ -330,9 +335,12 @@ type albumRows struct {
 	owners, localIDs, peerIDs, randomIDs, peerLocalIDs, fanoutIDs, fileIDs, pts []int64
 	texts, entities                                                             []string
 	outs                                                                        []bool
+	// replyIDs holds 0, and quoteOffsets -1, for a copy without a reply or quote.
+	replyIDs, quoteOffsets    []int32
+	quoteTexts, quoteEntities []string
 }
 
-func (r *albumRows) add(owner, localID, peerID, randomID, peerLocalID, fanoutID, fileID, pts int64, text, entities string, out bool) {
+func (r *albumRows) add(owner, localID, peerID, randomID, peerLocalID, fanoutID, fileID, pts int64, text, entities string, out bool, replyID int64, quote Quote) {
 	r.owners = append(r.owners, owner)
 	r.localIDs = append(r.localIDs, localID)
 	r.peerIDs = append(r.peerIDs, peerID)
@@ -344,6 +352,16 @@ func (r *albumRows) add(owner, localID, peerID, randomID, peerLocalID, fanoutID,
 	r.texts = append(r.texts, text)
 	r.entities = append(r.entities, entities)
 	r.outs = append(r.outs, out)
+	quote = quote.onTrusted(replyID != 0)
+	_, quoteEntities, quoteOffset := quote.columns()
+	offset := int32(-1)
+	if quoteOffset != nil {
+		offset = *quoteOffset
+	}
+	r.replyIDs = append(r.replyIDs, int32(replyID)) //nolint:gosec // G115: validated Telegram message id fits int32
+	r.quoteTexts = append(r.quoteTexts, quote.Text)
+	r.quoteEntities = append(r.quoteEntities, quoteEntities)
+	r.quoteOffsets = append(r.quoteOffsets, offset)
 }
 
 func (r *albumRows) write(ctx context.Context, qtx Querier, peerType PeerType, fromID, groupedID int64) error {
@@ -351,6 +369,7 @@ func (r *albumRows) write(ctx context.Context, qtx Querier, peerType PeerType, f
 		OwnerIds: r.owners, LocalIds: r.localIDs, PeerType: int16(peerType), PeerIds: r.peerIDs, FromID: fromID,
 		Texts: r.texts, Outs: r.outs, RandomIds: r.randomIDs, PeerLocalIds: r.peerLocalIDs,
 		FanoutIds: r.fanoutIDs, FileIds: r.fileIDs, GroupedID: groupedID, Entities: r.entities,
+		ReplyToMsgIds: r.replyIDs, QuoteTexts: r.quoteTexts, QuoteEntities: r.quoteEntities, QuoteOffsets: r.quoteOffsets,
 	}); err != nil {
 		return fmt.Errorf("insert album messages: %w", err)
 	}
@@ -419,7 +438,12 @@ func (s *Store) SendUserAlbum(ctx context.Context, toID int64, a AlbumSend) (Alb
 	} else if dup {
 		return userAlbumReplay(ctx, qtx, fromID, existing)
 	}
-	if err = lockLiveUserStickerDocuments(ctx, qtx, albumCustomEmojiDocumentIDs(a.Items)...); err != nil {
+	target, match, err := dialogReply(ctx, qtx, fromID, PeerTypeUser, toID, a.ReplyToMsgID, a.Quote)
+	if err != nil {
+		return AlbumResult{}, err
+	}
+	quote, err := lockReplyDocuments(ctx, qtx, albumCustomEmojiDocumentIDs(a.Items), match)
+	if err != nil {
 		return AlbumResult{}, err
 	}
 	if err = validateLiveUserCustomEmojiDocuments(ctx, qtx, albumCustomEmojiDocumentIDs(a.Items)...); err != nil {
@@ -450,21 +474,30 @@ func (s *Store) SendUserAlbum(ctx context.Context, toID int64, a AlbumSend) (Alb
 		}
 	}
 
+	var senderReplyID, recipientTargetID int64
+	if target != nil {
+		senderReplyID = target.LocalID
+		if toID != fromID && !withhold {
+			if recipientTargetID, err = recipientReplyID(ctx, qtx, fromID, toID, *target); err != nil {
+				return AlbumResult{}, err
+			}
+		}
+	}
 	var rows albumRows
 	for i, item := range a.Items {
 		offset := int64(i)
 		senderLocal := firstLocal[fromID] + offset
 		if toID == fromID {
-			rows.add(fromID, senderLocal, fromID, item.RandomID, 0, 0, item.FileID, firstPts[fromID]+offset, item.Text, entityPayloads[i], true)
+			rows.add(fromID, senderLocal, fromID, item.RandomID, 0, 0, item.FileID, firstPts[fromID]+offset, item.Text, entityPayloads[i], true, senderReplyID, quote)
 			continue
 		}
 		if withhold {
-			rows.add(fromID, senderLocal, toID, item.RandomID, 0, 0, item.FileID, firstPts[fromID]+offset, item.Text, entityPayloads[i], true)
+			rows.add(fromID, senderLocal, toID, item.RandomID, 0, 0, item.FileID, firstPts[fromID]+offset, item.Text, entityPayloads[i], true, senderReplyID, quote)
 			continue
 		}
 		recipientLocal := firstLocal[toID] + offset
-		rows.add(fromID, senderLocal, toID, item.RandomID, recipientLocal, 0, item.FileID, firstPts[fromID]+offset, item.Text, entityPayloads[i], true)
-		rows.add(toID, recipientLocal, fromID, 0, senderLocal, 0, item.FileID, firstPts[toID]+offset, item.Text, entityPayloads[i], false)
+		rows.add(fromID, senderLocal, toID, item.RandomID, recipientLocal, 0, item.FileID, firstPts[fromID]+offset, item.Text, entityPayloads[i], true, senderReplyID, quote)
+		rows.add(toID, recipientLocal, fromID, 0, senderLocal, 0, item.FileID, firstPts[toID]+offset, item.Text, entityPayloads[i], false, recipientTargetID, quote)
 	}
 	if err = rows.write(ctx, qtx, PeerTypeUser, fromID, a.GroupedID); err != nil {
 		return AlbumResult{}, err
@@ -561,7 +594,18 @@ func (s *Store) SendChatAlbum(ctx context.Context, chatID int64, a AlbumSend) (A
 	} else if dup {
 		return userAlbumReplay(ctx, qtx, fromID, existing)
 	}
-	if err = lockLiveUserStickerDocuments(ctx, qtx, albumCustomEmojiDocumentIDs(a.Items)...); err != nil {
+	target, match, err := dialogReply(ctx, qtx, fromID, PeerTypeChat, chatID, a.ReplyToMsgID, a.Quote)
+	if err != nil {
+		return AlbumResult{}, err
+	}
+	var replyIDs map[int64]int64
+	if target != nil {
+		if replyIDs, err = chatReplyIDs(ctx, qtx, chatID, *target); err != nil {
+			return AlbumResult{}, err
+		}
+	}
+	quote, err := lockReplyDocuments(ctx, qtx, albumCustomEmojiDocumentIDs(a.Items), match)
+	if err != nil {
 		return AlbumResult{}, err
 	}
 	if err = validateLiveUserCustomEmojiDocuments(ctx, qtx, albumCustomEmojiDocumentIDs(a.Items)...); err != nil {
@@ -609,7 +653,7 @@ func (s *Store) SendChatAlbum(ctx context.Context, chatID int64, a AlbumSend) (A
 				randomID = item.RandomID
 			}
 			offset := int64(i)
-			rows.add(owner, firstLocal[owner]+offset, chatID, randomID, 0, fanoutIDs[i], item.FileID, firstPts[owner]+offset, item.Text, entityPayloads[i], out)
+			rows.add(owner, firstLocal[owner]+offset, chatID, randomID, 0, fanoutIDs[i], item.FileID, firstPts[owner]+offset, item.Text, entityPayloads[i], out, replyIDs[owner], quote)
 		}
 		dialogPeers[j] = chatID
 		tops[j] = firstLocal[owner] + int64(n) - 1
@@ -775,7 +819,7 @@ func channelAlbumDedup(ctx context.Context, qtx Querier, channelID, fromID int64
 // taken after channel_state and the participant row as in the single-photo
 // path.
 func (s *Store) PostChannelAlbumAs(
-	ctx context.Context, channelID, replyToMsgID int64, a AlbumSend, rateLimits ...RateLimitCharge,
+	ctx context.Context, channelID int64, a AlbumSend, rateLimits ...RateLimitCharge,
 ) (ChannelAlbumResult, error) {
 	entityPayloads, err := albumEntityPayloads(a)
 	if err != nil {
@@ -815,7 +859,12 @@ func (s *Store) PostChannelAlbumAs(
 	if replay, dedupErr := channelAlbumDedup(ctx, qtx, channelID, fromID, randomIDs); dedupErr != nil || replay.Duplicate {
 		return replay, dedupErr
 	}
-	if err = lockLiveUserStickerDocuments(ctx, qtx, albumCustomEmojiDocumentIDs(a.Items)...); err != nil {
+	replyTo, match, err := channelReply(ctx, qtx, channelID, fromID, a.ReplyToMsgID, a.Quote)
+	if err != nil {
+		return ChannelAlbumResult{}, err
+	}
+	quote, err := lockReplyDocuments(ctx, qtx, albumCustomEmojiDocumentIDs(a.Items), match)
+	if err != nil {
 		return ChannelAlbumResult{}, err
 	}
 	if err = validateLiveUserCustomEmojiDocuments(ctx, qtx, albumCustomEmojiDocumentIDs(a.Items)...); err != nil {
@@ -866,21 +915,6 @@ func (s *Store) PostChannelAlbumAs(
 		}
 	}
 
-	var replyTo *int32
-	if replyToMsgID > 0 {
-		_, verr := qtx.ChannelPostExistsActive(ctx, db.ChannelPostExistsActiveParams{
-			ChannelID: channelID, LocalID: replyToMsgID, UserID: fromID,
-		})
-		if errors.Is(verr, pgx.ErrNoRows) {
-			return ChannelAlbumResult{}, ErrMessageInvalid
-		}
-		if verr != nil {
-			return ChannelAlbumResult{}, fmt.Errorf("reply_to_msg_id check: %w", verr)
-		}
-		v := int32(replyToMsgID) //nolint:gosec // G115: local_id fits int32 wire space
-		replyTo = &v
-	}
-
 	if err = requireChannelStateCapacity(channelID, channelState.Pts, channelState.NextLocalID, int64(n), int64(n)); err != nil {
 		return ChannelAlbumResult{}, err
 	}
@@ -898,9 +932,11 @@ func (s *Store) PostChannelAlbumAs(
 		localIDs[i], pts[i] = firstLocal+int64(i), firstPts+int64(i)
 		texts[i], entities[i], fileIDs[i] = item.Text, entityPayloads[i], item.FileID
 	}
+	quoteText, quoteEntities, quoteOffset := quote.columns()
 	if err = qtx.InsertChannelAlbumMessages(ctx, db.InsertChannelAlbumMessagesParams{
 		ChannelID: channelID, LocalIds: localIDs, FromID: fromID, Texts: texts, RandomIds: randomIDs,
 		FileIds: fileIDs, ReplyToMsgID: replyTo, GroupedID: a.GroupedID, PostAuthor: postAuthor, Entities: entities,
+		QuoteText: quoteText, QuoteEntities: quoteEntities, QuoteOffset: quoteOffset,
 	}); err != nil {
 		return ChannelAlbumResult{}, fmt.Errorf("insert channel album: %w", err)
 	}

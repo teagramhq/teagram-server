@@ -156,7 +156,7 @@ func (q *Queries) BumpStateBy(ctx context.Context, arg BumpStateByParams) (BumpS
 const channelMessagesByRandomIDs = `-- name: ChannelMessagesByRandomIDs :many
 SELECT channel_id, local_id, from_id, date, message, edit_date, deleted,
        random_id, grouped_id, file_id, sticker_document_id, reply_to_msg_id,
-       action_type, ttl_period, post_author, entities
+       action_type, ttl_period, post_author, entities, quote_text, quote_entities, quote_offset
 FROM channel_messages
 WHERE channel_id = CAST(?1 AS INTEGER)
   AND random_id IN (SELECT value FROM json_each(CAST(?2 AS TEXT)))
@@ -190,6 +190,9 @@ type ChannelMessagesByRandomIDsRow struct {
 	TtlPeriod         int32
 	PostAuthor        *string
 	Entities          []byte
+	QuoteText         *string
+	QuoteEntities     []byte
+	QuoteOffset       *int32
 }
 
 // ChannelMessagesByRandomIDs returns the posts carrying any of the presented
@@ -220,6 +223,9 @@ func (q *Queries) ChannelMessagesByRandomIDs(ctx context.Context, arg ChannelMes
 			&i.TtlPeriod,
 			&i.PostAuthor,
 			&i.Entities,
+			&i.QuoteText,
+			&i.QuoteEntities,
+			&i.QuoteOffset,
 		); err != nil {
 			return nil, err
 		}
@@ -455,10 +461,15 @@ WITH args AS MATERIALIZED (
            ?11 AS file_ids,
            ?12 AS grouped_id,
            ?13 AS entities,
+           ?14 AS reply_to_msg_ids,
+           ?15 AS quote_texts,
+           ?16 AS quote_entities,
+           ?17 AS quote_offsets,
            sqlite_now_unix_micros() AS date
 )
 INSERT INTO messages (owner_id, local_id, peer_type, peer_id, from_id, message, out, random_id, peer_local_id, date,
-                      fanout_id, file_id, grouped_id, entities)
+                      fanout_id, file_id, grouped_id, entities, reply_to_msg_id, reply_to_trusted,
+                      quote_text, quote_entities, quote_offset)
 SELECT CAST(json_extract(batch_rows.value, '$[0]') AS INTEGER),
        CAST(json_extract(batch_rows.value, '$[1]') AS INTEGER),
        args.peer_type,
@@ -472,24 +483,33 @@ SELECT CAST(json_extract(batch_rows.value, '$[0]') AS INTEGER),
        CAST(json_extract(batch_rows.value, '$[7]') AS INTEGER),
        CAST(json_extract(batch_rows.value, '$[8]') AS INTEGER),
        args.grouped_id,
-       NULLIF(json_extract(batch_rows.value, '$[9]'), '')
+       NULLIF(json_extract(batch_rows.value, '$[9]'), ''),
+       NULLIF(CAST(json_extract(batch_rows.value, '$[10]') AS INTEGER), 0),
+       CAST(json_extract(batch_rows.value, '$[10]') AS INTEGER) <> 0,
+       NULLIF(json_extract(batch_rows.value, '$[11]'), ''),
+       NULLIF(json_extract(batch_rows.value, '$[12]'), ''),
+       NULLIF(CAST(json_extract(batch_rows.value, '$[13]') AS INTEGER), -1)
 FROM args, json_each(args.rows) AS batch_rows;
 `
 
 type InsertAlbumMessagesParams struct {
-	OwnerIds     []int64
-	LocalIds     []int64
-	PeerType     int16
-	PeerIds      []int64
-	FromID       int64
-	Texts        []string
-	Outs         []bool
-	RandomIds    []int64
-	PeerLocalIds []int64
-	FanoutIds    []int64
-	FileIds      []int64
-	GroupedID    int64
-	Entities     []string
+	OwnerIds      []int64
+	LocalIds      []int64
+	PeerType      int16
+	PeerIds       []int64
+	FromID        int64
+	Texts         []string
+	Outs          []bool
+	RandomIds     []int64
+	PeerLocalIds  []int64
+	FanoutIds     []int64
+	FileIds       []int64
+	GroupedID     int64
+	Entities      []string
+	ReplyToMsgIds []int32
+	QuoteTexts    []string
+	QuoteEntities []string
+	QuoteOffsets  []int32
 }
 
 // InsertAlbumMessages writes every owner copy of every album item in one
@@ -508,6 +528,10 @@ func (q *Queries) InsertAlbumMessages(ctx context.Context, arg InsertAlbumMessag
 		MessageWriteArrayLength{Name: "PeerLocalIds", Length: len(arg.PeerLocalIds)},
 		MessageWriteArrayLength{Name: "FanoutIds", Length: len(arg.FanoutIds)},
 		MessageWriteArrayLength{Name: "FileIds", Length: len(arg.FileIds)},
+		MessageWriteArrayLength{Name: "ReplyToMsgIds", Length: len(arg.ReplyToMsgIds)},
+		MessageWriteArrayLength{Name: "QuoteTexts", Length: len(arg.QuoteTexts)},
+		MessageWriteArrayLength{Name: "QuoteEntities", Length: len(arg.QuoteEntities)},
+		MessageWriteArrayLength{Name: "QuoteOffsets", Length: len(arg.QuoteOffsets)},
 	); err != nil {
 		return err
 	}
@@ -515,6 +539,12 @@ func (q *Queries) InsertAlbumMessages(ctx context.Context, arg InsertAlbumMessag
 		return err
 	}
 	if err := sqliteGeneratedValidateEntities(arg.Entities); err != nil {
+		return err
+	}
+	if err := sqliteGeneratedValidateTextValues("QuoteTexts", arg.QuoteTexts); err != nil {
+		return err
+	}
+	if err := sqliteGeneratedValidateEntities(arg.QuoteEntities); err != nil {
 		return err
 	}
 	rows := make([][]any, len(arg.OwnerIds))
@@ -530,7 +560,12 @@ func (q *Queries) InsertAlbumMessages(ctx context.Context, arg InsertAlbumMessag
 		if err != nil {
 			return err
 		}
+		replyValues, err := sqliteGeneratedArrayValues(i, arg.ReplyToMsgIds, arg.QuoteTexts, arg.QuoteEntities, arg.QuoteOffsets)
+		if err != nil {
+			return err
+		}
 		arrayValues = append(arrayValues, entities)
+		arrayValues = append(arrayValues, replyValues...)
 		rows[i] = append([]any{ownerID}, arrayValues...)
 	}
 	encodedRows, err := encodeSQLiteGeneratedRows(rows)
@@ -539,6 +574,7 @@ func (q *Queries) InsertAlbumMessages(ctx context.Context, arg InsertAlbumMessag
 	}
 	_, err = q.db.ExecContext(ctx, insertAlbumMessages,
 		encodedRows, nil, arg.PeerType, nil, arg.FromID, nil, nil, nil, nil, nil, nil, arg.GroupedID, nil,
+		nil, nil, nil, nil,
 	)
 	return err
 }
@@ -555,10 +591,14 @@ WITH args AS MATERIALIZED (
            ?8 AS grouped_id,
            ?9 AS post_author,
            ?10 AS entities,
+           ?11 AS quote_text,
+           ?12 AS quote_entities,
+           ?13 AS quote_offset,
            sqlite_now_unix_micros() AS date
 )
 INSERT INTO channel_messages (
-    channel_id, local_id, from_id, message, date, random_id, file_id, reply_to_msg_id, grouped_id, post_author, entities
+    channel_id, local_id, from_id, message, date, random_id, file_id, reply_to_msg_id, grouped_id, post_author, entities,
+    quote_text, quote_entities, quote_offset
 )
 SELECT args.channel_id,
        CAST(json_extract(batch_rows.value, '$[0]') AS INTEGER),
@@ -570,21 +610,27 @@ SELECT args.channel_id,
        args.reply_to_msg_id,
        args.grouped_id,
        args.post_author,
-       NULLIF(json_extract(batch_rows.value, '$[4]'), '')
+       NULLIF(json_extract(batch_rows.value, '$[4]'), ''),
+       args.quote_text,
+       NULLIF(args.quote_entities, ''),
+       args.quote_offset
 FROM args, json_each(args.rows) AS batch_rows;
 `
 
 type InsertChannelAlbumMessagesParams struct {
-	ChannelID    int64
-	LocalIds     []int64
-	FromID       int64
-	Texts        []string
-	RandomIds    []int64
-	FileIds      []int64
-	ReplyToMsgID *int32
-	GroupedID    int64
-	PostAuthor   *string
-	Entities     []string
+	ChannelID     int64
+	LocalIds      []int64
+	FromID        int64
+	Texts         []string
+	RandomIds     []int64
+	FileIds       []int64
+	ReplyToMsgID  *int32
+	GroupedID     int64
+	PostAuthor    *string
+	Entities      []string
+	QuoteText     *string
+	QuoteEntities string
+	QuoteOffset   *int32
 }
 
 // InsertChannelAlbumMessages writes every post of one channel album.
@@ -613,6 +659,14 @@ func (q *Queries) InsertChannelAlbumMessages(ctx context.Context, arg InsertChan
 			return err
 		}
 	}
+	if arg.QuoteText != nil {
+		if err := sqliteGeneratedValidateTextValues("QuoteText", []string{*arg.QuoteText}); err != nil {
+			return err
+		}
+	}
+	if err := sqliteGeneratedValidateEntities([]string{arg.QuoteEntities}); err != nil {
+		return err
+	}
 	rows := make([][]any, len(arg.LocalIds))
 	for i, localID := range arg.LocalIds {
 		arrayValues, err := sqliteGeneratedArrayValues(i, arg.Texts, arg.RandomIds)
@@ -636,6 +690,7 @@ func (q *Queries) InsertChannelAlbumMessages(ctx context.Context, arg InsertChan
 	}
 	_, err = q.db.ExecContext(ctx, insertChannelAlbumMessages,
 		arg.ChannelID, encodedRows, arg.FromID, nil, nil, nil, arg.ReplyToMsgID, arg.GroupedID, arg.PostAuthor, nil,
+		arg.QuoteText, arg.QuoteEntities, arg.QuoteOffset,
 	)
 	return err
 }
@@ -836,6 +891,9 @@ func (q *Queries) MessagesByRandomIDs(ctx context.Context, arg MessagesByRandomI
 			&i.ExpiresAt,
 			&i.Entities,
 			&i.StickerDocumentID,
+			&i.QuoteText,
+			&i.QuoteEntities,
+			&i.QuoteOffset,
 		); err != nil {
 			return nil, err
 		}

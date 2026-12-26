@@ -192,7 +192,7 @@ func TestChannelPhotoRetryRequiresPersistedPhotoKind(t *testing.T) {
 		Question: []byte("Which option?"),
 		Answers:  []store.PollAnswer{{Option: []byte("a"), Text: []byte("A")}, {Option: []byte("b"), Text: []byte("B")}},
 	}
-	if _, _, _, _, err = s.PostChannelPollAs(ctx, channel.ID, creator.ID, 33013, "poll", draft); err != nil {
+	if _, _, _, _, err = s.PostChannelPollAs(ctx, channel.ID, creator.ID, 33013, "poll", draft, 0, store.QuoteRequest{}); err != nil {
 		t.Fatalf("post poll: %v", err)
 	}
 	if _, _, _, err = s.ChannelPhotoRetryAs(ctx, channel.ID, creator.ID, 33013); !errors.Is(err, store.ErrMediaInvalid) {

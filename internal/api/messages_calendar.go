@@ -67,7 +67,7 @@ func (h *handlers) handleGetSearchResultsCalendar(r *mtproto.Request) (bin.Encod
 	} else {
 		tlMsgs = make([]tg.MessageClass, len(msgs))
 		for i, message := range msgs {
-			tlMsgs[i] = h.messageToTL(message, nil, files, nil, nil, h.dcID)
+			tlMsgs[i] = h.messageToTL(message, nil, files, nil, h.dcID)
 		}
 		users, err = h.twoUsers(r.Ctx, r.UserID, peerID)
 		if err != nil {

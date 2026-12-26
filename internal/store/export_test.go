@@ -1294,3 +1294,37 @@ func RecordNotificationsForTest(s *Store) func() []Notification {
 	s.notifier = n
 	return func() []Notification { return n.sent }
 }
+
+// stickerLockQuerier counts the queries the sticker document lock issues.
+type stickerLockQuerier struct {
+	Querier
+
+	queries *int
+}
+
+func (q stickerLockQuerier) UserStickerDocumentSetIDs(ctx context.Context, ids []int64) ([]db.UserStickerDocumentSetIDsRow, error) {
+	*q.queries++
+	return q.Querier.UserStickerDocumentSetIDs(ctx, ids)
+}
+
+func (q stickerLockQuerier) LockLiveUserStickerSet(ctx context.Context, id int64) (int64, error) {
+	*q.queries++
+	return q.Querier.LockLiveUserStickerSet(ctx, id)
+}
+
+func (q stickerLockQuerier) LockLiveUserStickerSetReportTargets(ctx context.Context, ids []int64) ([]int64, error) {
+	*q.queries++
+	return q.Querier.LockLiveUserStickerSetReportTargets(ctx, ids)
+}
+
+// LockUserStickerDocumentsForTest locks the documents in a transaction of its
+// own, returning how many are live and how many queries that took.
+func LockUserStickerDocumentsForTest(ctx context.Context, s *Store, documentIDs []int64) (live, queries int, err error) {
+	tx, err := s.begin(ctx)
+	if err != nil {
+		return 0, 0, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }() //nolint:errcheck // read-only transaction
+	found, err := lockUserStickerDocuments(ctx, stickerLockQuerier{s.queriesForTx(tx), &queries}, nil, documentIDs)
+	return len(found), queries, err
+}

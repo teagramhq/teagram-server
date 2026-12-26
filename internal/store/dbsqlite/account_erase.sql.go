@@ -214,7 +214,8 @@ func (q *Queries) RevokeHandleRegistrationInvites(ctx context.Context, handle st
 const scrubMessagesForOwner = `-- name: ScrubMessagesForOwner :exec
 UPDATE messages
 SET deleted = true, message = '', entities = NULL, fwd_post_author = NULL,
-    file_id = 0, sticker_document_id = NULL
+    file_id = 0, sticker_document_id = NULL,
+    quote_text = NULL, quote_entities = NULL, quote_offset = NULL
 WHERE owner_id = CAST(?1 AS INTEGER);
 
 `
