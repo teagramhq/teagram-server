@@ -1073,35 +1073,45 @@ func (h *handlers) handleGetChannelDifference(r *mtproto.Request) (bin.Encoder, 
 // channelDifference answers updates.getChannelDifference for a member or, with
 // no participant row, for a reader of a public channel.
 func (h *handlers) channelDifference(r *mtproto.Request, channelID int64, req *tg.UpdatesGetChannelDifferenceRequest) (bin.Encoder, error) {
-	members, currentPts, err := h.store.ChannelDeliverySnapshotForUsers(r.Ctx, channelID, []int64{r.UserID})
-	if err != nil {
-		h.log.Error("channel difference snapshot", "channel_id", channelID, "user_id", r.UserID, "err", err)
-		return nil, errInternal
-	}
-	if len(members) == 0 {
-		return h.publicChannelDifference(r, channelID, req)
-	}
-	if len(members) != 1 || members[0].UserID != r.UserID || members[0].Banned(time.Now()) {
-		return nil, errPeerIDInvalid
-	}
-	member := members[0]
-	if h.channelDifferenceAfterSnapshotHook != nil {
-		h.channelDifferenceAfterSnapshotHook()
-	}
+	// Clamp req.Limit into [1, maxDiffEvents].
+	limit := max(1, min(req.Limit, maxDiffEvents))
 
+	// The membership, the pts, the events and their posts come from one
+	// snapshot, so nothing written after access ends reaches this reply.
+	//
 	// A client that previewed the channel keeps that history and its pts when it
 	// joins, so a member with no history floor continues from the pts it sends,
 	// even one below join_pts. Without a pts, or with a floor, the difference
 	// starts at join_pts at the earliest (G5 cost control). This is NOT a
 	// confidentiality control: getHistory serves the full history to such a
 	// member, and the floor filters events whatever the starting pts.
-	fromPts := req.Pts
-	if req.Pts <= 0 || member.AvailableMinID > 0 {
-		fromPts = max(req.Pts, member.JoinPts)
+	var fromPts int
+	// One instant for the read and the refusal: a ban expiring between two
+	// would move the reader's pts past events that were never read.
+	now := time.Now()
+	read, err := h.store.ReadChannelUpdates(r.Ctx, channelID, []int64{r.UserID}, now,
+		func(members []store.ChannelMember, _ int) (int, int) {
+			fromPts = req.Pts
+			if req.Pts <= 0 || members[0].AvailableMinID > 0 {
+				fromPts = max(req.Pts, members[0].JoinPts)
+			}
+			return fromPts, limit + 1
+		})
+	if err != nil {
+		h.log.Error("channel difference snapshot", "channel_id", channelID, "user_id", r.UserID, "err", err)
+		return nil, errInternal
 	}
-
-	// Clamp req.Limit into [1, maxDiffEvents].
-	limit := max(1, min(req.Limit, maxDiffEvents))
+	members, currentPts := read.Members, read.Pts
+	if len(members) == 0 {
+		return h.publicChannelDifference(r, channelID, req)
+	}
+	if len(members) != 1 || members[0].UserID != r.UserID || members[0].Banned(now) {
+		return nil, errPeerIDInvalid
+	}
+	member := members[0]
+	if h.channelDifferenceAfterSnapshotHook != nil {
+		h.channelDifferenceAfterSnapshotHook()
+	}
 
 	// Client pts above server's current pts: clamp to empty (same as
 	// handleGetDifference for the per-account stream).
@@ -1116,7 +1126,7 @@ func (h *handlers) channelDifference(r *mtproto.Request, channelID int64, req *t
 		h.log.Error("load channel kind for difference", "channel_id", channelID, "err", err)
 		return nil, errInternal
 	}
-	b, err := h.buildChannelUpdates(r.Ctx, channelID, r.UserID, fromPts, limit, currentPts, broadcast, member.AvailableMinID)
+	b, err := h.buildChannelUpdates(r.Ctx, channelID, r.UserID, read.Log, limit, currentPts, broadcast, member.AvailableMinID)
 	if err != nil {
 		h.log.Error("channel difference build", "channel_id", channelID, "err", err)
 		return nil, errInternal

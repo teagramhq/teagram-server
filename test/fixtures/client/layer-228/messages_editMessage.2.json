@@ -1,0 +1,22 @@
+{
+  "layer": 228,
+  "client": "Teagram Desktop 7.0.9",
+  "source": "source-derived/messages_editMessage.2.txt",
+  "method": "messages.editMessage",
+  "request": {
+    "type": "messages.editMessage",
+    "flags": 2050,
+    "fields": {
+      "no_webpage": true,
+      "peer": {
+        "type": "inputPeerChannel",
+        "fields": {
+          "channel_id": "<N>",
+          "access_hash": "REDACTED"
+        }
+      },
+      "id": "<N>",
+      "message": "Hello, followers!"
+    }
+  }
+}

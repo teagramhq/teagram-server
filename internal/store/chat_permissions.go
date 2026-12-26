@@ -67,6 +67,22 @@ func checkMessageRestriction(rights []string, exempt, media bool, mediaRights []
 	return nil
 }
 
+// storedMediaRights names the subtype rights of the media a stored message
+// carries, nil for a text message. A zero fileID means no file.
+func storedMediaRights(ctx context.Context, qtx Querier, fileID int64, stickerDocumentID *int64) ([]string, error) {
+	switch {
+	case stickerDocumentID != nil:
+		return []string{"send_stickers"}, nil
+	case fileID != 0:
+		media, err := qtx.FileMediaRightsForPost(ctx, fileID)
+		if err != nil {
+			return nil, fmt.Errorf("load file %d media rights: %w", fileID, err)
+		}
+		return media.SubtypeRights, nil
+	}
+	return nil, nil
+}
+
 // checkChatEditRestriction applies a basic chat's default restrictions to an
 // edit of msg as to a send of it: the text right for a text, the right of the
 // stored media for a caption. The creator is exempt.
@@ -81,16 +97,9 @@ func checkChatEditRestriction(ctx context.Context, qtx Querier, msg db.Message) 
 	if msg.OwnerID == chat.CreatorID || len(chat.DefaultBannedRights) == 0 {
 		return nil
 	}
-	var mediaRights []string
-	switch {
-	case msg.StickerDocumentID != nil:
-		mediaRights = []string{"send_stickers"}
-	case msg.FileID != 0:
-		media, err := qtx.FileMediaRightsForPost(ctx, msg.FileID)
-		if err != nil {
-			return fmt.Errorf("load file %d media rights: %w", msg.FileID, err)
-		}
-		mediaRights = media.SubtypeRights
+	mediaRights, err := storedMediaRights(ctx, qtx, msg.FileID, msg.StickerDocumentID)
+	if err != nil {
+		return err
 	}
 	isMedia := msg.FileID != 0 || msg.StickerDocumentID != nil
 	return checkDefaultMessageRestriction(chat.DefaultBannedRights, false, isMedia, mediaRights)

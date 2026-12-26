@@ -535,6 +535,7 @@ func TestSmokeClientRequestFixturesHaveRecordedShapes(t *testing.T) {
 		"messages_editChatAbout.1",
 		"messages_editChatAbout.2",
 		"messages_editMessage.1",
+		"messages_editMessage.2",
 		"messages_exportChatInvite.1",
 		"messages_getFullChat.1",
 		"messages_getHistory.1",
@@ -1786,6 +1787,20 @@ func testSmokeClientRequestFixtures(t *testing.T) {
 	}
 	if directRecipientMessageID == 0 {
 		t.Fatal("layer-233 reply target was not delivered to its recipient")
+	}
+	channelEdit := &tg.MessagesEditMessageRequest{Peer: peerChannel(creator.id, channelID), ID: channelMessageID}
+	channelEdit.SetNoWebpage(true)
+	channelEdit.SetMessage("Hello, followers!")
+	var channelEditResult tg.UpdatesClass
+	if err := fixtureClientCall(t, creator, "messages_editMessage.2", func(ctx context.Context, api *tg.Client) error {
+		var err error
+		channelEditResult, err = api.MessagesEditMessage(ctx, channelEdit)
+		return err
+	}); err != nil {
+		t.Fatalf("replay channel edit fixture: %v", err)
+	}
+	if edited := editedChannelPost(t, channelEditResult); edited.ID != channelMessageID || edited.Message != "Hello, followers!" || edited.EditDate == 0 {
+		t.Fatalf("channel edit fixture post = %+v, want the edited post %d", edited, channelMessageID)
 	}
 	replyRequest := &tg.MessagesSendMessageRequest{
 		Peer:     peerUser(creator.id, member.id),

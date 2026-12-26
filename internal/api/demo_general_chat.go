@@ -99,16 +99,46 @@ func (h *handlers) demoGeneralChatRateLimitCharges(
 	if r.Tailnet() {
 		return nil
 	}
-	charges := []store.RateLimitCharge{
+	return append([]store.RateLimitCharge{
 		{Surface: demoGeneralChatHourSurface, Config: h.demoGeneralChatPolicy.perHour, Cost: cost},
 		{Surface: demoGeneralChatMinuteSurface, Config: h.demoGeneralChatPolicy.perMinute, Cost: cost},
+	}, h.demoGeneralChatDuplicateCharges(r, texts, mediaIdentities)...)
+}
+
+// demoGeneralChatDuplicateCharges is the repeat check alone, which an edit
+// takes without the allowances for new messages.
+func (h *handlers) demoGeneralChatDuplicateCharges(
+	r *mtproto.Request, texts, mediaIdentities []string,
+) []store.RateLimitCharge {
+	if r.Tailnet() {
+		return nil
 	}
+	var charges []store.RateLimitCharge
 	for _, surface := range demoGeneralChatDuplicateSurfaces(texts, mediaIdentities) {
 		charges = append(charges, store.RateLimitCharge{
 			Surface: surface, Config: h.demoGeneralChatPolicy.duplicateLimit, Cost: 1,
 		})
 	}
 	return charges
+}
+
+// channelEditLimits bounds an edit's new text. In demo General it is held to
+// what a send there may carry, and may not repeat the account's recent text.
+func (h *handlers) channelEditLimits(r *mtproto.Request, channelID int64, text string) (store.ChannelEditLimits, error) {
+	limits := store.ChannelEditLimits{Text: messageLengthMax, Caption: captionLengthMax}
+	if !h.demoGeneralChatEnabled {
+		return limits, nil
+	}
+	isGeneral, err := h.isDemoGeneralChat(r.Ctx, channelID)
+	if err != nil {
+		h.log.Error("resolve demo General chat for edit policy", "channel_id", channelID, "err", err)
+		return store.ChannelEditLimits{}, errInternal
+	}
+	if isGeneral {
+		limits.Text, limits.Caption = demoGeneralChatMessageMax, demoGeneralChatMessageMax
+		limits.NewText = h.demoGeneralChatDuplicateCharges(r, []string{text}, nil)
+	}
+	return limits, nil
 }
 
 func (h *handlers) preflightDemoGeneralChatRateLimits(

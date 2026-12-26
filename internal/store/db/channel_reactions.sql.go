@@ -205,6 +205,48 @@ func (q *Queries) ChannelOwnReactionsByMessageIDs(ctx context.Context, arg Chann
 	return items, nil
 }
 
+const channelReactionChoicesByReactors = `-- name: ChannelReactionChoicesByReactors :many
+SELECT reactor_id, local_id, reaction
+FROM channel_message_reactions
+WHERE channel_id = $1::bigint
+  AND reactor_id = ANY($2::bigint[])
+  AND local_id = ANY($3::bigint[])
+`
+
+type ChannelReactionChoicesByReactorsParams struct {
+	ChannelID  int64
+	ReactorIds []int64
+	LocalIds   []int64
+}
+
+type ChannelReactionChoicesByReactorsRow struct {
+	ReactorID int64
+	LocalID   int64
+	Reaction  string
+}
+
+// ChannelReactionChoicesByReactors marks which of the counted reactions each of
+// several viewers chose, so one delivery reads them for all its viewers.
+func (q *Queries) ChannelReactionChoicesByReactors(ctx context.Context, arg ChannelReactionChoicesByReactorsParams) ([]ChannelReactionChoicesByReactorsRow, error) {
+	rows, err := q.db.Query(ctx, channelReactionChoicesByReactors, arg.ChannelID, arg.ReactorIds, arg.LocalIds)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ChannelReactionChoicesByReactorsRow
+	for rows.Next() {
+		var i ChannelReactionChoicesByReactorsRow
+		if err := rows.Scan(&i.ReactorID, &i.LocalID, &i.Reaction); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const channelReactionCountsByMessageIDs = `-- name: ChannelReactionCountsByMessageIDs :many
 SELECT reaction.channel_id, reaction.local_id, reaction.reaction,
        count(*)::bigint AS reaction_count

@@ -1339,6 +1339,74 @@ func (q *Queries) ChannelMessageByRandomID(ctx context.Context, arg ChannelMessa
 	return i, err
 }
 
+const channelMessageForEdit = `-- name: ChannelMessageForEdit :one
+SELECT channel_id, local_id, from_id, date, message, edit_date, deleted,
+       random_id, grouped_id, file_id, sticker_document_id, reply_to_msg_id,
+       action_type, ttl_period, post_author, entities, quote_text, quote_entities, quote_offset
+FROM channel_messages
+WHERE channel_id = ?1 AND local_id = ?2
+  AND (expires_at IS NULL OR expires_at > sqlite_now_unix_micros());
+
+
+
+`
+
+type ChannelMessageForEditParams struct {
+	ChannelID int64
+	LocalID   int64
+}
+
+type ChannelMessageForEditRow struct {
+	ChannelID         int64
+	LocalID           int64
+	FromID            int64
+	Date              pgtype.Timestamptz
+	Message           string
+	EditDate          pgtype.Timestamptz
+	Deleted           bool
+	RandomID          int64
+	GroupedID         *int64
+	FileID            *int64
+	StickerDocumentID *int64
+	ReplyToMsgID      *int32
+	ActionType        int16
+	TtlPeriod         int32
+	PostAuthor        *string
+	Entities          []byte
+	QuoteText         *string
+	QuoteEntities     []byte
+	QuoteOffset       *int32
+}
+
+// ChannelMessageForEdit locks the post an edit rewrites. Callers first hold
+// channel_state and the caller participant SHARE lock.
+func (q *Queries) ChannelMessageForEdit(ctx context.Context, arg ChannelMessageForEditParams) (ChannelMessageForEditRow, error) {
+	row := q.db.QueryRowContext(ctx, channelMessageForEdit, arg.ChannelID, arg.LocalID)
+	var i ChannelMessageForEditRow
+	err := row.Scan(
+		&i.ChannelID,
+		&i.LocalID,
+		&i.FromID,
+		&i.Date,
+		&i.Message,
+		&i.EditDate,
+		&i.Deleted,
+		&i.RandomID,
+		&i.GroupedID,
+		&i.FileID,
+		&i.StickerDocumentID,
+		&i.ReplyToMsgID,
+		&i.ActionType,
+		&i.TtlPeriod,
+		&i.PostAuthor,
+		&i.Entities,
+		&i.QuoteText,
+		&i.QuoteEntities,
+		&i.QuoteOffset,
+	)
+	return i, err
+}
+
 const channelMessageRandomIDExpired = `-- name: ChannelMessageRandomIDExpired :one
 SELECT EXISTS (
     SELECT 1 FROM channel_messages
@@ -3258,6 +3326,8 @@ const setChannelMessageEditDate = `-- name: SetChannelMessageEditDate :execrows
 UPDATE channel_messages SET edit_date = sqlite_now_unix_micros()
 WHERE channel_id = ?1 AND local_id = ?2 AND deleted = false;
 
+
+
 `
 
 type SetChannelMessageEditDateParams struct {
@@ -3296,4 +3366,82 @@ func (q *Queries) TombstoneChannelMessage(ctx context.Context, arg TombstoneChan
 		return 0, err
 	}
 	return result.RowsAffected()
+}
+
+const updateChannelMessageText = `-- name: UpdateChannelMessageText :one
+UPDATE channel_messages
+SET message = ?1,
+    entities = CAST(NULLIF(CAST(?2 AS TEXT), '') AS TEXT),
+    edit_date = sqlite_now_unix_micros()
+WHERE channel_id = CAST(?3 AS INTEGER)
+  AND local_id = CAST(?4 AS INTEGER)
+  AND deleted = false
+  AND (expires_at IS NULL OR expires_at > sqlite_now_unix_micros())
+RETURNING channel_id, local_id, from_id, date, message, edit_date, deleted,
+          random_id, grouped_id, file_id, sticker_document_id, reply_to_msg_id,
+          action_type, ttl_period, post_author, entities, quote_text, quote_entities, quote_offset;
+
+`
+
+type UpdateChannelMessageTextParams struct {
+	Message   string
+	Entities  string
+	ChannelID int64
+	LocalID   int64
+}
+
+type UpdateChannelMessageTextRow struct {
+	ChannelID         int64
+	LocalID           int64
+	FromID            int64
+	Date              pgtype.Timestamptz
+	Message           string
+	EditDate          pgtype.Timestamptz
+	Deleted           bool
+	RandomID          int64
+	GroupedID         *int64
+	FileID            *int64
+	StickerDocumentID *int64
+	ReplyToMsgID      *int32
+	ActionType        int16
+	TtlPeriod         int32
+	PostAuthor        *string
+	Entities          []byte
+	QuoteText         *string
+	QuoteEntities     []byte
+	QuoteOffset       *int32
+}
+
+// UpdateChannelMessageText replaces a live post's text and formatting and
+// returns the row as written. The post may have expired since it was locked.
+func (q *Queries) UpdateChannelMessageText(ctx context.Context, arg UpdateChannelMessageTextParams) (UpdateChannelMessageTextRow, error) {
+	row := q.WriteQueryRowContext(ctx, updateChannelMessageText,
+		arg.Message,
+		arg.Entities,
+		arg.ChannelID,
+		arg.LocalID,
+	)
+	var i UpdateChannelMessageTextRow
+	err := row.Scan(
+		&i.ChannelID,
+		&i.LocalID,
+		&i.FromID,
+		&i.Date,
+		&i.Message,
+		&i.EditDate,
+		&i.Deleted,
+		&i.RandomID,
+		&i.GroupedID,
+		&i.FileID,
+		&i.StickerDocumentID,
+		&i.ReplyToMsgID,
+		&i.ActionType,
+		&i.TtlPeriod,
+		&i.PostAuthor,
+		&i.Entities,
+		&i.QuoteText,
+		&i.QuoteEntities,
+		&i.QuoteOffset,
+	)
+	return i, err
 }

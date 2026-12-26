@@ -197,7 +197,7 @@ func (h *handlers) publicChannelDifference(r *mtproto.Request, channelID int64, 
 		events = events[:limit]
 		b.more = true
 	}
-	peers, err := h.addChannelEvents(r.Ctx, &b, channelID, r.UserID, events, events, read.EventMessages, !read.Channel.Megagroup)
+	peers, err := h.addChannelEvents(r.Ctx, &b, channelID, r.UserID, events, events, read.EventMessages, read.Reactions, !read.Channel.Megagroup, false)
 	if err != nil {
 		h.log.Error("public channel difference", "channel_id", channelID, "user_id", r.UserID, "err", err)
 		return nil, errInternal

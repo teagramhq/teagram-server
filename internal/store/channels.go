@@ -551,7 +551,11 @@ func (s *Store) ChannelDeliverySnapshotForUsers(ctx context.Context, channelID i
 	if len(userIDs) == 0 {
 		return nil, 0, nil
 	}
-	rows, err := s.q.ChannelDeliverySnapshotForUsers(ctx, db.ChannelDeliverySnapshotForUsersParams{
+	return channelDeliveryMembers(ctx, s.q, channelID, userIDs)
+}
+
+func channelDeliveryMembers(ctx context.Context, q Querier, channelID int64, userIDs []int64) ([]ChannelMember, int, error) {
+	rows, err := q.ChannelDeliverySnapshotForUsers(ctx, db.ChannelDeliverySnapshotForUsersParams{
 		ChannelID: channelID,
 		UserIds:   userIDs,
 	})

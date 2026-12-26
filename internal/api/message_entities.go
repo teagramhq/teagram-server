@@ -32,7 +32,12 @@ func (h *handlers) encodeMessageEntitiesWithURLsUnchecked(viewerID int64, text s
 	return addDetectedMessageURLs(text, encoded)
 }
 
+// addDetectedMessageURLs completes a message's formatting. It refuses first
+// what the store would not take, such as a link without a target.
 func addDetectedMessageURLs(text string, entities []store.PollDescriptionEntity) ([]store.PollDescriptionEntity, error) {
+	if _, err := store.EncodeMessageEntities(entities); err != nil {
+		return nil, errInputRequestInvalid
+	}
 	merged := append([]store.PollDescriptionEntity(nil), entities...)
 	if len(merged) >= store.MaxPollDescriptionEntities {
 		return merged, nil

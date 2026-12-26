@@ -1260,9 +1260,22 @@ func (h *handlers) handleEditMessageAfterReplyOnConn(c *mtproto.Conn, r *mtproto
 		return nil, nil, nil, err
 	}
 	if peerType == store.PeerTypeChannel {
+		// Scheduled and quick-reply messages number their own id spaces, so their
+		// ids must not reach the published post with the same number.
+		if editsAnotherIDSpace(&req) {
+			return nil, nil, nil, errInputRequestInvalid
+		}
+		// Rich text, a caption's placement and buttons are not stored; ignoring
+		// one would report a change that never happened.
+		_, rich := req.GetRichMessage()
+		_, markup := req.GetReplyMarkup()
+		if rich || markup || req.GetInvertMedia() {
+			return nil, nil, nil, errInputRequestInvalid
+		}
 		pollMedia, isPoll := req.Media.(*tg.InputMediaPoll)
 		if !isPoll {
-			return nil, nil, nil, errMessageIDInvalid
+			res, err := h.editChannelMessage(r, peerID, &req)
+			return res, nil, nil, err
 		}
 		if !pollMedia.Poll.Closed {
 			return nil, nil, nil, errPollInvalid

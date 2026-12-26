@@ -475,7 +475,8 @@ func chatToTL(c store.Chat, participantsCount int, selfID int64, photo tg.ChatPh
 // no longer entitled to its live metadata.
 //
 // The member view includes a username only for a public channel. Participant
-// counts and admin rights are rendered by their dedicated RPCs.
+// counts are rendered by their dedicated RPCs, as are admin rights, except that
+// a broadcast's admin is told here that they may edit posts.
 // store.Channel.Version has no wire counterpart either: unlike tg.Chat, the
 // current tg.Channel schema carries no version field.
 //
@@ -515,6 +516,11 @@ func (h *handlers) channelToTL(c store.Channel, m store.ChannelMember, member bo
 		ch.Username = *c.Username
 	}
 	ch.SetSignatures(c.Signatures)
+	// A broadcast's admins may edit any post, and a client offers that only to
+	// an admin told so. In a supergroup only the author edits.
+	if !c.Megagroup && m.Role == channelRoleAdmin {
+		ch.SetAdminRights(tg.ChatAdminRights{EditMessages: true})
+	}
 	if c.Megagroup {
 		ch.SetDefaultBannedRights(chatDefaultBannedRightsToTL(c.DefaultBannedRights))
 	}
@@ -1340,21 +1346,19 @@ type channelBatch struct {
 	more       bool
 }
 
-// buildChannelUpdates hydrates channelID's events after fromPts into wire
-// updates plus the referenced users and channels. It is the single delivery
-// path for updates.getChannelDifference; the live push (MAIN-96) must call
-// this same function, never a second serialisation path. Limit is clamped into
+// buildChannelUpdates hydrates one read of channelID's log into wire updates
+// plus the referenced users and channels. It is the single delivery path for
+// updates.getChannelDifference, the live push (MAIN-96) and an edit's reply,
+// which must never have a second serialisation path. Limit is clamped into
 // [1, maxDiffEvents] before this is called.
 //
-// State is read first, then events are bounded to (fromPts, currentPts], so the
-// advertised pts never runs past an event omitted from the response. This is
-// the same ordering buildUpdates uses for the per-account stream.
-func (h *handlers) buildChannelUpdates(ctx context.Context, channelID, viewerID int64, fromPts, limit, currentPts int, broadcast bool, availableMinID int64) (channelBatch, error) {
-	// Fetch one past the cap to detect truncation.
-	events, err := h.store.ChannelEventsWindow(ctx, channelID, fromPts, currentPts, limit+1)
-	if err != nil {
-		return channelBatch{}, err
-	}
+// The log holds its posts and reactions as of its events, so nothing written
+// after the read reaches the viewer it was read for. Its events end at
+// currentPts, so the advertised pts never runs past an event omitted from the
+// response.
+func (h *handlers) buildChannelUpdates(ctx context.Context, channelID, viewerID int64, log store.ChannelLog, limit, currentPts int, broadcast bool, availableMinID int64) (channelBatch, error) {
+	// A log read for one more than the limit detects truncation.
+	events := log.Events
 	b := channelBatch{currentPts: currentPts}
 	if len(events) > limit {
 		events = events[:limit]
@@ -1368,30 +1372,22 @@ func (h *handlers) buildChannelUpdates(ctx context.Context, channelID, viewerID 
 		visibleEvents = append(visibleEvents, ev)
 	}
 
-	// Collect local ids for batched message load.
-	localIDs := make([]int64, 0, len(visibleEvents))
+	// The viewer's own copy of the posts: poll views differ between viewers.
+	msgs := make(map[int64]store.ChannelMessage, len(visibleEvents))
 	for _, ev := range visibleEvents {
-		if ev.Type == store.EventNewMessage || ev.Type == store.EventEdit {
-			localIDs = append(localIDs, ev.LocalID)
+		if message, ok := log.Messages[ev.LocalID]; ok {
+			msgs[ev.LocalID] = message
 		}
 	}
-	msgs, err := h.store.ChannelMessages(ctx, channelID, localIDs)
-	if err != nil {
-		return channelBatch{}, err
-	}
-
-	chMsgs := make([]store.ChannelMessage, 0, len(msgs))
-	for _, m := range msgs {
-		chMsgs = append(chMsgs, m)
-	}
-	if err = h.attachChannelPollViews(ctx, viewerID, channelID, chMsgs); err != nil {
+	chMsgs := slices.Collect(maps.Values(msgs))
+	if err := h.attachChannelPollViews(ctx, viewerID, channelID, chMsgs); err != nil {
 		return channelBatch{}, err
 	}
 	for _, message := range chMsgs {
 		msgs[message.LocalID] = message
 	}
 
-	peers, err := h.addChannelEvents(ctx, &b, channelID, viewerID, events, visibleEvents, msgs, broadcast)
+	peers, err := h.addChannelEvents(ctx, &b, channelID, viewerID, events, visibleEvents, msgs, log.ReactionsFor(viewerID), broadcast, !broadcast)
 	if err != nil {
 		return channelBatch{}, err
 	}
@@ -1410,13 +1406,17 @@ func (h *handlers) buildChannelUpdates(ctx context.Context, channelID, viewerID 
 // serialisation of channel events for members and non-members alike. events is
 // the whole window read, msgs the posts it names with their polls attached. It
 // returns the user ids the updates reference.
+//
+// An edit update carries the post's reactions, read with the post, because
+// clients drop the ones an edited message arrives without.
 func (h *handlers) addChannelEvents(
 	ctx context.Context,
 	b *channelBatch,
 	channelID, viewerID int64,
 	events, visibleEvents []store.ChannelEvent,
 	msgs map[int64]store.ChannelMessage,
-	broadcast bool,
+	reactions map[int64][]store.ChannelReactionCount,
+	broadcast, canListReactions bool,
 ) (map[int64]bool, error) {
 	// Load files only for live messages; tombstones carry identity only.
 	chMsgs := slices.Collect(maps.Values(msgs))
@@ -1433,6 +1433,11 @@ func (h *handlers) addChannelEvents(
 		}
 		if up == nil {
 			continue
+		}
+		if edit, ok := up.(*tg.UpdateEditChannelMessage); ok {
+			if message, ok := edit.Message.(*tg.Message); ok {
+				message.SetReactions(channelReactionsToTL(reactions[ev.LocalID], canListReactions))
+			}
 		}
 		if ev.Type == store.EventNewMessage {
 			if message := msgs[ev.LocalID]; !message.Deleted && message.FromID == viewerID && message.RandomID != 0 {
