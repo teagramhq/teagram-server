@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gotd/td/bin"
 	"github.com/gotd/td/tg"
@@ -14,6 +15,7 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	"github.com/teagramhq/teagram-server/internal/api"
+	"github.com/teagramhq/teagram-server/internal/blob"
 	"github.com/teagramhq/teagram-server/internal/pgtest"
 	"github.com/teagramhq/teagram-server/internal/store"
 )
@@ -926,7 +928,7 @@ func TestForwardIntoDemoGeneralChat(t *testing.T) {
 			randomID++
 			req.RandomID = append(req.RandomID, randomID)
 		}
-		_, err := api.ForwardMessagesForTestWithDemoGeneralChat(s, userID, req)
+		_, err := api.ForwardMessagesForTestWithDemoGeneralChat(s, userID, req, nil)
 		return err
 	}
 	pts := func() int {
@@ -981,8 +983,9 @@ func TestForwardIntoDemoGeneralChat(t *testing.T) {
 	}
 }
 
-// A demotion or ban that commits while a text forward waits for the caller's
-// participant row refuses the forward.
+// A demotion or ban that commits while a forward's write transaction waits for
+// the caller's participant row refuses the forward. It drives the write itself:
+// the handler's retry lookup takes the same lock first and would hide its loss.
 func TestForwardIntoChannelSeesRightsLostWhileItRuns(t *testing.T) {
 	t.Parallel()
 	for name, mutation := range map[string]string{
@@ -997,14 +1000,21 @@ func TestForwardIntoChannelSeesRightsLostWhileItRuns(t *testing.T) {
 			s := openStoreWithApplicationName(t, dsn, applicationName)
 			c := newForwardCast(t, s, false)
 			other := mustUser(t, s, "+15555662019")
-			id := chatText(t, s, c.admin.ID, other.ID, 1, "text", 0)
-			req := c.request(c.admin.ID, api.InputPeerUser(c.admin.ID, other.ID), id)
-			before := c.pts(t)
+			sources := []store.ForwardSource{{FromID: other.ID, Date: time.Now(), Text: "text", SourceID: 1}}
+			posts := func() int {
+				t.Helper()
+				history, err := s.ChannelHistory(ctx, c.channel.ID, 0, 100)
+				if err != nil {
+					t.Fatalf("history: %v", err)
+				}
+				return len(history)
+			}
+			beforePosts, beforePts := posts(), c.pts(t)
 			blocker, blockerPID := beginForwardRaceTransaction(t, ctx, dsn, mutation, c.channel.ID, c.admin.ID)
 
 			done := make(chan error, 1)
 			go func() {
-				_, err := c.forward(c.admin.ID, req)
+				_, err := s.ForwardChannelMessages(ctx, c.channel.ID, c.admin.ID, sources, []int64{1}, store.ChannelForwardOptions{})
 				done <- err
 			}()
 			observer, err := pgx.Connect(ctx, dsn)
@@ -1020,10 +1030,120 @@ func TestForwardIntoChannelSeesRightsLostWhileItRuns(t *testing.T) {
 			if err := blocker.Commit(ctx); err != nil {
 				t.Fatalf("commit %s: %v", name, err)
 			}
-			rpcError(t, <-done, "PEER_ID_INVALID")
-			if c.pts(t) != before {
-				t.Fatalf("forward after %s stored a post", name)
+			if err := <-done; !errors.Is(err, store.ErrNotMember) {
+				t.Fatalf("forward after %s = %v, want ErrNotMember", name, err)
+			}
+			if afterPosts, afterPts := posts(), c.pts(t); afterPosts != beforePosts || afterPts != beforePts {
+				t.Fatalf("forward after %s left %d posts at pts %d, want %d at %d", name, afterPosts, afterPts, beforePosts, beforePts)
 			}
 		})
+	}
+}
+
+// A poll in a channel is linked to its post and does not travel with it, so a
+// batch that holds one is refused whole.
+func TestForwardChannelPollIntoChannelIsRefused(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	s := openStore(t)
+	c := newForwardCast(t, s, false)
+	other := mustUser(t, s, "+15555662020")
+	source, err := s.CreateChannel(ctx, other.ID, "poll source", "", false)
+	if err != nil {
+		t.Fatalf("create source: %v", err)
+	}
+	joinByInvite(t, s, source, c.admin.ID)
+	text, _, _, err := s.PostChannelMessage(ctx, source.ID, other.ID, "ahead of the poll", 1, nil, 0)
+	if err != nil {
+		t.Fatalf("post text: %v", err)
+	}
+	poll, _, pts, duplicate, err := s.PostChannelPollAs(ctx, source.ID, other.ID, 2, "caption", store.PollDraft{
+		Question: []byte("Which?"),
+		Answers:  []store.PollAnswer{{Option: []byte("a"), Text: []byte("A")}, {Option: []byte("b"), Text: []byte("B")}},
+	})
+	if err != nil || duplicate || pts == 0 {
+		t.Fatalf("post poll: pts %d, duplicate %v, %v", pts, duplicate, err)
+	}
+	before := c.pts(t)
+	from := api.InputPeerChannel(c.admin.ID, source.ID)
+	for name, ids := range map[string][]int{
+		"alone": {int(poll.LocalID)},
+		"mixed": {int(text.LocalID), int(poll.LocalID)},
+	} {
+		_, err = c.forward(c.admin.ID, c.request(c.admin.ID, from, ids...))
+		rpcError(t, err, "MESSAGE_ID_INVALID")
+		if c.pts(t) != before {
+			t.Fatalf("%s: a refused poll forward stored a post", name)
+		}
+	}
+}
+
+// A photo sent outside General is stored without a content digest. General
+// still knows its bytes, whichever upload and random_id bring them.
+func TestForwardIntoDemoGeneralChatRefusesRepeatedPhotoWithoutDigest(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	s := openStore(t)
+	blobs, err := blob.NewLocal(t.TempDir())
+	if err != nil {
+		t.Fatalf("blob store: %v", err)
+	}
+	general := createGeneralChat(t, s)
+	other := mustUser(t, s, "+15555662021")
+	member := mustUser(t, s, "+15555662022")
+	if _, _, err = s.JoinChannelByUsername(ctx, general.ID, member.ID); err != nil {
+		t.Fatalf("join General: %v", err)
+	}
+	randomID := int64(7000)
+	photo := func(content string, keepBytes bool) int {
+		t.Helper()
+		file, _, err := s.AllocateAndCompletePhotoFileWithDerivatives(ctx, other.ID, int64(len(content)), "image/jpeg", "photo.jpg", 1<<30,
+			func(store.File) (store.PhotoAssembly, error) {
+				return store.PhotoAssembly{Dimensions: store.PhotoDimensions{Width: 640, Height: 480}}, nil
+			})
+		if err != nil || len(file.ContentSHA256) != 0 {
+			t.Fatalf("store photo = digest %x, %v", file.ContentSHA256, err)
+		}
+		if keepBytes {
+			if _, err = blobs.Put(ctx, blob.Key(file.ID), strings.NewReader(content)); err != nil {
+				t.Fatalf("store photo bytes: %v", err)
+			}
+		}
+		randomID++
+		return chatText(t, s, member.ID, other.ID, randomID, "", file.ID)
+	}
+	forward := func(ids ...int) error {
+		req := &tg.MessagesForwardMessagesRequest{
+			FromPeer: api.InputPeerUser(member.ID, other.ID), ID: ids, ToPeer: api.InputPeerChannel(member.ID, general.ID),
+		}
+		for range ids {
+			randomID++
+			req.RandomID = append(req.RandomID, randomID)
+		}
+		_, err := api.ForwardMessagesForTestWithDemoGeneralChat(s, member.ID, req, blobs)
+		return err
+	}
+	refused := func(want string, ids ...int) {
+		t.Helper()
+		before, err := s.ChannelState(ctx, general.ID)
+		if err != nil {
+			t.Fatalf("General pts: %v", err)
+		}
+		rpcError(t, forward(ids...), want)
+		if after, err := s.ChannelState(ctx, general.ID); err != nil || after != before {
+			t.Fatalf("refused forward with %s moved pts %d to %d: %v", want, before, after, err)
+		}
+	}
+
+	first, again := photo("one picture", true), photo("one picture", true)
+	refused("FLOOD_WAIT_30", first, again)
+	if err = forward(first); err != nil {
+		t.Fatalf("first forward: %v", err)
+	}
+	refused("FLOOD_WAIT_30", first)
+	refused("FLOOD_WAIT_30", again)
+	refused("INTERNAL", photo("lost bytes", false))
+	if err = forward(photo("another picture", true)); err != nil {
+		t.Fatalf("another photo: %v", err)
 	}
 }

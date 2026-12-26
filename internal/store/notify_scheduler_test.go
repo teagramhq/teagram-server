@@ -187,3 +187,50 @@ func TestNotificationSchedulerCapsOneOwnersPendingWork(t *testing.T) {
 		t.Fatal("B nudge did not run")
 	}
 }
+
+// A batch's notification keeps the pts it starts after when a later post's
+// notification replaces it in the queue, so the one delivery still covers it.
+func TestNotificationSchedulerKeepsBatchStartWhenCoalescing(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	for name, c := range map[string]struct {
+		queued []context.Context
+		want   int
+	}{
+		"batch then post":  {[]context.Context{store.WithChannelPostBatch(ctx, 5), ctx}, 5},
+		"post then batch":  {[]context.Context{ctx, store.WithChannelPostBatch(ctx, 5)}, 5},
+		"batch then batch": {[]context.Context{store.WithChannelPostBatch(ctx, 5), store.WithChannelPostBatch(ctx, 9)}, 5},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			scheduler := store.NewNotificationSchedulerForTest(t.Context())
+			defer scheduler.Stop()
+			started, release := make(chan struct{}), make(chan struct{})
+			if !scheduler.Submit("post:1", ctx, true, func(context.Context) {
+				close(started)
+				<-release
+			}) {
+				t.Fatal("submit running task")
+			}
+			<-started
+			got := make(chan int, 1)
+			for _, taskCtx := range c.queued {
+				if !scheduler.Submit("post:1", taskCtx, true, func(ctx context.Context) {
+					afterPts, _ := store.ChannelPostBatchFromContext(ctx)
+					got <- afterPts
+				}) {
+					t.Fatal("submit queued task")
+				}
+			}
+			close(release)
+			select {
+			case afterPts := <-got:
+				if afterPts != c.want {
+					t.Fatalf("batch starts after pts %d, want %d", afterPts, c.want)
+				}
+			case <-time.After(time.Second):
+				t.Fatal("coalesced task did not run")
+			}
+		})
+	}
+}

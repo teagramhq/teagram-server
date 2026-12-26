@@ -2223,6 +2223,44 @@ func (q *Queries) ChannelMessagesForMember(ctx context.Context, arg ChannelMessa
 	return items, nil
 }
 
+const channelNewMessagePtsByLocalIDs = `-- name: ChannelNewMessagePtsByLocalIDs :many
+SELECT local_id, pts FROM channel_events
+WHERE channel_id = $1::bigint
+  AND local_id = ANY($2::bigint[])
+  AND type = 1
+`
+
+type ChannelNewMessagePtsByLocalIDsParams struct {
+	ChannelID int64
+	LocalIds  []int64
+}
+
+type ChannelNewMessagePtsByLocalIDsRow struct {
+	LocalID int64
+	Pts     int64
+}
+
+// ChannelNewMessagePtsByLocalIDs is NewChannelPostPts for many posts.
+func (q *Queries) ChannelNewMessagePtsByLocalIDs(ctx context.Context, arg ChannelNewMessagePtsByLocalIDsParams) ([]ChannelNewMessagePtsByLocalIDsRow, error) {
+	rows, err := q.db.Query(ctx, channelNewMessagePtsByLocalIDs, arg.ChannelID, arg.LocalIds)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ChannelNewMessagePtsByLocalIDsRow
+	for rows.Next() {
+		var i ChannelNewMessagePtsByLocalIDsRow
+		if err := rows.Scan(&i.LocalID, &i.Pts); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const channelPostExistsActive = `-- name: ChannelPostExistsActive :one
 SELECT cm.local_id
 FROM channel_messages cm
@@ -3068,18 +3106,72 @@ func (q *Queries) InsertChannelEvent(ctx context.Context, arg InsertChannelEvent
 	return err
 }
 
+const insertChannelForwardMessages = `-- name: InsertChannelForwardMessages :exec
+INSERT INTO channel_messages (
+    channel_id, local_id, from_id, message, random_id, file_id, sticker_document_id, grouped_id, post_author,
+    fwd_from_id, fwd_date, fwd_channel_id, fwd_channel_post, fwd_post_author
+)
+SELECT $1::bigint,
+       unnest($2::bigint[]),
+       $3::bigint,
+       unnest($4::text[]),
+       unnest($5::bigint[]),
+       NULLIF(unnest($6::bigint[]), 0),
+       NULLIF(unnest($7::bigint[]), 0),
+       NULLIF(unnest($8::bigint[]), 0),
+       $9::text,
+       NULLIF(unnest($10::bigint[]), 0),
+       unnest($11::timestamptz[]),
+       NULLIF(unnest($12::bigint[]), 0),
+       NULLIF(unnest($13::int[]), 0),
+       NULLIF(unnest($14::text[]), '')
+`
+
+type InsertChannelForwardMessagesParams struct {
+	ChannelID          int64
+	LocalIds           []int64
+	FromID             int64
+	Texts              []string
+	RandomIds          []int64
+	FileIds            []int64
+	StickerDocumentIds []int64
+	GroupedIds         []int64
+	PostAuthor         *string
+	FwdFromIds         []int64
+	FwdDates           []pgtype.Timestamptz
+	FwdChannelIds      []int64
+	FwdChannelPosts    []int32
+	FwdPostAuthors     []string
+}
+
+// InsertChannelForwardMessages writes every post of one forwarded batch. In
+// each array but texts and fwd_dates, zero or the empty string stores NULL.
+func (q *Queries) InsertChannelForwardMessages(ctx context.Context, arg InsertChannelForwardMessagesParams) error {
+	_, err := q.db.Exec(ctx, insertChannelForwardMessages,
+		arg.ChannelID,
+		arg.LocalIds,
+		arg.FromID,
+		arg.Texts,
+		arg.RandomIds,
+		arg.FileIds,
+		arg.StickerDocumentIds,
+		arg.GroupedIds,
+		arg.PostAuthor,
+		arg.FwdFromIds,
+		arg.FwdDates,
+		arg.FwdChannelIds,
+		arg.FwdChannelPosts,
+		arg.FwdPostAuthors,
+	)
+	return err
+}
+
 const insertChannelMessage = `-- name: InsertChannelMessage :exec
 INSERT INTO channel_messages (
     channel_id, local_id, from_id, message, random_id, file_id,
-    sticker_document_id, reply_to_msg_id, post_author, entities,
-    fwd_from_id, fwd_date, fwd_channel_id, fwd_channel_post, fwd_post_author, grouped_id
+    sticker_document_id, reply_to_msg_id, post_author, entities
 )
-VALUES (
-    $1, $2, $3, $4, $5, $6, $7, $8, $9, NULLIF($10::text, '')::jsonb,
-    $11::bigint, $12::timestamptz, $13::bigint,
-    $14::int, $15::text,
-    $16::bigint
-)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, NULLIF($10::text, '')::jsonb)
 `
 
 type InsertChannelMessageParams struct {
@@ -3093,12 +3185,6 @@ type InsertChannelMessageParams struct {
 	ReplyToMsgID      *int32
 	PostAuthor        *string
 	Entities          string
-	FwdFromID         *int64
-	FwdDate           pgtype.Timestamptz
-	FwdChannelID      *int64
-	FwdChannelPost    *int32
-	FwdPostAuthor     *string
-	GroupedID         *int64
 }
 
 func (q *Queries) InsertChannelMessage(ctx context.Context, arg InsertChannelMessageParams) error {
@@ -3113,12 +3199,6 @@ func (q *Queries) InsertChannelMessage(ctx context.Context, arg InsertChannelMes
 		arg.ReplyToMsgID,
 		arg.PostAuthor,
 		arg.Entities,
-		arg.FwdFromID,
-		arg.FwdDate,
-		arg.FwdChannelID,
-		arg.FwdChannelPost,
-		arg.FwdPostAuthor,
-		arg.GroupedID,
 	)
 	return err
 }

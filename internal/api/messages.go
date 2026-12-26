@@ -226,9 +226,13 @@ func (h *handlers) notifyEvict(ctx context.Context, userID, authKeyID int64) {
 
 // notifyChannelPost emits the cross-replica nudge for a new post in channelID.
 func (h *handlers) notifyChannelPost(ctx context.Context, channelID int64) {
+	h.notifyChannel(ctx, channelID, store.ChannelPostPayload(channelID))
+}
+
+func (h *handlers) notifyChannel(ctx context.Context, channelID int64, payload string) {
 	notifyCtx, cancel := senderNotifyContext(ctx)
 	defer cancel()
-	if err := h.store.Notify(notifyCtx, store.ChannelPost, store.ChannelPostPayload(channelID)); err != nil {
+	if err := h.store.Notify(notifyCtx, store.ChannelPost, payload); err != nil {
 		h.log.Error("notify channel post", "channel_id", channelID, "err", err)
 	}
 }

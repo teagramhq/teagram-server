@@ -1459,8 +1459,9 @@ func (u *Updater) pushTypingToUsers(ctx context.Context, userIDs []int64, fromID
 // The registry supplies locally connected candidates; the database still
 // checks membership and the event ceiling in one statement snapshot.
 // The per-connection channel-pts watermark does not exist on Conn. The window is
-// anchored one step below that ceiling (or at JoinPts if that is higher), so
-// the triggering event is included when it belongs to the snapshot. A duplicate
+// anchored one step below that ceiling, or where a batch notification says its
+// posts start (or at JoinPts if that is higher), so the triggering events are
+// included when they belong to the snapshot. A duplicate
 // UpdateNewChannelMessage is safe (the client dedups on pts); a missed one is
 // backfilled by the next getChannelDifference.
 func (u *Updater) DeliverChannelPost(ctx context.Context, channelID int64) {
@@ -1500,9 +1501,14 @@ func (u *Updater) deliverChannelPost(ctx context.Context, channelID int64, userI
 		availableMinIDs[member.UserID] = member.AvailableMinID
 	}
 
+	floor := currentPts - 1
+	if afterPts, ok := store.ChannelPostBatchFromContext(ctx); ok {
+		floor = min(floor, afterPts)
+	}
+
 	u.deliverChannel(ctx, members, time.Now(), connsFor,
 		func(memberID int64, fromPts int) (channelBatch, error) {
-			return u.h.buildChannelUpdates(ctx, channelID, memberID, max(fromPts, currentPts-1), maxDiffEvents, currentPts, broadcast, availableMinIDs[memberID])
+			return u.h.buildChannelUpdates(ctx, channelID, memberID, max(fromPts, floor), maxDiffEvents, currentPts, broadcast, availableMinIDs[memberID])
 		},
 	)
 }

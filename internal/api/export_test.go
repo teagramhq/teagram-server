@@ -2486,12 +2486,15 @@ func UploadMediaForTestWithPhotoThumbs(
 
 // ForwardMessagesForTestWithDemoGeneralChat forwards with the demo General
 // chat's limits switched on.
-func ForwardMessagesForTestWithDemoGeneralChat(s *store.Store, userID int64, req *tg.MessagesForwardMessagesRequest) (bin.Encoder, error) {
+func ForwardMessagesForTestWithDemoGeneralChat(s *store.Store, userID int64, req *tg.MessagesForwardMessagesRequest, blobs blob.Store) (bin.Encoder, error) {
 	var buf bin.Buffer
 	if err := req.Encode(&buf); err != nil {
 		return nil, err
 	}
 	h := testHandlers(s)
+	if blobs != nil {
+		h.blobs = blobs
+	}
 	h.demoGeneralChatEnabled = true
 	return h.handleForwardMessages(&mtproto.Request{Ctx: context.Background(), UserID: userID, Buf: &buf})
 }

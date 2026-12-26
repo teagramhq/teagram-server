@@ -49,15 +49,38 @@ INSERT INTO channel_events (channel_id, pts, type, local_id) VALUES ($1, $2, $3,
 -- name: InsertChannelMessage :exec
 INSERT INTO channel_messages (
     channel_id, local_id, from_id, message, random_id, file_id,
-    sticker_document_id, reply_to_msg_id, post_author, entities,
-    fwd_from_id, fwd_date, fwd_channel_id, fwd_channel_post, fwd_post_author, grouped_id
+    sticker_document_id, reply_to_msg_id, post_author, entities
 )
-VALUES (
-    $1, $2, $3, $4, $5, $6, $7, $8, $9, NULLIF(sqlc.arg(entities)::text, '')::jsonb,
-    sqlc.narg(fwd_from_id)::bigint, sqlc.narg(fwd_date)::timestamptz, sqlc.narg(fwd_channel_id)::bigint,
-    sqlc.narg(fwd_channel_post)::int, sqlc.narg(fwd_post_author)::text,
-    sqlc.narg(grouped_id)::bigint
-);
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, NULLIF(sqlc.arg(entities)::text, '')::jsonb);
+
+-- InsertChannelForwardMessages writes every post of one forwarded batch. In
+-- each array but texts and fwd_dates, zero or the empty string stores NULL.
+-- name: InsertChannelForwardMessages :exec
+INSERT INTO channel_messages (
+    channel_id, local_id, from_id, message, random_id, file_id, sticker_document_id, grouped_id, post_author,
+    fwd_from_id, fwd_date, fwd_channel_id, fwd_channel_post, fwd_post_author
+)
+SELECT sqlc.arg(channel_id)::bigint,
+       unnest(sqlc.arg(local_ids)::bigint[]),
+       sqlc.arg(from_id)::bigint,
+       unnest(sqlc.arg(texts)::text[]),
+       unnest(sqlc.arg(random_ids)::bigint[]),
+       NULLIF(unnest(sqlc.arg(file_ids)::bigint[]), 0),
+       NULLIF(unnest(sqlc.arg(sticker_document_ids)::bigint[]), 0),
+       NULLIF(unnest(sqlc.arg(grouped_ids)::bigint[]), 0),
+       sqlc.narg(post_author)::text,
+       NULLIF(unnest(sqlc.arg(fwd_from_ids)::bigint[]), 0),
+       unnest(sqlc.arg(fwd_dates)::timestamptz[]),
+       NULLIF(unnest(sqlc.arg(fwd_channel_ids)::bigint[]), 0),
+       NULLIF(unnest(sqlc.arg(fwd_channel_posts)::int[]), 0),
+       NULLIF(unnest(sqlc.arg(fwd_post_authors)::text[]), '');
+
+-- ChannelNewMessagePtsByLocalIDs is NewChannelPostPts for many posts.
+-- name: ChannelNewMessagePtsByLocalIDs :many
+SELECT local_id, pts FROM channel_events
+WHERE channel_id = sqlc.arg(channel_id)::bigint
+  AND local_id = ANY(sqlc.arg(local_ids)::bigint[])
+  AND type = 1;
 
 -- name: SetChannelMessageEditDate :execrows
 UPDATE channel_messages SET edit_date = now()

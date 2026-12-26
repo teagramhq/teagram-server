@@ -96,12 +96,14 @@ type Querier interface {
 	ArchiveUserCreatedStickerSetItem(ctx context.Context, arg db.ArchiveUserCreatedStickerSetItemParams) (int64, error)
 	AuthKeyByID(ctx context.Context, arg db.AuthKeyByIDParams) (db.AuthKeyByIDRow, error)
 	AuthKeyOwner(ctx context.Context, id int64) (int64, error)
+	ChannelNewMessagePtsByLocalIDs(ctx context.Context, arg db.ChannelNewMessagePtsByLocalIDsParams) ([]db.ChannelNewMessagePtsByLocalIDsRow, error)
 	DeleteBlocksForBlocker(ctx context.Context, blockerID int64) error
 	DeleteContactsForOwner(ctx context.Context, ownerID int64) error
 	DeleteDialogsForOwner(ctx context.Context, ownerID int64) error
 	DeleteEncryptedEventsForOwner(ctx context.Context, ownerID int64) error
 	DeleteEncryptedSendAnswersForRecipient(ctx context.Context, recipientID int64) error
 	DocumentPreviewChunk(ctx context.Context, arg db.DocumentPreviewChunkParams) ([]byte, error)
+	InsertChannelForwardMessages(ctx context.Context, arg db.InsertChannelForwardMessagesParams) error
 	ScrubMessagesForOwner(ctx context.Context, ownerID int64) error
 	DeletePrivacyRulesForOwner(ctx context.Context, ownerID int64) error
 	DeleteSRPChallengesForUser(ctx context.Context, userID int64) error

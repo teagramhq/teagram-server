@@ -714,6 +714,28 @@ func (q *sqliteQuerier) AuthKeyOwner(ctx context.Context, id int64) (int64, erro
 	return convertedResult, nil
 }
 
+func (q *sqliteQuerier) ChannelNewMessagePtsByLocalIDs(ctx context.Context, arg db.ChannelNewMessagePtsByLocalIDsParams) ([]db.ChannelNewMessagePtsByLocalIDsRow, error) {
+	sqliteArg0, err := sqliteConvert[dbsqlite.ChannelNewMessagePtsByLocalIDsParams](arg)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []db.ChannelNewMessagePtsByLocalIDsRow
+		return zero, err
+	}
+	sqliteResult, err := q.queries.ChannelNewMessagePtsByLocalIDs(ctx, sqliteArg0)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []db.ChannelNewMessagePtsByLocalIDsRow
+		return zero, err
+	}
+	convertedResult, err := sqliteConvert[[]db.ChannelNewMessagePtsByLocalIDsRow](sqliteResult)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []db.ChannelNewMessagePtsByLocalIDsRow
+		return zero, err
+	}
+	return convertedResult, nil
+}
+
 func (q *sqliteQuerier) DeleteBlocksForBlocker(ctx context.Context, blockerID int64) error {
 	sqliteArg0, err := sqliteConvert[int64](blockerID)
 	if err != nil {
@@ -784,6 +806,16 @@ func (q *sqliteQuerier) DocumentPreviewChunk(ctx context.Context, arg db.Documen
 		return zero, err
 	}
 	return convertedResult, nil
+}
+
+func (q *sqliteQuerier) InsertChannelForwardMessages(ctx context.Context, arg db.InsertChannelForwardMessagesParams) error {
+	sqliteArg0, err := sqliteConvert[dbsqlite.InsertChannelForwardMessagesParams](arg)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		return err
+	}
+	err = q.queries.InsertChannelForwardMessages(ctx, sqliteArg0)
+	return normalizeSQLiteQueryError(err)
 }
 
 func (q *sqliteQuerier) ScrubMessagesForOwner(ctx context.Context, ownerID int64) error {

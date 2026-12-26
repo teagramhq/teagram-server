@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"maps"
@@ -11,6 +12,7 @@ import (
 	"github.com/gotd/td/tg"
 	"github.com/gotd/td/tgerr"
 
+	"github.com/teagramhq/teagram-server/internal/blob"
 	"github.com/teagramhq/teagram-server/internal/mtproto"
 	"github.com/teagramhq/teagram-server/internal/store"
 )
@@ -44,7 +46,7 @@ func (h *handlers) forwardToChannel(
 	if err != nil {
 		return nil, nil, err
 	}
-	opts, err := h.channelForwardOptions(r, channelID)
+	opts, err := h.channelForwardOptions(r, channelID, sources)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -52,18 +54,33 @@ func (h *handlers) forwardToChannel(
 	if err != nil {
 		return nil, nil, h.channelForwardError(r, channelID, err)
 	}
+	h.notifyChannelForward(r.Ctx, channelID, posts)
+	return h.channelForwardReply(r, channelID, posts, req.RandomID)
+}
+
+// notifyChannelForward sends one notification for the posts a forward stored.
+// Their pts are consecutive and ascend with their place in the batch.
+func (h *handlers) notifyChannelForward(ctx context.Context, channelID int64, posts []store.ChannelForwardedPost) {
+	var stored []int
 	for _, post := range posts {
 		if !post.Duplicate {
-			h.notifyChannelPost(r.Ctx, channelID)
-			break
+			stored = append(stored, post.Pts)
 		}
 	}
-	return h.channelForwardReply(r, channelID, posts, req.RandomID)
+	switch len(stored) {
+	case 0:
+	case 1:
+		h.notifyChannelPost(ctx, channelID)
+	default:
+		h.notifyChannel(ctx, channelID, store.ChannelPostBatchPayload(channelID, stored[0]-1))
+	}
 }
 
 // channelForwardOptions applies the demo General chat's limits to a forward
 // into it, to every item, as the send handlers apply them to a send.
-func (h *handlers) channelForwardOptions(r *mtproto.Request, channelID int64) (store.ChannelForwardOptions, error) {
+func (h *handlers) channelForwardOptions(
+	r *mtproto.Request, channelID int64, sources []store.ForwardSource,
+) (store.ChannelForwardOptions, error) {
 	if !h.demoGeneralChatEnabled {
 		return store.ChannelForwardOptions{}, nil
 	}
@@ -75,6 +92,10 @@ func (h *handlers) channelForwardOptions(r *mtproto.Request, channelID int64) (s
 	if !isGeneral {
 		return store.ChannelForwardOptions{}, nil
 	}
+	digests, err := h.forwardPhotoDigests(r, sources)
+	if err != nil {
+		return store.ChannelForwardOptions{}, err
+	}
 	admit := func(items []store.ChannelForwardItem) ([]store.RateLimitCharge, error) {
 		texts := make([]string, len(items))
 		identities := make([]string, len(items))
@@ -84,8 +105,16 @@ func (h *handlers) channelForwardOptions(r *mtproto.Request, channelID int64) (s
 			case item.StickerDocumentID != 0:
 				identities[i] = fmt.Sprintf("sticker:%d", item.StickerDocumentID)
 			case item.FileKind == store.FileKindPhoto:
-				if len(item.ContentSHA256) > 0 {
-					identities[i] = fmt.Sprintf("photo:%x", item.ContentSHA256)
+				digest := item.ContentSHA256
+				if len(digest) != sha256.Size {
+					digest = digests[item.FileID]
+				}
+				if len(digest) == sha256.Size {
+					identities[i] = fmt.Sprintf("photo:%x", digest)
+				} else if !r.Tailnet() {
+					// The source changed after it was hashed.
+					h.log.Error("forwarded photo has no content digest", "user_id", r.UserID, "file_id", item.FileID)
+					return nil, errInternal
 				}
 			}
 			if textExceedsLimit(item.Text, demoGeneralChatMessageMax) {
@@ -101,6 +130,51 @@ func (h *handlers) channelForwardOptions(r *mtproto.Request, channelID int64) (s
 		return h.demoGeneralChatRateLimitCharges(r, texts, len(items), identities...), nil
 	}
 	return store.ChannelForwardOptions{DemoGeneralStickers: true, RefuseFiles: true, Admit: admit}, nil
+}
+
+// forwardPhotoDigests hashes the photos among sources whose file rows carry no
+// content digest, which only General sends and upload grants record. It runs
+// ahead of the write, which holds the destination's lock.
+func (h *handlers) forwardPhotoDigests(r *mtproto.Request, sources []store.ForwardSource) (map[int64][]byte, error) {
+	digests := make(map[int64][]byte)
+	// The duplicate limit that needs them does not apply to the tailnet.
+	if r.Tailnet() {
+		return digests, nil
+	}
+	var fileIDs []int64
+	for _, src := range sources {
+		if src.FileID != 0 {
+			fileIDs = append(fileIDs, src.FileID)
+		}
+	}
+	if len(fileIDs) == 0 {
+		return digests, nil
+	}
+	files, err := h.store.FilesByIDs(r.Ctx, fileIDs)
+	if err != nil {
+		h.log.Error("load forwarded photos", "user_id", r.UserID, "err", err)
+		return nil, errInternal
+	}
+	var missing []store.File
+	for _, file := range files {
+		if file.Kind == store.FileKindPhoto && len(file.ContentSHA256) != sha256.Size {
+			missing = append(missing, file)
+		}
+	}
+	// More photos than a minute allows are refused without reading them.
+	if err := staticDemoGeneralChatRateLimitError(h.demoGeneralChatPolicy.perMinute, len(missing)); err != nil {
+		return nil, err
+	}
+	for _, file := range missing {
+		data, err := h.blobs.ReadAt(r.Ctx, blob.Key(file.ID), 0, file.Size)
+		if err != nil || int64(len(data)) != file.Size {
+			h.log.Error("read forwarded photo", "user_id", r.UserID, "file_id", file.ID, "bytes", len(data), "err", err)
+			return nil, errInternal
+		}
+		digest := sha256.Sum256(data)
+		digests[file.ID] = digest[:]
+	}
+	return digests, nil
 }
 
 // channelForwardError maps a refused channel forward to the wire. Admit's

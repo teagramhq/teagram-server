@@ -3,11 +3,94 @@ package store_test
 import (
 	"context"
 	"errors"
+	"fmt"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
+
+	"github.com/teagramhq/teagram-server/internal/pgtest"
 	"github.com/teagramhq/teagram-server/internal/store"
 )
+
+type forwardStatementCounter struct{ statements atomic.Int64 }
+
+func (c *forwardStatementCounter) TraceQueryStart(ctx context.Context, _ *pgx.Conn, _ pgx.TraceQueryStartData) context.Context {
+	c.statements.Add(1)
+	return ctx
+}
+
+func (*forwardStatementCounter) TraceQueryEnd(context.Context, *pgx.Conn, pgx.TraceQueryEndData) {}
+
+// The destination's lock is held for the whole batch, so what a forward and its
+// retry ask of the database does not grow with the number of posts. The tracer
+// sees PostgreSQL only; on SQLite this covers the batch itself.
+func TestForwardChannelMessagesStatementsDoNotGrowWithPosts(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	counter := &forwardStatementCounter{}
+	dsn := pgtest.DSN(t)
+	s, err := store.Open(ctx, dsn, pgtest.EncKey(), store.WithBlobStore(testBlobs(t)), store.WithQueryTracer(counter))
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := s.Close(); err != nil {
+			t.Errorf("close: %v", err)
+		}
+	})
+	owner := mustUser(t, s, "+15559320021")
+	channel, err := s.CreateChannel(ctx, owner.ID, "cost", "", false)
+	if err != nil {
+		t.Fatalf("create channel: %v", err)
+	}
+
+	statements := func(size int) [3]int64 {
+		t.Helper()
+		sources := make([]store.ForwardSource, size)
+		randomIDs := make([]int64, size)
+		for i := range sources {
+			sources[i] = store.ForwardSource{FromID: owner.ID, Date: time.Now(), Text: fmt.Sprintf("note %d", i), SourceID: int64(i + 1)}
+			randomIDs[i] = int64(size*1000 + i)
+		}
+		var counts [3]int64
+		counter.statements.Store(0)
+		posts, err := s.ForwardChannelMessages(ctx, channel.ID, owner.ID, sources, randomIDs, store.ChannelForwardOptions{})
+		counts[0] = counter.statements.Load()
+		if err != nil || len(posts) != size {
+			t.Fatalf("forward %d = %d posts, %v", size, len(posts), err)
+		}
+		for i, post := range posts {
+			if post.Duplicate || post.Message.Message != sources[i].Text || post.Pts != posts[0].Pts+i ||
+				post.Message.LocalID != posts[0].Message.LocalID+int64(i) {
+				t.Fatalf("post %d of %d = %+v", i, size, post)
+			}
+		}
+		counter.statements.Store(0)
+		held, complete, err := s.ChannelForwardRetry(ctx, channel.ID, owner.ID, randomIDs)
+		counts[1] = counter.statements.Load()
+		if err != nil || !complete || len(held) != size || held[size-1].Pts != posts[size-1].Pts {
+			t.Fatalf("retry %d = %d posts, %v, %v", size, len(held), complete, err)
+		}
+		counter.statements.Store(0)
+		again, err := s.ForwardChannelMessages(ctx, channel.ID, owner.ID, sources, randomIDs, store.ChannelForwardOptions{})
+		counts[2] = counter.statements.Load()
+		if err != nil || len(again) != size || !again[size-1].Duplicate || again[size-1].Pts != posts[size-1].Pts {
+			t.Fatalf("write path retry %d = %d posts, %v", size, len(again), err)
+		}
+		return counts
+	}
+
+	one, hundred := statements(1), statements(100)
+	if one != hundred {
+		t.Fatalf("statements for forward, retry and write path retry = %v for 1 post, %v for 100", one, hundred)
+	}
+	if !strings.HasPrefix(dsn, "sqlite:") && one[0] == 0 {
+		t.Fatal("the tracer saw no statements")
+	}
+}
 
 // The header of a forwarded post comes back from every read of the channel.
 func TestForwardChannelMessagesStoresHeaderForEveryRead(t *testing.T) {

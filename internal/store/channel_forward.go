@@ -29,7 +29,8 @@ type ChannelForwardedPost struct {
 type ChannelForwardItem struct {
 	Text              string
 	StickerDocumentID int64
-	// FileKind is empty when the item carries no file.
+	// FileID and FileKind are zero when the item carries no file.
+	FileID        int64
 	FileKind      FileKind
 	ContentSHA256 []byte
 }
@@ -71,12 +72,13 @@ func (s *Store) ChannelForwardRetry(
 	if _, err = checkChannelMediaPostRights(ctx, qtx, channelID, userID); err != nil {
 		return nil, false, err
 	}
+	held, err := heldChannelForwards(ctx, qtx, channelID, userID, randomIDs)
+	if err != nil {
+		return nil, false, err
+	}
 	for _, randomID := range randomIDs {
-		post, held, err := heldChannelForward(ctx, qtx, channelID, userID, randomID)
-		if err != nil {
-			return nil, false, err
-		}
-		if !held {
+		post, ok := held[randomID]
+		if !ok {
 			return nil, false, nil
 		}
 		posts = append(posts, post)
@@ -101,34 +103,58 @@ func lockChannelForForward(ctx context.Context, qtx Querier, channelID, userID i
 	return state, nil
 }
 
-// heldChannelForward returns the forwarded post userID already stored under
-// randomID. A random_id naming anything else in the channel is refused, never
-// answered with that post.
-func heldChannelForward(
-	ctx context.Context, qtx Querier, channelID, userID, randomID int64,
-) (ChannelForwardedPost, bool, error) {
-	if randomID == 0 {
-		return ChannelForwardedPost{}, false, nil
-	}
-	row, err := channelMessageRowByRandomID(ctx, qtx, channelID, randomID)
-	switch {
-	case errors.Is(err, pgx.ErrNoRows):
-		return ChannelForwardedPost{}, false, nil
-	case errors.Is(err, ErrRandomIDExpired):
-		return ChannelForwardedPost{}, false, ErrRandomIDDuplicate
-	case err != nil:
-		return ChannelForwardedPost{}, false, fmt.Errorf("channel forward random_id lookup: %w", err)
-	}
-	if row.Deleted || row.FromID != userID || !row.FwdDate.Valid {
-		return ChannelForwardedPost{}, false, ErrRandomIDDuplicate
-	}
-	pts, err := newChannelPostPts(ctx, qtx, channelID, row.LocalID)
+// heldChannelForwards returns, by random_id, the forwarded posts userID already
+// stored, in a fixed number of statements. A random_id naming anything else in
+// the channel is refused, never answered with that post.
+func heldChannelForwards(
+	ctx context.Context, qtx Querier, channelID, userID int64, randomIDs []int64,
+) (map[int64]ChannelForwardedPost, error) {
+	expired, err := qtx.ExpiredChannelMessageRandomIDs(ctx, db.ExpiredChannelMessageRandomIDsParams{
+		ChannelID: channelID, RandomIds: randomIDs,
+	})
 	if err != nil {
-		return ChannelForwardedPost{}, false, err
+		return nil, fmt.Errorf("channel forward expired random_id lookup: %w", err)
 	}
-	return ChannelForwardedPost{
-		Message: channelMessageFromFields(channelMsgFields(row)), Pts: pts, Duplicate: true,
-	}, true, nil
+	if len(expired) > 0 {
+		return nil, ErrRandomIDDuplicate
+	}
+	rows, err := qtx.ChannelMessagesByRandomIDs(ctx, db.ChannelMessagesByRandomIDsParams{
+		ChannelID: channelID, RandomIds: randomIDs,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("channel forward random_id lookup: %w", err)
+	}
+	held := make(map[int64]ChannelForwardedPost, len(rows))
+	if len(rows) == 0 {
+		return held, nil
+	}
+	localIDs := make([]int64, len(rows))
+	for i, row := range rows {
+		if row.Deleted || row.FromID != userID || !row.FwdDate.Valid {
+			return nil, ErrRandomIDDuplicate
+		}
+		localIDs[i] = row.LocalID
+	}
+	events, err := qtx.ChannelNewMessagePtsByLocalIDs(ctx, db.ChannelNewMessagePtsByLocalIDsParams{
+		ChannelID: channelID, LocalIds: localIDs,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("channel forward post pts: %w", err)
+	}
+	pts := make(map[int64]int, len(events))
+	for _, event := range events {
+		pts[event.LocalID] = int(event.Pts)
+	}
+	for _, row := range rows {
+		postPts, ok := pts[row.LocalID]
+		if !ok {
+			return nil, fmt.Errorf("%w: channel %d post %d", ErrPtsUnknown, channelID, row.LocalID)
+		}
+		held[row.RandomID] = ChannelForwardedPost{
+			Message: channelMessageFromFields(channelMsgFields(row)), Pts: postPts, Duplicate: true,
+		}
+	}
+	return held, nil
 }
 
 // ForwardChannelMessages posts sources into a channel or supergroup as userID,
@@ -181,15 +207,9 @@ func (s *Store) ForwardChannelMessages(
 		return nil, err
 	}
 
-	held := make(map[int64]ChannelForwardedPost)
-	for _, randomID := range randomIDs {
-		post, ok, err := heldChannelForward(ctx, qtx, channelID, userID, randomID)
-		if err != nil {
-			return nil, err
-		}
-		if ok {
-			held[randomID] = post
-		}
+	held, err := heldChannelForwards(ctx, qtx, channelID, userID, randomIDs)
+	if err != nil {
+		return nil, err
 	}
 	// fresh indexes the items that become posts.
 	var fresh []int
@@ -213,6 +233,22 @@ func (s *Store) ForwardChannelMessages(
 
 	if err = lockChannelForwardSources(ctx, qtx, userID, sources); err != nil {
 		return nil, err
+	}
+	// A poll is linked to its source post and would arrive as a bare caption.
+	if sourceID := sources[0].ChannelID; sourceID != 0 {
+		postIDs := make([]int64, len(fresh))
+		for j, i := range fresh {
+			postIDs[j] = int64(sources[i].ChannelPost)
+		}
+		polls, err := qtx.ChannelPollMessageLocalIDs(ctx, db.ChannelPollMessageLocalIDsParams{
+			ChannelID: sourceID, LocalIds: postIDs,
+		})
+		if err != nil {
+			return nil, fmt.Errorf("check forwarded channel polls: %w", err)
+		}
+		if len(polls) > 0 {
+			return nil, ErrMessageInvalid
+		}
 	}
 	albumIDs, err := forwardAlbumIDs(sources, randomIDs, held)
 	if err != nil {
@@ -258,6 +294,12 @@ func (s *Store) ForwardChannelMessages(
 			}
 		}
 	}
+	demoStickers := false
+	if opts.DemoGeneralStickers && channel.Megagroup && hasChatRight(channel.DefaultBannedRights, "send_docs") {
+		if demoStickers, err = isDemoGeneralChatChannel(ctx, qtx, channelID); err != nil {
+			return nil, err
+		}
+	}
 	items := make([]ChannelForwardItem, 0, len(fresh))
 	for _, i := range fresh {
 		src := sources[i]
@@ -268,15 +310,15 @@ func (s *Store) ForwardChannelMessages(
 			if !ok {
 				return nil, ErrFileMissing
 			}
-			item.FileKind, item.ContentSHA256 = FileKind(file.MediaKind), file.ContentSha256
+			item.FileID, item.FileKind, item.ContentSHA256 = file.ID, FileKind(file.MediaKind), file.ContentSha256
 			mediaRights = file.SubtypeRights
 		}
 		if src.StickerDocumentID != 0 {
 			mediaRights = []string{"send_stickers"}
 		}
 		if channel.Megagroup {
-			if err = checkChannelForwardRestriction(ctx, qtx, channelID, channel.DefaultBannedRights,
-				role >= channelRoleAdmin, src, mediaRights, opts.DemoGeneralStickers); err != nil {
+			if err = checkChannelForwardRestriction(channel.DefaultBannedRights,
+				role >= channelRoleAdmin, src, mediaRights, demoStickers); err != nil {
 				return nil, err
 			}
 		}
@@ -307,23 +349,25 @@ func (s *Store) ForwardChannelMessages(
 	if err = requireChannelStateCapacity(channelID, state.Pts, state.NextLocalID, int64(len(fresh)), int64(len(fresh))); err != nil {
 		return nil, err
 	}
-	posts := make([]ChannelForwardedPost, 0, len(randomIDs))
+	inserted, err := insertChannelForwards(ctx, qtx, channelID, userID, randomIDs, sources, fresh, albumIDs, postAuthor)
+	if err != nil {
+		return nil, err
+	}
+	posts := make([]ChannelForwardedPost, len(randomIDs))
+	next := 0
 	for i, randomID := range randomIDs {
-		if post, ok := held[randomID]; ok {
-			posts = append(posts, post)
+		if next == len(fresh) || fresh[next] != i {
+			posts[i] = held[randomID]
 			continue
 		}
-		post, err := insertChannelForward(ctx, qtx, channelID, userID, randomID, sources[i], albumIDs, postAuthor)
-		if err != nil {
-			return nil, err
-		}
+		posts[i] = inserted[next]
+		next++
 		if randomID != 0 {
 			// A repeat later in the batch answers with this post.
-			repeat := post
+			repeat := posts[i]
 			repeat.Duplicate = true
 			held[randomID] = repeat
 		}
-		posts = append(posts, post)
 	}
 	n, err := qtx.UpdateChannelPostMarker(ctx, db.UpdateChannelPostMarkerParams{ChannelID: channelID, UserID: userID})
 	if err != nil {
@@ -344,18 +388,11 @@ func (s *Store) ForwardChannelMessages(
 // checkChannelForwardRestriction applies a supergroup's default restrictions to
 // one forwarded item as to a send of it.
 func checkChannelForwardRestriction(
-	ctx context.Context, qtx Querier, channelID int64, banned []string, exempt bool,
-	src ForwardSource, mediaRights []string, demoGeneralStickers bool,
+	banned []string, exempt bool, src ForwardSource, mediaRights []string, demoGeneralStickers bool,
 ) error {
 	restriction := checkDefaultMessageRestriction
-	if demoGeneralStickers && src.StickerDocumentID != 0 && hasChatRight(banned, "send_docs") {
-		isGeneral, err := isDemoGeneralChatChannel(ctx, qtx, channelID)
-		if err != nil {
-			return err
-		}
-		if isGeneral {
-			restriction = checkDemoGeneralChatStickerRestriction
-		}
+	if demoGeneralStickers && src.StickerDocumentID != 0 {
+		restriction = checkDemoGeneralChatStickerRestriction
 	}
 	return restriction(banned, exempt, src.FileID != 0 || src.StickerDocumentID != 0, mediaRights)
 }
@@ -393,47 +430,67 @@ func oneAlbum(sources []ForwardSource) bool {
 	return true
 }
 
-func insertChannelForward(
-	ctx context.Context, qtx Querier, channelID, userID, randomID int64, src ForwardSource,
-	albumIDs map[int64]int64, postAuthor *string,
-) (ChannelForwardedPost, error) {
-	b, err := bumpChannelState(ctx, qtx, channelID)
+// insertChannelForwards stores the sources fresh indexes as consecutive posts,
+// one pts step each, in a fixed number of statements.
+func insertChannelForwards(
+	ctx context.Context, qtx Querier, channelID, userID int64, randomIDs []int64, sources []ForwardSource,
+	fresh []int, albumIDs map[int64]int64, postAuthor *string,
+) ([]ChannelForwardedPost, error) {
+	n := len(fresh)
+	bumped, err := qtx.BumpChannelStateBy(ctx, db.BumpChannelStateByParams{N: int64(n), ChannelID: channelID})
 	if err != nil {
-		return ChannelForwardedPost{}, fmt.Errorf("bump channel state: %w", err)
+		return nil, fmt.Errorf("bump channel state: %w", err)
 	}
-	params := db.InsertChannelMessageParams{
-		ChannelID: channelID, LocalID: b.LocalID, FromID: userID,
-		Message: src.Text, RandomID: randomID, PostAuthor: postAuthor,
-		FwdDate: pgtype.Timestamptz{Time: src.Date, Valid: true},
+	params := db.InsertChannelForwardMessagesParams{
+		ChannelID: channelID, FromID: userID, PostAuthor: postAuthor,
+		LocalIds: make([]int64, n), Texts: make([]string, n), RandomIds: make([]int64, n),
+		FileIds: make([]int64, n), StickerDocumentIds: make([]int64, n), GroupedIds: make([]int64, n),
+		FwdFromIds: make([]int64, n), FwdDates: make([]pgtype.Timestamptz, n), FwdChannelIds: make([]int64, n),
+		FwdChannelPosts: make([]int32, n), FwdPostAuthors: make([]string, n),
 	}
-	if src.FileID != 0 {
-		params.FileID = &src.FileID
+	pts := make([]int64, n)
+	for j, i := range fresh {
+		src := sources[i]
+		params.LocalIds[j] = bumped.LocalID - int64(n-1-j)
+		pts[j] = bumped.Pts - int64(n-1-j)
+		params.Texts[j], params.RandomIds[j] = src.Text, randomIDs[i]
+		params.FileIds[j], params.StickerDocumentIds[j] = src.FileID, src.StickerDocumentID
+		params.GroupedIds[j] = albumIDs[src.GroupedID]
+		params.FwdFromIds[j] = src.FromID
+		params.FwdDates[j] = pgtype.Timestamptz{Time: src.Date, Valid: true}
+		if src.ChannelID == 0 {
+			continue
+		}
+		params.FwdChannelIds[j], params.FwdChannelPosts[j] = src.ChannelID, src.ChannelPost
+		if src.PostAuthor != nil {
+			params.FwdPostAuthors[j] = *src.PostAuthor
+		}
 	}
-	if src.StickerDocumentID != 0 {
-		params.StickerDocumentID = &src.StickerDocumentID
+	if err = qtx.InsertChannelForwardMessages(ctx, params); err != nil {
+		return nil, fmt.Errorf("insert channel forwards: %w", err)
 	}
-	if id, ok := albumIDs[src.GroupedID]; ok {
-		params.GroupedID = &id
-	}
-	if src.FromID != 0 {
-		params.FwdFromID = &src.FromID
-	}
-	if src.ChannelID != 0 {
-		params.FwdChannelID = &src.ChannelID
-		params.FwdChannelPost = &src.ChannelPost
-		params.FwdPostAuthor = src.PostAuthor
-	}
-	if err = qtx.InsertChannelMessage(ctx, params); err != nil {
-		return ChannelForwardedPost{}, fmt.Errorf("insert channel forward: %w", err)
-	}
-	if err = qtx.InsertChannelEvent(ctx, db.InsertChannelEventParams{
-		ChannelID: channelID, Pts: b.Pts, Type: int16(EventNewMessage), LocalID: b.LocalID,
+	if err = qtx.InsertChannelNewMessageEvents(ctx, db.InsertChannelNewMessageEventsParams{
+		ChannelID: channelID, Pts: pts, Type: int16(EventNewMessage), LocalIds: params.LocalIds,
 	}); err != nil {
-		return ChannelForwardedPost{}, fmt.Errorf("insert channel forward event: %w", err)
+		return nil, fmt.Errorf("insert channel forward events: %w", err)
 	}
-	stored, err := qtx.ChannelMessageByLocal(ctx, db.ChannelMessageByLocalParams{ChannelID: channelID, LocalID: b.LocalID})
+	rows, err := qtx.ChannelMessagesByLocalIDs(ctx, db.ChannelMessagesByLocalIDsParams{
+		ChannelID: channelID, LocalIds: params.LocalIds,
+	})
 	if err != nil {
-		return ChannelForwardedPost{}, fmt.Errorf("reload channel forward: %w", err)
+		return nil, fmt.Errorf("reload channel forwards: %w", err)
 	}
-	return ChannelForwardedPost{Message: channelMessageFromFields(channelMsgFields(stored)), Pts: int(b.Pts)}, nil
+	stored := make(map[int64]ChannelMessage, len(rows))
+	for _, row := range rows {
+		stored[row.LocalID] = channelMessageFromFields(channelMsgFields(row))
+	}
+	posts := make([]ChannelForwardedPost, n)
+	for j, localID := range params.LocalIds {
+		message, ok := stored[localID]
+		if !ok {
+			return nil, fmt.Errorf("reload channel forwards: post %d is missing", localID)
+		}
+		posts[j] = ChannelForwardedPost{Message: message, Pts: int(pts[j])}
+	}
+	return posts, nil
 }
