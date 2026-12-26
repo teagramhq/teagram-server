@@ -78,7 +78,8 @@ func (r *peerFrameReader) run() {
 	var buffered int
 	var receiving <-chan peerFrameResult
 	// Receipts wait on the frame the serve loop has taken, or on a queued one.
-	var loopHold *frameHold
+	// taken is the former's hold, under which its container entries wait too.
+	var loopHold, taken *frameHold
 	// Recheck the queued frames unless the taken one still holds them: a request
 	// may have been answered, or have grown too old to execute.
 	recheck := func() {
@@ -146,6 +147,13 @@ func (r *peerFrameReader) run() {
 		if loopHold != nil {
 			lapses = loopHold.lapses.Load()
 		}
+		var waiting int64
+		if taken != nil {
+			waiting = taken.waitingLapse.Load()
+		}
+		if waiting != 0 && (lapses == 0 || waiting < lapses) {
+			lapses = waiting
+		}
 		if lapses != 0 && r.server.checkMsgIDTime {
 			// One tick past the window: a msg_id exactly that old still runs.
 			lapseTimer = r.server.clock.Timer(msgIDTime(lapses).Add(msgIDMaxPast).Sub(r.server.clock.Now()) + time.Nanosecond)
@@ -153,6 +161,11 @@ func (r *peerFrameReader) run() {
 		}
 		select {
 		case <-lapsed:
+			if waiting != 0 && msgIDTime(waiting).Before(r.server.oldestExecutableMsgTime()) &&
+				taken.waitingLapse.CompareAndSwap(waiting, 0) {
+				// The reader must not wait behind a stalled write.
+				go r.conn.releaseLapsed(taken)
+			}
 			recheck()
 		case <-r.stop:
 			cancelLookups()
@@ -161,6 +174,7 @@ func (r *peerFrameReader) run() {
 			}
 			return
 		case loopHold = <-r.prefetchMode:
+			taken = loopHold
 			enabled = true
 			// Every request in it may already have been refused.
 			recheck()
@@ -182,6 +196,7 @@ func (r *peerFrameReader) run() {
 			recheck()
 		case output <- first:
 			r.taken = first.ackAdmission
+			taken = nil
 			// The hold leaves the queue with its frame: no answer may lift it
 			// before the serve loop's next prefetch.
 			if a := first.ackAdmission; a != nil && a.authBinding && !a.missingBinding {

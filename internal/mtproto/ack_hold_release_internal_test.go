@@ -296,6 +296,10 @@ func TestConcurrentDependencyFailureReleasesHeldAcks(t *testing.T) {
 				if !s.ackedAtDeadline(lastID) {
 					t.Error("request behind the refused logOut was not acknowledged while the other request ran")
 				}
+				// With nothing else running the logOut is answered at once.
+				if test.otherRunning && !hasAckMessageID(t, s.wire.registrationTestFrameConn, s.key, logOutID) {
+					t.Error("the refused logOut was not acknowledged while it waited")
+				}
 				if got := logOuts.Load(); got != 0 {
 					t.Errorf("logOut ran %d times, want 0", got)
 				}
@@ -1026,6 +1030,9 @@ func TestContainerEntriesAreAcknowledgedOnceADependencyFails(t *testing.T) {
 		if !s.ackedAtDeadline(lastID) {
 			t.Error("entry behind the refused logOut was not acknowledged while the loop waited")
 		}
+		if !hasAckMessageID(t, s.wire.registrationTestFrameConn, s.key, logOutID) {
+			t.Error("the refused logOut was not acknowledged while it waited")
+		}
 
 		close(other)
 		s.close()
@@ -1072,6 +1079,84 @@ func TestContainerChangeAfterAdoptedBindIsNotAcknowledgedBeforeItsTurn(t *testin
 		if got := logOuts.Load(); got != 1 {
 			t.Errorf("logOut ran %d times, want 1", got)
 		}
+	})
+}
+
+// A change in a container that grows too old to execute stops holding the
+// entries behind it, though the entry ahead of it is still running. A later
+// change that can still run keeps holding.
+func TestExpiredContainerChangeReleasesEntriesBehindIt(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		now := time.Now().Unix() << 32
+		// The first logOut has a second left when it arrives.
+		oldLogOutID := time.Now().Add(-msgIDMaxPast+time.Second).Unix()<<32 + 4
+		slowID, freshID, logOutID, lastID, containerID := now, now+8, now+12, now+16, now+20
+		slow := make(chan struct{})
+		store := &logoutReadAheadAckStore{key: ackTestKey()}
+		s := serveCheckedHoldRelease(t, store.key, store, HandlerFunc(func(c *Conn, req *Request) error {
+			if req.MsgID == slowID {
+				<-slow
+			}
+			return c.SendResult(req, &tg.BoolTrue{})
+		}))
+
+		s.send(containerID, &proto.MessageContainer{Messages: []proto.Message{
+			containerMessage(t, slowID, &tg.HelpGetConfigRequest{}),
+			containerMessage(t, oldLogOutID, &tg.AuthLogOutRequest{}),
+			containerMessage(t, freshID, &tg.HelpGetConfigRequest{}),
+			containerMessage(t, logOutID, &tg.AuthLogOutRequest{}),
+			containerMessage(t, lastID, &tg.HelpGetConfigRequest{}),
+		}})
+		if s.ackedAtDeadline(freshID) {
+			t.Error("acknowledged behind a logOut that could still run")
+		}
+		time.Sleep(time.Second)
+		if !s.ackedAtDeadline(freshID) {
+			t.Error("entry behind the expired logOut was not acknowledged while the first one ran")
+		}
+		for _, id := range []int64{logOutID, lastID} {
+			if hasAckMessageID(t, s.wire.registrationTestFrameConn, s.key, id) {
+				t.Errorf("acknowledged %d, at or behind the logOut that can still run", id-now)
+			}
+		}
+
+		close(slow)
+		s.close()
+	})
+}
+
+// A nested container holds back what follows it only when it carries a change.
+func TestOrdinaryNestedContainerDoesNotHoldLaterEntries(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		const slowID, nestedEntryID, secondID, logOutID, nestedID, containerID = 1 << 32, 2 << 32, 3 << 32, 4 << 32, 5 << 32, 6 << 32
+		slow := make(chan struct{})
+		s := serveHoldRelease(t, &logoutReadAheadAckStore{key: ackTestKey()}, HandlerFunc(func(c *Conn, req *Request) error {
+			if req.MsgID == slowID {
+				<-slow
+			}
+			return c.SendResult(req, &tg.BoolTrue{})
+		}))
+
+		config := &tg.HelpGetConfigRequest{}
+		s.send(containerID, &proto.MessageContainer{Messages: []proto.Message{
+			containerMessage(t, slowID, config),
+			containerMessage(t, nestedID, &proto.MessageContainer{Messages: []proto.Message{
+				containerMessage(t, nestedEntryID, config),
+			}}),
+			containerMessage(t, secondID, config),
+			containerMessage(t, logOutID, &tg.AuthLogOutRequest{}),
+		}})
+		if !s.ackedAtDeadline(secondID) {
+			t.Error("entry behind an ordinary nested container was not acknowledged while the first one ran")
+		}
+		if hasAckMessageID(t, s.wire.registrationTestFrameConn, s.key, logOutID) {
+			t.Error("the logOut was acknowledged before its turn")
+		}
+
+		close(slow)
+		s.close()
 	})
 }
 

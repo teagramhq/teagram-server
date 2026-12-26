@@ -159,6 +159,9 @@ type Conn struct {
 	// authorizationBindingRecorded is set by a committed binding handler and
 	// reset before each frame is dispatched. It gates the post-dispatch key read.
 	authorizationBindingRecorded bool
+	// bindResultMsgID is the latest answered bind whose stored result has no
+	// owner yet. Owned by the serve loop.
+	bindResultMsgID int64
 	// bindAdmission applies the limits a frame on the permanent key it resolved
 	// to must meet before a later container entry dispatches. The frame sets it
 	// before dispatch, because the connection's cap and pending-login hold live
@@ -2087,6 +2090,12 @@ func (c *Conn) sendResult(req *Request, msg bin.Encoder, onSuccess func()) error
 				failed:      req.rpcResult != RPCResultSuccess,
 			})
 			c.recordRPCOutcome(req.MsgID, req.SessionID, req.rpcResult == RPCResultSuccess)
+			// A bind does not learn the owner it brings, so its result waits for
+			// the frame to adopt it. Only the serve loop runs one.
+			if !req.offServeLoop && req.KeyKind == AuthKeyTemporaryUnbound &&
+				req.rpcResult == RPCResultSuccess && c.authorizationBindingRecorded {
+				c.bindResultMsgID = req.MsgID
+			}
 			held := req.rpcResult
 			if _, ok := source.(*tg.AuthAuthorizationSignUpRequired); ok && held == RPCResultSuccess {
 				held = "" // the sign-in bound no user to the key

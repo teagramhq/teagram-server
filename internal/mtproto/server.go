@@ -2205,6 +2205,7 @@ func (s *Server) serveConnModeWithDiagnostics(readCtx, requestCtx context.Contex
 					}
 					conn.setKeyWithIdentity(updated)
 					conn.observeAuthorizationOwner(updated.userID)
+					conn.claimBindResult(updated.userID)
 					// The permanent key may already await its password. The bound socket
 					// then holds that login's slot and lease from this frame on, as a
 					// socket that arrived on the key does.

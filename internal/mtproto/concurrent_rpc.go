@@ -219,19 +219,24 @@ func (s *Server) runConcurrentRPC(c *Conn, req *Request, handler Handler, releas
 }
 
 // Dispatch has claimed the read-ahead receipt. A dependency can outlast
-// the ACK deadline, so acknowledge the admitted request before waiting, unless
-// it can change the authorization.
+// the ACK deadline, so acknowledge the admitted request before waiting, or
+// once it can no longer change the authorization.
 func (c *Conn) waitForConcurrentRPCs(req *Request) error {
 	if barrier := req.sessionCreatedBarrier; barrier != nil {
 		barrier.allowIndependentPushes()
 	}
-	if !req.ackQueued && !c.ackWaitsForTurn(req.MsgID) {
+	left := false
+	if !req.ackQueued {
 		if id, err := req.BodyBuffer().PeekID(); err == nil && needsAck(req.seqNo, id) {
-			c.queueInitialRPCAck(req, id)
-			req.ackQueued = true
+			req.ackQueued = c.ackBeforeBarrier(req, id)
+			left = !req.ackQueued
 		}
 	}
-	return c.concurrentRPCs.wait()
+	err := c.concurrentRPCs.wait()
+	if left {
+		req.ackQueued = c.leaveBarrier()
+	}
+	return err
 }
 
 func (s *Server) dispatchConcurrentRPC(c *Conn, req *Request, handler Handler) (bool, error) {

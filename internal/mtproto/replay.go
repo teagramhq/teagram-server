@@ -326,6 +326,24 @@ func (r *rpcReplayCache) answeredIn(authKey, session int64) *answeredRequests {
 	return r.answered
 }
 
+// assign gives the stored result of msgID, produced for nobody, to userID.
+func (r *rpcReplayCache) assign(authKey, session, msgID, userID int64) {
+	if r.authKey != authKey || r.session != session {
+		return
+	}
+	if result := r.results[msgID]; result != nil && result.userID == 0 {
+		result.userID = userID
+	}
+}
+
+// claimBindResult gives this frame's bind result to the owner the connection
+// adopted from it.
+func (c *Conn) claimBindResult(userID int64) {
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+	c.rpcReplay.assign(c.authKey.IntID(), c.sessionID, c.bindResultMsgID, userID)
+}
+
 // record stores the encoded rpc_result sent for msgID. A result over the
 // per-entry cap is not stored, leaving the request answered without a body.
 func (r *rpcReplayCache) record(authKey, session, msgID int64, result rpcReplayResult) {

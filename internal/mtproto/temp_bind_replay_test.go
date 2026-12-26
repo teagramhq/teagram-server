@@ -3,6 +3,8 @@ package mtproto_test
 import (
 	"testing"
 
+	"github.com/gotd/td/bin"
+	"github.com/gotd/td/proto"
 	"github.com/gotd/td/tg"
 
 	"github.com/teagramhq/teagram-server/internal/mtproto"
@@ -48,5 +50,59 @@ func TestCapturedPreBindRequestIsNotRerunAfterBind(t *testing.T) {
 	}
 	if results := resultsFor(bodies, preBindMsgID); len(results) != 1 {
 		t.Fatalf("got %d results for the pre-bind msg_id, want 1 (the original only)", len(results))
+	}
+}
+
+// TestTemporaryBindResultIsReplayedToTheBoundUser: a bind that adopts a signed-in
+// permanent key answers for that user, so its resend gets the result again.
+// What ran before anyone was signed in stays unanswered.
+func TestTemporaryBindResultIsReplayedToTheBoundUser(t *testing.T) {
+	t.Parallel()
+	const user int64 = 7
+	const preBindMsgID, bindMsgID = 1 << 32, 2 << 32
+	bind := &tg.AuthBindTempAuthKeyRequest{}
+
+	for name, inContainer := range map[string]bool{"direct": false, "container": true} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			temp := distinctTempKey(t)
+			perm := rebindTestKey()
+			store := newTempBindKeyStore(perm.IntID(), user, temp)
+			h := &countingHandler{reply: func(c *mtproto.Conn, req *mtproto.Request, _ int) error {
+				if req.MsgID == bindMsgID {
+					store.bind(c.CipherAuthKeyID())
+					// Like the bind handler, which does not learn the owner.
+					c.MarkAuthorizationBinding()
+				}
+				return c.SendResult(req, &tg.BoolTrue{})
+			}}
+
+			var first bin.Encoder = bind
+			firstMsgID := int64(bindMsgID)
+			if inContainer {
+				body := encodeTL(t, bind)
+				first = &proto.MessageContainer{Messages: []proto.Message{
+					{ID: bindMsgID, SeqNo: 1, Bytes: len(body), Body: body},
+				}}
+				firstMsgID += 4
+			}
+			preBind := &tg.AuthSendCodeRequest{}
+			bodies := serveReplayFrames(t, store, h, temp,
+				clientFrame(t, temp, 42, preBindMsgID, preBind),
+				clientFrame(t, temp, 42, firstMsgID, first),
+				clientFrame(t, temp, 42, bindMsgID, bind),
+				clientFrame(t, temp, 42, preBindMsgID, preBind),
+			)
+
+			if got := h.calls[bindMsgID]; got != 1 {
+				t.Fatalf("bind handler ran %d times, want 1", got)
+			}
+			if results := resultsFor(bodies, bindMsgID); len(results) != 2 {
+				t.Errorf("got %d results for the bind, want 2 (original and resend)", len(results))
+			}
+			if results := resultsFor(bodies, preBindMsgID); len(results) != 1 {
+				t.Errorf("got %d results for the pre-bind msg_id, want 1 (the original only)", len(results))
+			}
+		})
 	}
 }
