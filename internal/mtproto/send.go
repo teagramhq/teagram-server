@@ -1341,7 +1341,7 @@ func (c *Conn) sendAnswer(ctx context.Context, t proto.MessageType, message bin.
 	if answered != 0 {
 		c.answeredLocked(answered)
 	}
-	return c.sendLockedWithWriteTime(ctx, t, &b, onWrite)
+	return c.sendLockedWithWriteTime(ctx, t, &b, onWrite, false)
 }
 
 // replyStamp records the write start of an answer the serve loop gives req. It
@@ -1357,15 +1357,17 @@ func (c *Conn) replyStamp(req *Request) func(time.Time) {
 // it to the transport. writeMu must be held: it guards both the session state
 // read here and the write itself.
 func (c *Conn) sendLocked(ctx context.Context, t proto.MessageType, b *bin.Buffer) error {
-	return c.sendLockedWithWriteTime(ctx, t, b, nil)
+	return c.sendLockedWithWriteTime(ctx, t, b, nil, false)
 }
 
 // onWrite, when set, runs once Send succeeds and gets the time the last socket
 // write of the message started. The client can have the message, and send its
 // next frame, from then on, even before Send returns; a frame received while the
 // message still waits to be written cannot be a reply to it. A transport that
-// cannot tell gives the time Send was called.
-func (c *Conn) sendLockedWithWriteTime(ctx context.Context, t proto.MessageType, b *bin.Buffer, onWrite func(time.Time)) error {
+// cannot tell gives the time Send was called. beforeLastByte, for a message
+// whose time bars later frames, moves that time to the write of its last byte,
+// so that frames received while the rest is stalled count as earlier.
+func (c *Conn) sendLockedWithWriteTime(ctx context.Context, t proto.MessageType, b *bin.Buffer, onWrite func(time.Time), beforeLastByte bool) error {
 	if err := c.writeContextError(ctx); err != nil {
 		return fmt.Errorf("send: %w", err)
 	}
@@ -1418,8 +1420,8 @@ func (c *Conn) sendLockedWithWriteTime(ctx context.Context, t proto.MessageType,
 			startedAt.Store(&now)
 		}
 		markStart()
-		if starter, ok := c.transport.(writeStarter); ok && starter.watchWrites(markStart) {
-			defer starter.watchWrites(nil)
+		if starter, ok := c.transport.(writeStarter); ok && starter.watchWrites(markStart, beforeLastByte) {
+			defer starter.watchWrites(nil, false)
 		}
 	}
 	err := c.transport.Send(ctx, b)
@@ -2072,7 +2074,7 @@ func (c *Conn) sendResult(req *Request, msg bin.Encoder, onSuccess func()) error
 				if stamp := c.replyStamp(req); stamp != nil {
 					stamp(startedAt)
 				}
-			})
+			}, removedUser)
 			if sendErr != nil {
 				req.rpcResult = RPCResultTransportFailure
 				return

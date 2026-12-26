@@ -2,8 +2,10 @@ package mtproto
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"io"
+	"net"
 	"net/netip"
 	"runtime"
 	"sync"
@@ -17,6 +19,7 @@ import (
 	"github.com/gotd/td/exchange"
 	"github.com/gotd/td/mt"
 	"github.com/gotd/td/proto"
+	"github.com/gotd/td/proto/codec"
 	"github.com/gotd/td/tg"
 	"github.com/gotd/td/tgerr"
 
@@ -487,7 +490,7 @@ type blockedWriteFrameConn struct {
 	atWrite      func()
 }
 
-func (c *blockedWriteFrameConn) watchWrites(hook func()) bool {
+func (c *blockedWriteFrameConn) watchWrites(hook func(), _ bool) bool {
 	c.atWrite = hook
 	return true
 }
@@ -1170,7 +1173,7 @@ func (c *slowAnswerConn) Close() error {
 	return c.queuedFrameConn.Close()
 }
 
-func (c *slowAnswerConn) watchWrites(hook func()) bool {
+func (c *slowAnswerConn) watchWrites(hook func(), _ bool) bool {
 	c.atWrite = hook
 	return true
 }
@@ -1279,5 +1282,99 @@ func TestFrameBoundaryIsTheSerialReplyWriteStart(t *testing.T) {
 				t.Logf("serve after the input ended: %v", err)
 			}
 		})
+	}
+}
+
+// A logOut answer stalls partway through its write when the peer is not reading.
+// The client cannot act on it before its last byte, so a frame received
+// meanwhile is queued behind it.
+func TestFrameReadWhileLogOutAnswerWriteStallsIsQueued(t *testing.T) {
+	t.Parallel()
+	const logoutID, nextID, ackID = 1 << 32, 2 << 32, 3 << 32
+	key := ackTestKey()
+	store := &logoutReadAheadAckStore{key: key}
+	store.user.Store(7)
+	var later atomic.Int32
+	dispatcher := NewDispatcher()
+	dispatcher.HandleFunc(tg.AuthLogOutRequestTypeID, func(c *Conn, req *Request) error {
+		store.user.Store(0)
+		return c.SendResult(req, &tg.BoolTrue{})
+	})
+	dispatcher.Fallback(HandlerFunc(func(c *Conn, req *Request) error {
+		later.Add(1)
+		return c.SendResult(req, &tg.BoolTrue{})
+	}))
+	server := New(exchange.PrivateKey{}, 2, store, UnpackInvoke(dispatcher), nil)
+
+	client, serverSide := net.Pipe()
+	t.Cleanup(func() {
+		if err := client.Close(); err != nil {
+			t.Errorf("close client: %v", err)
+		}
+	})
+	if err := client.SetDeadline(time.Now().Add(30 * time.Second)); err != nil {
+		t.Fatalf("set deadline: %v", err)
+	}
+	served := make(chan error, 1)
+	go func() {
+		conn, err := server.detectCodec(serverSide)
+		if err != nil {
+			served <- err
+			return
+		}
+		served <- server.serveConnModeWithDiagnostics(
+			t.Context(), t.Context(), conn, netip.Addr{}, nil, nil, true, server.handler, nil,
+		)
+	}()
+	send := func(msgID int64, body bin.Encoder) {
+		t.Helper()
+		if err := (codec.Intermediate{}).Write(client, &bin.Buffer{Buf: ackTestFrame(t, key, msgID, body)}); err != nil {
+			t.Fatalf("send %d: %v", msgID, err)
+		}
+	}
+	if _, err := client.Write(codec.IntermediateClientStart[:]); err != nil {
+		t.Fatalf("send codec tag: %v", err)
+	}
+	send(logoutID, &tg.AuthLogOutRequest{})
+	var created bin.Buffer
+	if err := (codec.Intermediate{}).Read(client, &created); err != nil {
+		t.Fatalf("read new_session_created: %v", err)
+	}
+
+	// Take the answer's length and the first byte of its payload, then stop.
+	var head [5]byte
+	if _, err := io.ReadFull(client, head[:]); err != nil {
+		t.Fatalf("read the start of the answer: %v", err)
+	}
+	send(nextID, &tg.HelpGetConfigRequest{})
+	// The reader takes this only once it has stamped the frame above.
+	send(ackID, &mt.MsgsAck{MsgIDs: []int64{1}})
+	if _, err := io.ReadFull(client, make([]byte, binary.LittleEndian.Uint32(head[:4])-1)); err != nil {
+		t.Fatalf("read the rest of the answer: %v", err)
+	}
+
+	cipher := crypto.NewClientCipher(crypto.DefaultRand())
+	for {
+		var b bin.Buffer
+		if err := (codec.Intermediate{}).Read(client, &b); err != nil {
+			if !errors.Is(err, io.EOF) {
+				t.Fatalf("read after the answer: %v, want the socket closed", err)
+			}
+			break
+		}
+		message, err := cipher.DecryptFromBuffer(key, &b)
+		if err != nil {
+			t.Fatalf("decrypt server frame: %v", err)
+		}
+		var result proto.Result
+		if result.Decode(&bin.Buffer{Buf: message.Data()}) == nil && result.RequestMessageID == nextID {
+			t.Fatal("the frame received during the stalled write was answered")
+		}
+	}
+	if err := <-served; err != nil {
+		t.Errorf("serve = %v, want a silent close", err)
+	}
+	if got := later.Load(); got != 0 {
+		t.Errorf("queued frame ran %d times, want 0", got)
 	}
 }

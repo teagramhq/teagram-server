@@ -11,28 +11,49 @@ import (
 // socket. That is later than the call to Send, which may wait before writing.
 type writeStarter interface {
 	// watchWrites runs hook as each socket write of a message starts, until a
-	// nil hook ends the watch. It reports whether it can.
-	watchWrites(hook func()) bool
+	// nil hook ends the watch. It reports whether it can. With beforeLastByte,
+	// each write is split and hook runs between the parts: a peer that is not
+	// reading stalls the first, and the message is not whole before the second.
+	watchWrites(hook func(), beforeLastByte bool) bool
 }
 
-// writeHook holds the hook of the send in progress.
+type writeWatch struct {
+	hook           func()
+	beforeLastByte bool
+}
+
+// writeHook holds the watch of the send in progress.
 type writeHook struct {
-	hook atomic.Pointer[func()]
+	watch atomic.Pointer[writeWatch]
 }
 
-func (h *writeHook) watchWrites(hook func()) bool {
+func (h *writeHook) watchWrites(hook func(), beforeLastByte bool) bool {
 	if hook == nil {
-		h.hook.Store(nil)
+		h.watch.Store(nil)
 	} else {
-		h.hook.Store(&hook)
+		h.watch.Store(&writeWatch{hook: hook, beforeLastByte: beforeLastByte})
 	}
 	return true
 }
 
-func (h *writeHook) run() {
-	if hook := h.hook.Load(); hook != nil {
-		(*hook)()
+// write passes p to conn under the watch. The caller holds the lock that keeps
+// other messages out of conn, so none can land between the parts of a split p.
+func (h *writeHook) write(conn net.Conn, p []byte) (int, error) {
+	watch := h.watch.Load()
+	if watch == nil {
+		return conn.Write(p)
 	}
+	head := 0
+	if watch.beforeLastByte && len(p) > 1 {
+		n, err := conn.Write(p[:len(p)-1])
+		if err != nil {
+			return n, err
+		}
+		head = n
+	}
+	watch.hook()
+	n, err := conn.Write(p[head:])
+	return head + n, err
 }
 
 // writeStartConn sits directly on a socket, beneath the codec.
@@ -42,8 +63,7 @@ type writeStartConn struct {
 }
 
 func (c *writeStartConn) Write(p []byte) (int, error) {
-	c.run()
-	return c.Conn.Write(p)
+	return c.write(c.Conn, p)
 }
 
 // writeStartTransport is the transport negotiated over a writeStartConn.

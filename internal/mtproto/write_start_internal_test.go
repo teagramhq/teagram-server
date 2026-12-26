@@ -72,6 +72,12 @@ func TestWriteStartHookRunsAtSocketWrite(t *testing.T) {
 	if !ok {
 		t.Fatalf("%T cannot tell when a write starts", conn)
 	}
+	watch := func(beforeLastByte bool) {
+		t.Helper()
+		if !starter.watchWrites(func() { sock.events = append(sock.events, "hook") }, beforeLastByte) {
+			t.Fatal("writes are not watched")
+		}
+	}
 	send := func() []string {
 		t.Helper()
 		sock.events = nil
@@ -83,15 +89,19 @@ func TestWriteStartHookRunsAtSocketWrite(t *testing.T) {
 		return sock.events
 	}
 
-	if !starter.watchWrites(func() { sock.events = append(sock.events, "hook") }) {
-		t.Fatal("writes are not watched")
-	}
+	watch(false)
 	// The length and the payload are written apart.
 	got := send()
 	if want := []string{"hook", "write", "hook", "write"}; len(got) < len(want) || !slices.Equal(got[len(got)-len(want):], want) || slices.Index(got, "hook") < 1 {
 		t.Errorf("events = %v, want the deadline and then %v", got, want)
 	}
-	starter.watchWrites(nil)
+	// Each write keeps its last byte until after the hook.
+	watch(true)
+	got = send()
+	if want := []string{"write", "hook", "write", "write", "hook", "write"}; len(got) < len(want) || !slices.Equal(got[len(got)-len(want):], want) {
+		t.Errorf("events with the last byte held = %v, want %v", got, want)
+	}
+	starter.watchWrites(nil, false)
 	if got := send(); slices.Contains(got, "hook") {
 		t.Errorf("events after the watch ended = %v, want no hook", got)
 	}
@@ -212,32 +222,36 @@ func TestWebSocketWriteStartHookWaitsForFrameLock(t *testing.T) {
 			return done
 		}
 		var writes atomic.Int32
-		watch := func() {
-			if !transport.watchWrites(func() { writes.Add(1) }) {
+		watch := func(beforeLastByte bool) {
+			if !transport.watchWrites(func() { writes.Add(1) }, beforeLastByte) {
 				t.Fatal("writes are not watched")
 			}
 		}
 
-		watch()
+		watch(false)
 		if err := <-ping(); err != nil {
 			t.Fatalf("ping: %v", err)
 		}
 		if got := writes.Load(); got != 0 {
 			t.Errorf("a pong ran the hook %d times, want 0", got)
 		}
-		transport.watchWrites(nil)
+		transport.watchWrites(nil, false)
 
 		release := make(chan struct{})
 		socket.gate.Store(&release)
 		pinged := ping() // its pong holds the frame lock at the stalled socket
 		synctest.Wait()
-		watch()
-		sent := make(chan error, 1)
-		go func() {
-			var b bin.Buffer
-			b.PutInt32(1)
-			sent <- transport.Send(ctx, &b)
-		}()
+		watch(false)
+		send := func() <-chan error {
+			done := make(chan error, 1)
+			go func() {
+				var b bin.Buffer
+				b.PutInt32(1)
+				done <- transport.Send(ctx, &b)
+			}()
+			return done
+		}
+		sent := send()
 		synctest.Wait()
 		if got := writes.Load(); got != 0 {
 			t.Errorf("hook ran %d times while the message waits for the frame lock, want 0", got)
@@ -252,6 +266,25 @@ func TestWebSocketWriteStartHookWaitsForFrameLock(t *testing.T) {
 		}
 		if err := <-pinged; err != nil {
 			t.Errorf("ping behind the stalled socket: %v", err)
+		}
+
+		// With the last byte held, a stalled message has not run the hook.
+		release = make(chan struct{})
+		socket.gate.Store(&release)
+		watch(true)
+		writes.Store(0)
+		sent = send()
+		synctest.Wait()
+		if got := writes.Load(); got != 0 {
+			t.Errorf("hook ran %d times while the message is stalled, want 0", got)
+		}
+		socket.gate.Store(nil)
+		close(release)
+		if err := <-sent; err != nil {
+			t.Fatalf("send with the last byte held: %v", err)
+		}
+		if got := writes.Load(); got != 2 {
+			t.Errorf("hook ran %d times with the last byte held, want 2", got)
 		}
 
 		if err := client.CloseNow(); err != nil && !isDisconnect(err) {

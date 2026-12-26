@@ -165,8 +165,8 @@ func (c *webSocketAcceptedConn) Write(p []byte) (int, error) {
 		c.messageLeft = binaryFrameSize(p)
 	}
 	if c.messageLeft > 0 {
-		c.writes.run()
 		c.messageLeft -= len(p)
+		return c.writes.write(c.Conn, p)
 	}
 	return c.Conn.Write(p)
 }
@@ -1052,8 +1052,8 @@ func (c webSocketDrainConn) preserveReadDeadlineForDrain() error {
 
 // watchWrites watches the accepted socket: a write into the WebSocket stream
 // can still wait for the library's locks.
-func (c webSocketDrainConn) watchWrites(hook func()) bool {
-	return c.writes != nil && c.writes.watchWrites(hook)
+func (c webSocketDrainConn) watchWrites(hook func(), beforeLastByte bool) bool {
+	return c.writes != nil && c.writes.watchWrites(hook, beforeLastByte)
 }
 
 func (c webSocketDrainConn) Close() error {
