@@ -1247,6 +1247,57 @@ func TestDependencyFailingDuringDispatchLookupReleasesHeldAcks(t *testing.T) {
 	}
 }
 
+// Dispatch works through a container under writeMu, which replies and pushes
+// wait for, so what one entry costs there must not grow with the container.
+func TestLargeHeldContainerIsNotRescannedPerEntry(t *testing.T) {
+	t.Parallel()
+	const session, entries, containerID, nestedID = 42, 50_000, 1 << 50, 1 << 51
+	for name, nested := range map[string]bool{"auth requests": false, "ahead of a nested change": true} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			c := NewTestConn(newRegistrationTestFrameConn(), ackTestKey())
+			c.setSession(session)
+			c.stopAcks()
+			var request bin.Encoder = &tg.AuthSignInRequest{}
+			if nested {
+				request = &tg.HelpGetConfigRequest{}
+			}
+			body := containerMessage(t, 0, request)
+			messages := make([]proto.Message, entries)
+			for i := range messages {
+				messages[i] = body
+				messages[i].ID = int64(i+1) << 32
+			}
+			dispatched := messages
+			if nested {
+				inner := make([]proto.Message, 0, entries+1)
+				inner = append(inner, containerMessage(t, int64(entries+1)<<32, &tg.AuthLogOutRequest{}))
+				for i := range entries {
+					m := body
+					m.ID = int64(entries+2+i) << 32
+					inner = append(inner, m)
+				}
+				last := containerMessage(t, nestedID, &proto.MessageContainer{Messages: inner})
+				messages = slices.Concat(messages, []proto.Message{last})
+			}
+			req := &Request{SessionID: session, MsgID: containerID, Buf: encodedBody(t, &proto.MessageContainer{Messages: messages})}
+			c.holdFrameAcks(req, true, func() time.Time { return time.Time{} })
+
+			start := time.Now()
+			c.queueContainerAcks(nil, containerID, messages)
+			for _, m := range dispatched {
+				entry := &Request{SessionID: session, MsgID: m.ID}
+				c.takeContainerEntry(m.ID)
+				c.startHeldChange(entry)
+				c.releaseUnanswered(entry)
+				if elapsed := time.Since(start); elapsed > 20*time.Second {
+					t.Fatalf("still at entry %d of %d after %s", m.ID>>32, entries, elapsed)
+				}
+			}
+		})
+	}
+}
+
 // A concurrent request finishing does not acknowledge what is behind a change
 // dispatch is still holding for another one.
 func TestFinishedRequestDoesNotAcknowledgePastAChangeAtABarrier(t *testing.T) {

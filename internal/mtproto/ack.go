@@ -438,7 +438,10 @@ func (c *Conn) admitAckBinding(s *Server) {
 // frame can still change the authorization.
 type frameHold struct {
 	session int64
-	pending []authorizationChange // guarded by writeMu
+	pending heldChanges // guarded by writeMu
+	// nested lists, per nested container by the first byte of its body, the
+	// changes inside it that may still run. Guarded by writeMu.
+	nested map[*byte][]int64
 	// kept is set once a change may have taken effect, or when the frame's
 	// changes cannot be listed. Guarded by writeMu.
 	kept bool
@@ -481,12 +484,8 @@ func (h *frameHold) active() *frameHold {
 // updateLapseLocked publishes lapses after pending or kept changed.
 func (h *frameHold) updateLapseLocked() {
 	var newest int64
-	for _, change := range h.pending {
-		if h.kept || change.running {
-			newest = 0
-			break
-		}
-		newest = max(newest, change.msgID)
+	if !h.kept && h.pending.running == 0 {
+		newest = h.pending.newest()
 	}
 	h.lapses.Store(newest)
 }
@@ -502,10 +501,10 @@ func (c *Conn) holdFrameAcks(req *Request, allowReCaptcha bool, oldestMsgTime fu
 	hold := &frameHold{session: c.sessionID, oldestMsgTime: oldestMsgTime, admission: req.ackAdmission}
 	hold.unlisted = changes.judge(c.AuthKeyID(), req.KeyKind, c.signUpClosed, oldestMsgTime(),
 		c.rpcReplay.answeredIn(c.authKey.IntID(), c.sessionID),
-		func(change authorizationChange) { hold.pending = append(hold.pending, change) })
+		hold.pending.add)
 	hold.kept = hold.unlisted
 	hold.updateLapseLocked()
-	if !hold.kept && len(hold.pending) == 0 {
+	if !hold.kept && len(hold.pending.byID) == 0 {
 		hold = nil
 	}
 	c.frameHold = hold
@@ -515,9 +514,7 @@ func (c *Conn) holdFrameAcks(req *Request, allowReCaptcha bool, oldestMsgTime fu
 // mayChangeLocked reports whether request msgID can still change the
 // authorization. writeMu must be held.
 func (h *frameHold) mayChangeLocked(msgID int64) bool {
-	return h.unlisted || slices.ContainsFunc(h.pending, func(change authorizationChange) bool {
-		return change.msgID == msgID
-	})
+	return h.unlisted || h.pending.byID[msgID] != nil
 }
 
 // eligibleLocked returns how many leading entries of a container are ahead of
@@ -542,19 +539,50 @@ func (h *frameHold) blocksLocked(m proto.Message, oldest time.Time) (bool, int64
 	if h.unlisted {
 		return true, 0
 	}
-	if isContainer(m) {
-		var container proto.MessageContainer
-		if err := container.Decode(&bin.Buffer{Buf: m.Body}); err != nil {
+	if !isContainer(m) {
+		return h.runnableLocked(m.ID, oldest)
+	}
+	// Every answer ahead of the container asks again, so it is opened once.
+	key := &m.Body[0]
+	changes, ok := h.nested[key]
+	if !ok {
+		if changes, ok = h.changesWithin(m, nil); !ok {
 			return true, 0
 		}
-		for _, inner := range container.Messages {
-			if blocks, lapses := h.blocksLocked(inner, oldest); blocks {
-				return true, lapses
-			}
+		if h.nested == nil {
+			h.nested = make(map[*byte][]int64)
 		}
-		return false, 0
 	}
-	return h.runnableLocked(m.ID, oldest)
+	// One that can no longer run never can again.
+	for ; len(changes) > 0; changes = changes[1:] {
+		if runnable, lapses := h.runnableLocked(changes[0], oldest); runnable {
+			h.nested[key] = changes
+			return true, lapses
+		}
+	}
+	// The walk passes it now, so it is not asked about again.
+	delete(h.nested, key)
+	return false, 0
+}
+
+// changesWithin appends the held changes inside nested container m to ids, and
+// reports false when it cannot be opened.
+func (h *frameHold) changesWithin(m proto.Message, ids []int64) ([]int64, bool) {
+	var container proto.MessageContainer
+	if err := container.Decode(&bin.Buffer{Buf: m.Body}); err != nil {
+		return ids, false
+	}
+	for _, inner := range container.Messages {
+		if isContainer(inner) {
+			var ok bool
+			if ids, ok = h.changesWithin(inner, ids); !ok {
+				return ids, false
+			}
+		} else if h.pending.byID[inner.ID] != nil {
+			ids = append(ids, inner.ID)
+		}
+	}
+	return ids, true
 }
 
 func isContainer(m proto.Message) bool {
@@ -569,16 +597,16 @@ func (h *frameHold) runnableLocked(msgID int64, oldest time.Time) (runnable bool
 	if h.unlisted {
 		return true, 0
 	}
-	for _, change := range h.pending {
-		switch {
-		case change.msgID != msgID:
-		case change.running || oldest.IsZero():
-			return true, 0
-		case !msgIDTime(msgID).Before(oldest):
-			return true, msgID
-		}
+	switch change, ok := h.pending.byID[msgID]; {
+	case !ok:
+		return false, 0
+	case change.running || oldest.IsZero():
+		return true, 0
+	case !msgIDTime(msgID).Before(oldest):
+		return true, msgID
+	default:
+		return false, 0
 	}
-	return false, 0
 }
 
 // earlierLapse returns the lapse that comes first, where 0 is none.
@@ -641,13 +669,12 @@ func (c *Conn) releaseWaitingLocked(h *frameHold) {
 		}
 	}
 	// A change dispatch has taken up is ahead of every waiting entry.
-	ahead := false
-	for _, change := range h.pending {
-		if !change.taken && !change.running {
-			continue
-		}
-		if runnable, at := h.runnableLocked(change.msgID, oldest); runnable {
+	ahead := h.pending.running > 0
+	for msgID := range h.pending.taken {
+		if runnable, at := h.runnableLocked(msgID, oldest); runnable {
 			ahead, lapses = true, earlierLapse(lapses, at)
+		} else {
+			delete(h.pending.taken, msgID)
 		}
 	}
 	for !ahead && len(h.waiting) > 0 {
@@ -718,11 +745,7 @@ func (c *Conn) takeContainerEntry(msgID int64) bool {
 	if hold == nil {
 		return true
 	}
-	for i := range hold.pending {
-		if hold.pending[i].msgID == msgID {
-			hold.pending[i].taken = true
-		}
-	}
+	hold.pending.take(msgID)
 	if n := len(hold.waiting); n > 0 && isContainer(hold.waiting[n-1][0]) {
 		return true
 	}
@@ -745,9 +768,10 @@ func (c *Conn) holdAdoptedChanges(req *Request, oldestMsgTime func() time.Time) 
 		c.rpcReplay.answeredIn(c.authKey.IntID(), c.sessionID),
 		func(change authorizationChange) {
 			if !hold.mayChangeLocked(change.msgID) {
-				hold.pending = append(hold.pending, change)
+				hold.pending.add(change)
 			}
 		})
+	hold.nested = nil
 	hold.updateLapseLocked()
 }
 
@@ -760,11 +784,7 @@ func (c *Conn) startHeldChange(req *Request) {
 	if hold == nil || hold.session != req.SessionID {
 		return
 	}
-	for i := range hold.pending {
-		if hold.pending[i].msgID == req.MsgID {
-			hold.pending[i].running = true
-		}
-	}
+	hold.pending.start(req.MsgID)
 	hold.updateLapseLocked()
 }
 
@@ -779,25 +799,21 @@ func (c *Conn) settleHeldLocked(session, msgID int64, result RPCResultClass) {
 		return
 	}
 	failed := result != "" && result != RPCResultSuccess
-	hold.pending = slices.DeleteFunc(hold.pending, func(change authorizationChange) bool {
-		if failed && change.after != 0 && change.after == msgID {
-			return true
-		}
-		if change.msgID != msgID {
-			return false
-		}
+	if failed {
+		hold.pending.removeDependents(msgID)
+	}
+	if hold.pending.byID[msgID] != nil {
 		switch result {
 		case "", RPCResultInvalidRequest, RPCResultUnauthenticated, RPCResultUnauthorized, RPCResultRateLimited:
-			return true
+			hold.pending.remove(msgID)
 		default:
 			// It succeeded, asked for the password or may have committed
 			// before failing.
 			hold.kept = true
-			return false
 		}
-	})
+	}
 	hold.updateLapseLocked()
-	if !hold.kept && len(hold.pending) == 0 {
+	if !hold.kept && len(hold.pending.byID) == 0 {
 		hold.released.Store(true)
 	}
 	c.releaseWaitingLocked(hold)
