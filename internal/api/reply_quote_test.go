@@ -233,6 +233,18 @@ func (q *quoteRoom) sendAlbum(sender store.User, caption string, replyTo *tg.Inp
 	return api.SendMultiMediaForTestWithDemoGeneralChat(q.s, sender.ID, q.albumRequest(sender, caption, replyTo))
 }
 
+// sendPoll sends a poll whose description is the given text.
+func (q *quoteRoom) sendPoll(sender store.User, description string, replyTo *tg.InputReplyToMessage, entities ...tg.MessageEntityClass) (bin.Encoder, error) {
+	req := &tg.MessagesSendMediaRequest{
+		Peer: q.peer(sender), Media: fixedPollMedia("Which option?", "one", "two"),
+		Message: description, RandomID: q.id(), Entities: entities,
+	}
+	if replyTo != nil {
+		req.SetReplyTo(replyTo)
+	}
+	return api.SendMediaForTest(q.s, sender.ID, q.blobs, api.TestMaxUserStorageBytes, req)
+}
+
 // pts is the point a later difference call reads from.
 func (q *quoteRoom) pts(viewer store.User) int {
 	q.t.Helper()
@@ -398,7 +410,7 @@ func TestReplyQuoteShownToBothSidesLiveAndAfterReload(t *testing.T) {
 func TestReplyQuoteOnEveryKindAndReadPath(t *testing.T) {
 	t.Parallel()
 	for _, kind := range quoteKinds {
-		for _, form := range []string{"text", "photo", "album"} {
+		for _, form := range []string{"text", "photo", "album", "poll"} {
 			t.Run(kind+" "+form, func(t *testing.T) {
 				t.Parallel()
 				q := newQuoteRoom(t, kind)
@@ -423,6 +435,8 @@ func TestReplyQuoteOnEveryKindAndReadPath(t *testing.T) {
 				case "album":
 					captions = []string{"answering", "answering second"}
 					enc, err = q.sendAlbum(q.replier, "answering", quoteOf(original.ID, quotedPart))
+				case "poll":
+					enc, err = q.sendPoll(q.replier, "answering", quoteOf(original.ID, quotedPart))
 				}
 				if err != nil {
 					t.Fatalf("send reply: %v", err)
@@ -489,6 +503,8 @@ func TestReplyQuoteRefused(t *testing.T) {
 				_, err = q.sendPhoto(q.replier, name, reply)
 				rpcError(t, err, "QUOTE_TEXT_INVALID")
 				_, err = q.sendAlbum(q.replier, name, reply)
+				rpcError(t, err, "QUOTE_TEXT_INVALID")
+				_, err = q.sendPoll(q.replier, name, reply)
 				rpcError(t, err, "QUOTE_TEXT_INVALID")
 			}
 			if after := len(q.history(q.author)); after != before {
@@ -633,6 +649,8 @@ func TestReplyQuoteUnreadableTargetIsNoOracle(t *testing.T) {
 			_, err = q.sendPhoto(q.replier, "probe", quoteOf(target, guess))
 			rpcError(t, err, "MESSAGE_ID_INVALID")
 			_, err = q.sendAlbum(q.replier, "probe", quoteOf(target, guess))
+			rpcError(t, err, "MESSAGE_ID_INVALID")
+			_, err = q.sendPoll(q.replier, "probe", quoteOf(target, guess))
 			rpcError(t, err, "MESSAGE_ID_INVALID")
 		}
 		if t.Failed() {
@@ -876,4 +894,45 @@ func TestReplyQuoteDropsRemovedCustomEmoji(t *testing.T) {
 	assertQuote(t, sent, original, "😀 b", 2, "removed emoji")
 	entities, _ = replyHeader(t, sent, "removed emoji").GetQuoteEntities()
 	assertEntities(t, entities, []tg.MessageEntityClass{&tg.MessageEntityBold{Offset: 0, Length: 4}}, "removed emoji")
+}
+
+func TestReplyQuoteOnSavedMessagesPoll(t *testing.T) {
+	t.Parallel()
+	q := newQuoteRoom(t, "private")
+	saved := &tg.InputPeerSelf{}
+	enc, err := api.SendMessageForTest(q.s, q.author.ID, &tg.MessagesSendMessageRequest{Peer: saved, Message: quoteOriginal, RandomID: q.id()})
+	if err != nil {
+		t.Fatalf("send original: %v", err)
+	}
+	original := sentMessages(t, enc)[0].ID
+	req := &tg.MessagesSendMediaRequest{Peer: saved, Media: fixedPollMedia("Which option?", "one", "two"), Message: "saved poll", RandomID: q.id()}
+	req.SetReplyTo(quoteOf(original, quotedPart))
+	// The second send is a transport retry and answers with the stored poll.
+	for _, where := range []string{"send", "retry"} {
+		enc, err = api.SendMediaForTest(q.s, q.author.ID, q.blobs, api.TestMaxUserStorageBytes, req)
+		if err != nil {
+			t.Fatalf("%s poll: %v", where, err)
+		}
+		assertQuote(t, sentMessages(t, enc)[0], original, quotedPart, quotedOffset, where)
+	}
+}
+
+// A poll keeps its description's formatting on the poll rather than the message
+// row, and a quote of the description takes it from there.
+func TestReplyQuoteTakesPollDescriptionFormatting(t *testing.T) {
+	t.Parallel()
+	for _, kind := range quoteKinds {
+		t.Run(kind, func(t *testing.T) {
+			t.Parallel()
+			q := newQuoteRoom(t, kind)
+			if _, err := q.sendPoll(q.author, quoteOriginal, nil, &tg.MessageEntityBold{Offset: 4, Length: 11}); err != nil {
+				t.Fatalf("send poll: %v", err)
+			}
+			original := q.find(q.replier, quoteOriginal).ID
+			sent := q.mustSend(q.replier, "about the poll", quoteOf(original, quotedPart))
+			assertQuote(t, sent, original, quotedPart, quotedOffset, "poll target")
+			entities, _ := replyHeader(t, sent, "poll target").GetQuoteEntities()
+			assertEntities(t, entities, []tg.MessageEntityClass{&tg.MessageEntityBold{Offset: 0, Length: 5}}, "poll target")
+		})
+	}
 }

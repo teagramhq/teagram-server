@@ -612,7 +612,7 @@ func TestOwnerWidthRefusalPrivatePollRollsBackLateRecipient(t *testing.T) {
 	pollsBefore := pollRowCount(t, s)
 	listener := listenForUpdateNotifications(t, s)
 
-	message, perOwner, poll, duplicate, err := s.SendUserPollMessage(ctx, sender.ID, recipient.ID, 1496901, "question", ordinaryPollDraft())
+	message, perOwner, poll, duplicate, err := s.SendUserPollMessage(ctx, sender.ID, recipient.ID, 1496901, "question", ordinaryPollDraft(), 0, store.QuoteRequest{})
 	if !errors.Is(err, store.ErrOwnerStateExhausted) {
 		t.Fatalf("private poll error = %v, want ErrOwnerStateExhausted", err)
 	}
@@ -637,7 +637,7 @@ func TestOwnerWidthRefusalSavedPollRollsBackExhaustedLocalID(t *testing.T) {
 	pollsBefore := pollRowCount(t, s)
 	listener := listenForUpdateNotifications(t, s)
 
-	message, pts, poll, duplicate, err := s.SendSavedPollMessage(ctx, owner.ID, 1496902, "question", ordinaryPollDraft())
+	message, pts, poll, duplicate, err := s.SendSavedPollMessage(ctx, owner.ID, 1496902, "question", ordinaryPollDraft(), 0, store.QuoteRequest{})
 	if !errors.Is(err, store.ErrOwnerStateExhausted) {
 		t.Fatalf("saved poll error = %v, want ErrOwnerStateExhausted", err)
 	}

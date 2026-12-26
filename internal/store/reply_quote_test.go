@@ -200,3 +200,60 @@ func TestStoredReplyQuoteOnEveryChannelRead(t *testing.T) {
 		check("peer dialogs", []store.ChannelMessage{*snapshot.Dialogs[0].ChannelMessage}, nil)
 	}
 }
+
+// Poll replies keep their quote, and a quote of a poll's description takes the
+// formatting the poll holds.
+func TestStoredReplyQuoteOnPolls(t *testing.T) {
+	t.Parallel()
+	f := newAlbumFixture(t)
+	ctx := context.Background()
+	mustUser(t, f.s, "+15559186020") // the server administrator
+	a, b := mustUser(t, f.s, "+15559186021"), mustUser(t, f.s, "+15559186022")
+	quote := store.QuoteRequest{Text: "brown fox"}
+	draft := ordinaryPollDraft()
+	draft.DescriptionEntities = quoteTargetEntities()
+
+	// Each helper sends one poll and returns the sender's stored message.
+	private := func(randomID int64, text string, poll store.PollDraft, replyTo int64, quoted store.QuoteRequest) store.Message {
+		t.Helper()
+		message, perOwner, _, _, err := f.s.SendUserPollMessage(ctx, a.ID, b.ID, randomID, text, poll, replyTo, quoted)
+		if err != nil || perOwner[b.ID] == 0 {
+			t.Fatalf("send private poll %q: %v", text, err)
+		}
+		return message
+	}
+	saved := func(randomID int64, text string, poll store.PollDraft, replyTo int64, quoted store.QuoteRequest) store.Message {
+		t.Helper()
+		message, pts, _, _, err := f.s.SendSavedPollMessage(ctx, a.ID, randomID, text, poll, replyTo, quoted)
+		if err != nil || pts == 0 {
+			t.Fatalf("send saved poll %q: %v", text, err)
+		}
+		return message
+	}
+
+	target := private(1, quoteTargetText, draft, 0, store.QuoteRequest{})
+	assertStoredQuote(t, private(2, "poll reply", ordinaryPollDraft(), target.LocalID, quote).Quote, "private poll")
+	history, err := f.s.History(ctx, b.ID, store.PeerTypeUser, a.ID, 0, 1)
+	if err != nil || len(history) != 1 {
+		t.Fatalf("recipient history = %d, %v", len(history), err)
+	}
+	assertStoredQuote(t, history[0].Quote, "private poll recipient")
+
+	target = saved(3, quoteTargetText, draft, 0, store.QuoteRequest{})
+	assertStoredQuote(t, saved(4, "saved poll reply", ordinaryPollDraft(), target.LocalID, quote).Quote, "saved poll")
+
+	channel, err := f.s.CreateChannel(ctx, a.ID, "Quotes", "", true)
+	if err != nil {
+		t.Fatalf("create megagroup: %v", err)
+	}
+	post := func(randomID int64, text string, poll store.PollDraft, replyTo int64, quoted store.QuoteRequest) store.ChannelMessage {
+		t.Helper()
+		message, _, pts, _, err := f.s.PostChannelPollAs(ctx, channel.ID, a.ID, randomID, text, poll, replyTo, quoted)
+		if err != nil || pts == 0 {
+			t.Fatalf("post poll %q: %v", text, err)
+		}
+		return message
+	}
+	root := post(5, quoteTargetText, draft, 0, store.QuoteRequest{})
+	assertStoredQuote(t, post(6, "channel poll reply", ordinaryPollDraft(), root.LocalID, quote).Quote, "channel poll")
+}

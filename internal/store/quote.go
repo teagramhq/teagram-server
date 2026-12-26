@@ -21,6 +21,10 @@ const maxQuoteLength = 1024
 // which the sender can read, does not hold.
 var ErrQuoteTextInvalid = errors.New("quote text invalid")
 
+// ErrReplyTargetInvalid is the ErrMessageInvalid of a reply target the sender
+// cannot use, for callers that answer their other invalid messages differently.
+var ErrReplyTargetInvalid = fmt.Errorf("reply target: %w", ErrMessageInvalid)
+
 // QuoteRequest is a client's untrusted selection of part of the message it
 // replies to. Offset counts UTF-16 units and only says which occurrence of Text
 // is meant. An empty Text quotes nothing.
@@ -175,7 +179,7 @@ func dialogReply(
 	ctx context.Context, qtx Querier, ownerID int64, peerType PeerType, peerID, replyToMsgID int64, request QuoteRequest,
 ) (*db.Message, quoteMatch, error) {
 	if replyToMsgID < 0 || replyToMsgID > int64(1<<31-1) {
-		return nil, quoteMatch{}, ErrMessageInvalid
+		return nil, quoteMatch{}, ErrReplyTargetInvalid
 	}
 	if replyToMsgID == 0 {
 		return nil, quoteMatch{}, nil
@@ -184,12 +188,25 @@ func dialogReply(
 		OwnerID: ownerID, LocalID: replyToMsgID, PeerType: int16(peerType), PeerID: peerID,
 	})
 	if errors.Is(err, pgx.ErrNoRows) {
-		return nil, quoteMatch{}, ErrMessageInvalid
+		return nil, quoteMatch{}, ErrReplyTargetInvalid
 	}
 	if err != nil {
 		return nil, quoteMatch{}, fmt.Errorf("reply target: %w", err)
 	}
-	match, err := matchQuote(request, target.Message, target.Entities)
+	// A poll keeps its description's formatting on the poll, not the message row.
+	formatting := target.Entities
+	if request.Text != "" {
+		poll, err := qtx.PollByMessage(ctx, db.PollByMessageParams{
+			OwnerID: ownerID, LocalID: replyToMsgID, PeerType: int16(peerType), PeerID: peerID,
+		})
+		switch {
+		case err == nil:
+			formatting = poll.DescriptionEntities
+		case !errors.Is(err, pgx.ErrNoRows):
+			return nil, quoteMatch{}, fmt.Errorf("reply target poll: %w", err)
+		}
+	}
+	match, err := matchQuote(request, target.Message, formatting)
 	if err != nil {
 		return nil, quoteMatch{}, err
 	}
@@ -249,12 +266,22 @@ func channelReply(
 		ChannelID: channelID, LocalID: replyToMsgID, UserID: fromID,
 	})
 	if errors.Is(err, pgx.ErrNoRows) {
-		return nil, quoteMatch{}, ErrMessageInvalid
+		return nil, quoteMatch{}, ErrReplyTargetInvalid
 	}
 	if err != nil {
 		return nil, quoteMatch{}, fmt.Errorf("reply_to_msg_id check: %w", err)
 	}
-	match, err := matchQuote(request, target.Message, target.Entities)
+	formatting := target.Entities
+	if request.Text != "" {
+		poll, err := qtx.PollByChannelMessage(ctx, db.PollByChannelMessageParams{ChannelID: channelID, LocalID: replyToMsgID})
+		switch {
+		case err == nil:
+			formatting = poll.DescriptionEntities
+		case !errors.Is(err, pgx.ErrNoRows):
+			return nil, quoteMatch{}, fmt.Errorf("reply target poll: %w", err)
+		}
+	}
+	match, err := matchQuote(request, target.Message, formatting)
 	if err != nil {
 		return nil, quoteMatch{}, err
 	}

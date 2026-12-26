@@ -369,8 +369,20 @@ func (h *handlers) handleSendMediaAfterReplyOnConn(c *mtproto.Conn, r *mtproto.R
 	if peerType == store.PeerTypeChannel && !isPoll && !isPhoto && !isSticker {
 		return nil, nil, nil, errPeerIDInvalid
 	}
+	// Media keeps its reply exactly as text does, so the same parse applies: a
+	// reply form naming another peer is turned away here, before the server
+	// assembles anything, while a reply target or quote the sender may not use is
+	// refused by the send transaction, which validates both under its locks. A
+	// channel reply form with no message id means "reply to this channel" and
+	// stores no parent, which is what the text path does with it.
+	replyTo, hasReplyTo := req.GetReplyTo()
+	replyToMsgID, err := replyToMessageID(replyTo, hasReplyTo, peerType, toID, r.UserID)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+
 	if isPoll {
-		return h.handleSendPollAfterReplyOnConn(c, r, &req, pollMedia, descriptionEntities, peerType, toID)
+		return h.handleSendPollAfterReplyOnConn(c, r, &req, pollMedia, descriptionEntities, peerType, toID, replyToMsgID)
 	}
 	if peerType == store.PeerTypeChat {
 		if err = h.requireMember(r.Ctx, toID, r.UserID); err != nil {
@@ -389,18 +401,6 @@ func (h *handlers) handleSendMediaAfterReplyOnConn(c *mtproto.Conn, r *mtproto.R
 		if err != nil {
 			return nil, nil, nil, err
 		}
-	}
-
-	// Media keeps its reply exactly as text does, so the same parse applies: a
-	// reply form naming another peer is turned away here, before the server
-	// assembles anything, while a reply target or quote the sender may not use is
-	// refused by the send transaction, which validates both under its locks. A
-	// channel reply form with no message id means "reply to this channel" and
-	// stores no parent, which is what the text path does with it.
-	replyTo, hasReplyTo := req.GetReplyTo()
-	replyToMsgID, err := replyToMessageID(replyTo, hasReplyTo, peerType, toID, r.UserID)
-	if err != nil {
-		return nil, nil, nil, err
 	}
 
 	// A channel photo retry resolves in the channel's own (channel_id,

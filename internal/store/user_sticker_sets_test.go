@@ -118,7 +118,7 @@ func TestPollDescriptionCustomEmojiFollowsPrivateMessageVisibility(t *testing.T)
 	fileIDs := []int64{removedItem.ID, deletedItem.ID}
 	files := []store.File{removedItem, deletedItem}
 	senderMessage, _, _, duplicate, err := s.SendUserPollMessage(
-		ctx, sender.ID, recipient.ID, 92201, "poll", pollDraftWithCustomEmojiIDs(fileIDs...),
+		ctx, sender.ID, recipient.ID, 92201, "poll", pollDraftWithCustomEmojiIDs(fileIDs...), 0, store.QuoteRequest{},
 	)
 	if err != nil || duplicate {
 		t.Fatalf("send private poll: duplicate=%t err=%v", duplicate, err)
@@ -172,7 +172,7 @@ func TestPollDescriptionCustomEmojiFollowsChannelVisibility(t *testing.T) {
 		t.Fatal(err)
 	}
 	post, _, _, duplicate, err := s.PostChannelPollAs(
-		ctx, channel.ID, sender.ID, 92202, "poll", pollDraftWithCustomEmojiIDs(fileIDs...),
+		ctx, channel.ID, sender.ID, 92202, "poll", pollDraftWithCustomEmojiIDs(fileIDs...), 0, store.QuoteRequest{},
 	)
 	if err != nil || duplicate {
 		t.Fatalf("post channel poll: duplicate=%t err=%v", duplicate, err)

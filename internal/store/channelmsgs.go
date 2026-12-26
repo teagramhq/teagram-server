@@ -834,10 +834,11 @@ func (s *Store) ChannelTextMessageRetryAs(
 // PostChannelPollAs atomically admits a poll as a channel post, stores its
 // canonical poll and links it to the shared channel message before commit.
 func (s *Store) PostChannelPollAs(
-	ctx context.Context, channelID, fromID, randomID int64, text string, draft PollDraft, rateLimits ...RateLimitCharge,
+	ctx context.Context, channelID, fromID, randomID int64, text string, draft PollDraft,
+	replyToMsgID int64, quote QuoteRequest, rateLimits ...RateLimitCharge,
 ) (ChannelMessage, Poll, int, bool, error) {
 	var poll Poll
-	message, pts, duplicate, err := s.postChannelMessage(ctx, channelID, fromID, text, randomID, nil, nil, 0, true, &draft, &poll, false, false, nil, QuoteRequest{}, rateLimits)
+	message, pts, duplicate, err := s.postChannelMessage(ctx, channelID, fromID, text, randomID, nil, nil, replyToMsgID, true, &draft, &poll, false, false, nil, quote, rateLimits)
 	return message, poll, pts, duplicate, err
 }
 

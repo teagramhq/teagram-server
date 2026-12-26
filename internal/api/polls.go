@@ -22,6 +22,7 @@ func (h *handlers) handleSendPollAfterReplyOnConn(
 	descriptionEntities []store.PollDescriptionEntity,
 	peerType store.PeerType,
 	peerID int64,
+	replyToMsgID int64,
 ) (bin.Encoder, *replyUpdate, func(), error) {
 	switch peerType {
 	case store.PeerTypeUser:
@@ -119,15 +120,27 @@ func (h *handlers) handleSendPollAfterReplyOnConn(
 	}
 
 	if peerType == store.PeerTypeChat {
-		return h.sendChatPoll(r, req, peerID, draft)
+		return h.sendChatPoll(r, req, peerID, draft, replyToMsgID)
 	}
 	if peerType == store.PeerTypeChannel {
-		return h.sendChannelPoll(r, req, peerID, draft, demoGeneralChatRateLimitCharges)
+		return h.sendChannelPoll(r, req, peerID, draft, replyToMsgID, demoGeneralChatRateLimitCharges)
 	}
 	if peerType == store.PeerTypeUser && peerID != r.UserID {
-		return h.sendPrivatePoll(c, r, req, peerID, draft)
+		return h.sendPrivatePoll(c, r, req, peerID, draft, replyToMsgID)
 	}
-	return h.sendSavedPoll(c, r, req, draft)
+	return h.sendSavedPoll(c, r, req, draft, replyToMsgID)
+}
+
+// pollReplyError answers the store's refusals of a poll's reply, which differ
+// from the answers to its other invalid messages.
+func pollReplyError(err error) (error, bool) {
+	switch {
+	case errors.Is(err, store.ErrReplyTargetInvalid):
+		return errMessageIDInvalid, true
+	case errors.Is(err, store.ErrQuoteTextInvalid):
+		return errQuoteTextInvalid, true
+	}
+	return nil, false
 }
 
 func (h *handlers) sendPrivatePoll(
@@ -136,9 +149,14 @@ func (h *handlers) sendPrivatePoll(
 	req *tg.MessagesSendMediaRequest,
 	peerID int64,
 	draft store.PollDraft,
+	replyToMsgID int64,
 ) (bin.Encoder, *replyUpdate, func(), error) {
 	attempt := beginSenderRPC(c, r)
-	sender, perOwner, poll, duplicate, err := h.store.SendUserPollMessage(r.Ctx, r.UserID, peerID, req.RandomID, req.Message, draft)
+	sender, perOwner, poll, duplicate, err := h.store.SendUserPollMessage(r.Ctx, r.UserID, peerID, req.RandomID, req.Message, draft, replyToMsgID, replyQuote(req.ReplyTo))
+	if refusal, ok := pollReplyError(err); ok {
+		clearSenderRPC(attempt)
+		return nil, nil, nil, refusal
+	}
 	if errors.Is(err, store.ErrMessageInvalid) {
 		clearSenderRPC(attempt)
 		return nil, nil, nil, errMediaInvalid
@@ -183,9 +201,13 @@ func (h *handlers) sendChannelPoll(
 	req *tg.MessagesSendMediaRequest,
 	channelID int64,
 	draft store.PollDraft,
+	replyToMsgID int64,
 	rateLimitCharges []store.RateLimitCharge,
 ) (bin.Encoder, *replyUpdate, func(), error) {
-	message, poll, pts, duplicate, err := h.store.PostChannelPollAs(r.Ctx, channelID, r.UserID, req.RandomID, req.Message, draft, rateLimitCharges...)
+	message, poll, pts, duplicate, err := h.store.PostChannelPollAs(r.Ctx, channelID, r.UserID, req.RandomID, req.Message, draft, replyToMsgID, replyQuote(req.ReplyTo), rateLimitCharges...)
+	if refusal, ok := pollReplyError(err); ok {
+		return nil, nil, nil, refusal
+	}
 	if slowModeWait, ok := errors.AsType[*store.SlowModeWaitError](err); ok {
 		return nil, nil, nil, rpcErr(420, slowModeWait.Error())
 	}
@@ -578,10 +600,15 @@ func (h *handlers) sendChatPoll(
 	req *tg.MessagesSendMediaRequest,
 	chatID int64,
 	draft store.PollDraft,
+	replyToMsgID int64,
 ) (bin.Encoder, *replyUpdate, func(), error) {
 	sender, perOwner, poll, duplicate, err := h.store.SendChatPollMessage(r.Ctx, store.FanOut{
 		ChatID: chatID, FromID: r.UserID, Text: req.Message, RandomID: req.RandomID, MediaRights: []string{"send_polls"},
+		ReplyToMsgID: replyToMsgID, Quote: replyQuote(req.ReplyTo),
 	}, draft)
+	if refusal, ok := pollReplyError(err); ok {
+		return nil, nil, nil, refusal
+	}
 	if errors.Is(err, store.ErrNotMember) {
 		return nil, nil, nil, errPeerIDInvalid
 	}
@@ -609,9 +636,14 @@ func (h *handlers) sendSavedPoll(
 	r *mtproto.Request,
 	req *tg.MessagesSendMediaRequest,
 	draft store.PollDraft,
+	replyToMsgID int64,
 ) (bin.Encoder, *replyUpdate, func(), error) {
 	attempt := beginSenderRPC(c, r)
-	sender, pts, poll, duplicate, err := h.store.SendSavedPollMessage(r.Ctx, r.UserID, req.RandomID, req.Message, draft)
+	sender, pts, poll, duplicate, err := h.store.SendSavedPollMessage(r.Ctx, r.UserID, req.RandomID, req.Message, draft, replyToMsgID, replyQuote(req.ReplyTo))
+	if refusal, ok := pollReplyError(err); ok {
+		clearSenderRPC(attempt)
+		return nil, nil, nil, refusal
+	}
 	if errors.Is(err, store.ErrUserDeleted) {
 		clearSenderRPC(attempt)
 		return nil, nil, nil, pollStoreError(err)

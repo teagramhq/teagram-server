@@ -73,7 +73,7 @@ func TestChannelWidthRefusalRejectsEveryPostKindAtomically(t *testing.T) {
 		{
 			name: "poll",
 			post: func(_ *testing.T, ctx context.Context, s *store.Store, channel store.Channel, creator store.User) (store.ChannelMessage, int, bool, error) {
-				message, _, pts, duplicate, err := s.PostChannelPollAs(ctx, channel.ID, creator.ID, 1498003, "refused poll", ordinaryPollDraft())
+				message, _, pts, duplicate, err := s.PostChannelPollAs(ctx, channel.ID, creator.ID, 1498003, "refused poll", ordinaryPollDraft(), 0, store.QuoteRequest{})
 				return message, pts, duplicate, err
 			},
 		},
@@ -225,7 +225,7 @@ func TestChannelWidthRefusalPtsOnlyPollCloseIsAtomic(t *testing.T) {
 	ctx := context.Background()
 	creator := mustUser(t, s, "+15551498006")
 	channel := mustChannel(t, s, creator.ID, "poll close refusal")
-	message, poll, pts, duplicate, err := s.PostChannelPollAs(ctx, channel.ID, creator.ID, 1498050, "poll", ordinaryPollDraft())
+	message, poll, pts, duplicate, err := s.PostChannelPollAs(ctx, channel.ID, creator.ID, 1498050, "poll", ordinaryPollDraft(), 0, store.QuoteRequest{})
 	if err != nil {
 		t.Fatalf("create channel poll: %v", err)
 	}

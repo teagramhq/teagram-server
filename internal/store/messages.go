@@ -489,8 +489,9 @@ func (s *Store) sendMessageWithMediaEntities(ctx context.Context, fromID, toID i
 // its canonical poll metadata. The sender's random_id and message copies share
 // the transaction with the poll, so retries cannot turn a poll into plain text.
 // Blocks decide a new poll as they decide SendMessage: a withheld poll stores
-// only the sender's copy and perOwner omits the recipient.
-func (s *Store) SendUserPollMessage(ctx context.Context, fromID, toID, randomID int64, text string, draft PollDraft) (sender Message, perOwner map[int64]int, poll Poll, duplicate bool, err error) {
+// only the sender's copy and perOwner omits the recipient. A reply and its quote
+// are decided as SendMessage decides them.
+func (s *Store) SendUserPollMessage(ctx context.Context, fromID, toID, randomID int64, text string, draft PollDraft, replyToMsgID int64, quoteRequest QuoteRequest) (sender Message, perOwner map[int64]int, poll Poll, duplicate bool, err error) {
 	if fromID <= 0 || toID <= 0 || fromID == toID {
 		return Message{}, nil, Poll{}, false, ErrMessageInvalid
 	}
@@ -555,7 +556,12 @@ func (s *Store) SendUserPollMessage(ctx context.Context, fromID, toID, randomID 
 			return Message{}, nil, Poll{}, false, fmt.Errorf("private poll random id lookup: %w", lookupErr)
 		}
 	}
-	if err = lockLiveUserStickerDocuments(ctx, qtx, positiveCustomEmojiDocumentIDs(draft.DescriptionEntities)...); err != nil {
+	target, match, err := dialogReply(ctx, qtx, fromID, PeerTypeUser, toID, replyToMsgID, quoteRequest)
+	if err != nil {
+		return Message{}, nil, Poll{}, false, err
+	}
+	quote, err := lockReplyDocuments(ctx, qtx, positiveCustomEmojiDocumentIDs(draft.DescriptionEntities), match)
+	if err != nil {
 		return Message{}, nil, Poll{}, false, err
 	}
 	if err = validateLiveUserCustomEmojiDocuments(ctx, qtx, positiveCustomEmojiDocumentIDs(draft.DescriptionEntities)...); err != nil {
@@ -564,6 +570,22 @@ func (s *Store) SendUserPollMessage(ctx context.Context, fromID, toID, randomID 
 	withhold, err := withholdDirectSend(ctx, qtx, fromID, toID)
 	if err != nil {
 		return Message{}, nil, Poll{}, false, err
+	}
+
+	var senderReplyTo, recipientReplyTo *int32
+	if target != nil {
+		id := int32(target.LocalID) //nolint:gosec // G115: validated Telegram message id fits int32
+		senderReplyTo = &id
+		if !withhold {
+			copyID, copyErr := recipientReplyID(ctx, qtx, fromID, toID, *target)
+			if copyErr != nil {
+				return Message{}, nil, Poll{}, false, copyErr
+			}
+			if copyID != 0 {
+				id := int32(copyID) //nolint:gosec // G115: validated Telegram message id fits int32
+				recipientReplyTo = &id
+			}
+		}
 	}
 
 	senderState, err := bumpState(ctx, qtx, fromID)
@@ -576,11 +598,14 @@ func (s *Store) SendUserPollMessage(ctx context.Context, fromID, toID, randomID 
 			return Message{}, nil, Poll{}, false, fmt.Errorf("bump private poll recipient: %w", err)
 		}
 	}
+	quoteText, quoteEntities, quoteOffset := quote.columns()
 	if err = qtx.InsertMessage(ctx, db.InsertMessageParams{
 		OwnerID: fromID, LocalID: senderState.LocalID, PeerType: int16(PeerTypeUser), PeerID: toID,
 		FromID: fromID, Message: text, Out: true, RandomID: randomID, PeerLocalID: recipientState.LocalID,
 		FanoutID: 0, ActionType: 0, ActionUserID: 0, FileID: 0,
-		ReplyToMsgID: nil, FwdFromID: nil, FwdDate: pgtype.Timestamptz{}, FwdChannelID: nil, FwdChannelPost: nil,
+		ReplyToMsgID: senderReplyTo, ReplyToTrusted: senderReplyTo != nil,
+		QuoteText: quoteText, QuoteEntities: quoteEntities, QuoteOffset: quoteOffset,
+		FwdFromID: nil, FwdDate: pgtype.Timestamptz{}, FwdChannelID: nil, FwdChannelPost: nil,
 	}); err != nil {
 		return Message{}, nil, Poll{}, false, fmt.Errorf("insert private poll sender copy: %w", err)
 	}
@@ -591,11 +616,14 @@ func (s *Store) SendUserPollMessage(ctx context.Context, fromID, toID, randomID 
 		return Message{}, nil, Poll{}, false, fmt.Errorf("upsert private poll sender dialog: %w", err)
 	}
 	if !withhold {
+		recipientQuoteText, recipientQuoteEntities, recipientQuoteOffset := quote.onTrusted(recipientReplyTo != nil).columns()
 		if err = qtx.InsertMessage(ctx, db.InsertMessageParams{
 			OwnerID: toID, LocalID: recipientState.LocalID, PeerType: int16(PeerTypeUser), PeerID: fromID,
 			FromID: fromID, Message: text, Out: false, RandomID: 0, PeerLocalID: senderState.LocalID,
 			FanoutID: 0, ActionType: 0, ActionUserID: 0, FileID: 0,
-			ReplyToMsgID: nil, FwdFromID: nil, FwdDate: pgtype.Timestamptz{}, FwdChannelID: nil, FwdChannelPost: nil,
+			ReplyToMsgID: recipientReplyTo, ReplyToTrusted: recipientReplyTo != nil,
+			QuoteText: recipientQuoteText, QuoteEntities: recipientQuoteEntities, QuoteOffset: recipientQuoteOffset,
+			FwdFromID: nil, FwdDate: pgtype.Timestamptz{}, FwdChannelID: nil, FwdChannelPost: nil,
 		}); err != nil {
 			return Message{}, nil, Poll{}, false, fmt.Errorf("insert private poll recipient copy: %w", err)
 		}
@@ -638,7 +666,7 @@ func (s *Store) SendUserPollMessage(ctx context.Context, fromID, toID, randomID 
 // SendSavedPollMessage writes a poll in Saved Messages and its poll rows in the
 // same transaction. The self-message and poll therefore either both commit or
 // neither does.
-func (s *Store) SendSavedPollMessage(ctx context.Context, userID, randomID int64, text string, draft PollDraft) (sender Message, pts int, poll Poll, duplicate bool, err error) {
+func (s *Store) SendSavedPollMessage(ctx context.Context, userID, randomID int64, text string, draft PollDraft, replyToMsgID int64, quoteRequest QuoteRequest) (sender Message, pts int, poll Poll, duplicate bool, err error) {
 	if userID <= 0 {
 		return Message{}, 0, Poll{}, false, ErrMessageInvalid
 	}
@@ -683,7 +711,12 @@ func (s *Store) SendSavedPollMessage(ctx context.Context, userID, randomID int64
 			return Message{}, 0, Poll{}, false, fmt.Errorf("saved poll random id lookup: %w", lookupErr)
 		}
 	}
-	if err = lockLiveUserStickerDocuments(ctx, qtx, positiveCustomEmojiDocumentIDs(draft.DescriptionEntities)...); err != nil {
+	target, match, err := dialogReply(ctx, qtx, userID, PeerTypeUser, userID, replyToMsgID, quoteRequest)
+	if err != nil {
+		return Message{}, 0, Poll{}, false, err
+	}
+	quote, err := lockReplyDocuments(ctx, qtx, positiveCustomEmojiDocumentIDs(draft.DescriptionEntities), match)
+	if err != nil {
 		return Message{}, 0, Poll{}, false, err
 	}
 	if err = validateLiveUserCustomEmojiDocuments(ctx, qtx, positiveCustomEmojiDocumentIDs(draft.DescriptionEntities)...); err != nil {
@@ -693,11 +726,19 @@ func (s *Store) SendSavedPollMessage(ctx context.Context, userID, randomID int64
 	if err != nil {
 		return Message{}, 0, Poll{}, false, fmt.Errorf("bump saved poll state: %w", err)
 	}
+	var replyTo *int32
+	if target != nil {
+		id := int32(target.LocalID) //nolint:gosec // G115: validated Telegram message id fits int32
+		replyTo = &id
+	}
+	quoteText, quoteEntities, quoteOffset := quote.columns()
 	if err = qtx.InsertMessage(ctx, db.InsertMessageParams{
 		OwnerID: userID, LocalID: b.LocalID, PeerType: int16(PeerTypeUser), PeerID: userID,
 		FromID: userID, Message: text, Out: true, RandomID: randomID, PeerLocalID: 0,
 		FanoutID: 0, ActionType: 0, ActionUserID: 0, FileID: 0,
-		ReplyToMsgID: nil, FwdFromID: nil, FwdDate: pgtype.Timestamptz{}, FwdChannelID: nil, FwdChannelPost: nil,
+		ReplyToMsgID: replyTo, ReplyToTrusted: replyTo != nil,
+		QuoteText: quoteText, QuoteEntities: quoteEntities, QuoteOffset: quoteOffset,
+		FwdFromID: nil, FwdDate: pgtype.Timestamptz{}, FwdChannelID: nil, FwdChannelPost: nil,
 	}); err != nil {
 		return Message{}, 0, Poll{}, false, fmt.Errorf("insert saved poll message: %w", err)
 	}
