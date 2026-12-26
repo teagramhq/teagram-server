@@ -1168,8 +1168,9 @@ SH
 run_seed_runner_oom_report_case
 
 # Runs one seed phase. live is the memory.stat the watcher samples while the seed
-# runs; the seed exits only after that sample, leaving far less in use. A nonzero
-# oom_kill is raised by the seed just before it fails.
+# runs; usage drops as soon as it has been read once, and the seed exits only
+# after that sample. A nonzero oom_kill is raised by the seed just before it
+# fails. The reported peak must cover every logged sample.
 run_seed_headroom_case() {
   local description=$1 live=$2 oom_kill=$3 expected=$4 pattern=$5 name=$6
   local fixture=$TMP_DIR/seed-headroom-$name report=$TMP_DIR/seed-headroom-$name.txt
@@ -1194,6 +1195,14 @@ source "$source_file"
 
 postgres_cgroup_dir() { printf '%s\n' "$fixture"; }
 
+# A spike that is gone by the next read of memory.stat.
+awk() {
+  local status=0
+  command awk "$@" || status=$?
+  [[ ${!#} != "$fixture/memory.stat" ]] || cp "$fixture/memory.stat.after" "$fixture/memory.stat"
+  return "$status"
+}
+
 compose() {
   case ${1:-} in
     ps) printf 'postgres-container\n' ;;
@@ -1203,7 +1212,6 @@ compose() {
         ((++waited < 1000)) || return 3
         command sleep 0.01
       done
-      cp "$fixture/memory.stat.after" "$fixture/memory.stat"
       ((oom_kill == 0)) && return 0
       printf 'low 0\nhigh 0\nmax 1\noom 1\noom_kill %s\n' "$oom_kill" > "$fixture/memory.events.tmp"
       mv "$fixture/memory.events.tmp" "$fixture/memory.events"
@@ -1247,7 +1255,11 @@ SH
   local status=0
   bash "$harness" "$fixture" "$SCRIPT_DIR/seed-memory-watch.sh" "$report" "$oom_kill" \
     > "$output" 2>&1 || status=$?
-  if [[ $status == "$expected" ]] && grep -Eq "$pattern" "$report"; then
+  if [[ $status == "$expected" ]] && grep -Eq "$pattern" "$report" &&
+    awk '{ split("", kv); for (i = 2; i <= NF; i++) { split($i, f, "="); kv[f[1]] = f[2] } }
+      $1 == "seed-sample" { sum = kv["anon"] + kv["shmem"] + kv["kernel"]; if (sum > logged) logged = sum }
+      $1 == "seed-postgres-headroom" { peak = kv["unreclaimable"] + 0 }
+      END { exit logged > peak }' "$report"; then
     ok "$description"
   else
     not_ok "$description"
@@ -1281,6 +1293,7 @@ run_seed_unsampled_case() {
   local output=$TMP_DIR/seed-headroom-unsampled.out status=0
   mkdir -p "$fixture"
   printf 'oom_kill 0\n' > "$fixture/memory.events"
+  printf '0\n' > "$fixture/memory.current"
   printf 'anon 1000000\nkernel 0\nshmem 0\n' > "$fixture/memory.stat"
   printf '71303168\n' > "$fixture/memory.max"
   # shellcheck disable=SC2016

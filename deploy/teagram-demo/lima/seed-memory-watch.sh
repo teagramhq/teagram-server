@@ -45,17 +45,20 @@ postgres_memory_line() {
 }
 
 # anon, shmem and kernel memory: what the kernel cannot reclaim under the cap.
+# Sums a postgres_memory_line, so the figure gated is the figure logged.
 postgres_unreclaimable_bytes() {
-  awk '($1 == "anon" || $1 == "shmem" || $1 == "kernel") && $2 ~ /^[0-9]+$/ {
-      sum += $2; found += !seen[$1]++ }
-    END { if (found != 3) exit 1; printf "%.0f\n", sum }' "$1/memory.stat"
+  awk '{ for (i = 1; i <= NF; i++)
+      if ($i ~ /^(anon|shmem|kernel)=[0-9]+$/) {
+        split($i, kv, "="); sum += kv[2]; found += !seen[kv[1]]++ } }
+    END { if (found != 3) exit 1; printf "%.0f\n", sum }' <<<"$1"
 }
 
 # Reports a seed phase's PostgreSQL headroom and fails by name when it is too
 # small, including when the seed itself only saw a failed query.
 report_postgres_seed_headroom() {
-  local cgroup=$1 phase=$2 oom_kill_start=$3 current limit oom_kill peak headroom
-  if ! current=$(postgres_unreclaimable_bytes "$cgroup") ||
+  local cgroup=$1 phase=$2 oom_kill_start=$3 line current limit oom_kill peak headroom
+  if ! line=$(postgres_memory_line "$cgroup" 0 "$phase") ||
+    ! current=$(postgres_unreclaimable_bytes "$line") ||
     ! limit=$(<"$cgroup/memory.max") || [[ ! $limit =~ ^[0-9]+$ ]] ||
     ! oom_kill=$(postgres_oom_kill_count "$cgroup"); then
     printf 'FAIL PostgreSQL memory headroom phase=%s: could not read the cgroup\n' \
@@ -228,7 +231,7 @@ watch_seed_postgres() {
       return 1
     fi
     if ! line=$(postgres_memory_line "$cgroup" "$seconds" "$phase") ||
-      ! unreclaimable=$(postgres_unreclaimable_bytes "$cgroup"); then
+      ! unreclaimable=$(postgres_unreclaimable_bytes "$line"); then
       printf 'FAIL PostgreSQL memory headroom phase=%s: could not sample the cgroup\n' \
         "$phase" | tee -a "$REPORT_FILE" >&2
       if ! kill_seed_container; then
