@@ -1,6 +1,7 @@
 package mtproto
 
 import (
+	"cmp"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -21,6 +22,7 @@ import (
 	"github.com/gotd/td/mt"
 	"github.com/gotd/td/mtproto"
 	"github.com/gotd/td/proto"
+	"github.com/gotd/td/tg"
 	"github.com/gotd/td/tgerr"
 	"github.com/gotd/td/transport"
 
@@ -91,17 +93,20 @@ func classifySendError(classification, err error) error {
 // Conn is a single served MTProto connection: the transport plus the crypto and
 // message-ID state needed to encrypt and send responses on the active session.
 type Conn struct {
-	transport            transport.Conn
-	shutdown             *serverShutdown
-	peerCancels          *peerCancelBudget
-	cipher               crypto.Cipher
-	msgID                mtproto.MessageIDSource
-	clock                clock.Clock
-	writeTimeout         time.Duration
-	log                  *slog.Logger
-	connectionID         string
-	openedAt             time.Time
-	listenerPath         ListenerPath
+	transport    transport.Conn
+	shutdown     *serverShutdown
+	peerCancels  *peerCancelBudget
+	cipher       crypto.Cipher
+	msgID        mtproto.MessageIDSource
+	clock        clock.Clock
+	writeTimeout time.Duration
+	log          *slog.Logger
+	connectionID string
+	openedAt     time.Time
+	listenerPath ListenerPath
+	// signUpClosed records that the listener refuses every auth.signUp. Set
+	// before the peer reader starts.
+	signUpClosed         bool
 	registry             atomic.Pointer[SessionRegistry]
 	accountActivityTouch atomic.Pointer[accountActivityTouchState]
 	// declaredLayer and declaredLayerSet store the most recent invokeWithLayer
@@ -122,6 +127,13 @@ type Conn struct {
 	writeMu   sync.Mutex
 	authKey   crypto.AuthKey
 	sessionID int64
+	// sessionCreated is published atomically and keeps server pushes behind the
+	// new_session_created write for the current admitted frame. Writers still
+	// hold writeMu while replacing it.
+	sessionCreated atomic.Pointer[sessionCreatedBarrier]
+	// Pushes queued behind a session notice keep their order through the write,
+	// even if the serve loop has already moved on to the next frame.
+	sessionPushTail atomic.Pointer[sessionPushWaiter]
 	// owner is the user this conn's auth key is currently bound to, 0 for none.
 	// Delivery addresses every push to an owner, so a push built for the user
 	// who held the key a moment ago is dropped instead of written.
@@ -147,6 +159,9 @@ type Conn struct {
 	// authorizationBindingRecorded is set by a committed binding handler and
 	// reset before each frame is dispatched. It gates the post-dispatch key read.
 	authorizationBindingRecorded bool
+	// bindResultMsgID is the latest answered bind whose stored result has no
+	// owner yet. Owned by the serve loop.
+	bindResultMsgID int64
 	// bindAdmission applies the limits a frame on the permanent key it resolved
 	// to must meet before a later container entry dispatches. The frame sets it
 	// before dispatch, because the connection's cap and pending-login hold live
@@ -237,9 +252,12 @@ type Conn struct {
 	// so the peer reader can distinguish an expired local write from peer loss.
 	activeWriteDeadline     time.Time
 	writeDeadlineGeneration uint64
-	startPeerRead           func()
-	frameReceivedAt         time.Time
-	concurrentRPCs          concurrentRPCSet
+	onFrameAdmitted         func(hold *frameHold)
+	frameHold               *frameHold // the latest admitted frame's; guarded by writeMu
+	// answerSignal wakes the peer reader after a request is answered.
+	answerSignal    chan struct{}
+	frameReceivedAt time.Time
+	concurrentRPCs  concurrentRPCSet
 
 	// dialogFilterRecovery is connection-local coverage state for content-free
 	// folder invalidations. Its immutable snapshots are replaced with CAS so a
@@ -252,6 +270,13 @@ type Conn struct {
 	rpcOutcomes    [64]rpcOutcome
 	rpcOutcomeNext int
 	rpcOutcomeSize int
+	// lastUserRemovedResultAt is when the last byte was written of the answer to
+	// the request that took the key's user away: a self-revocation or a staged
+	// password login. Other RPC results cannot move this boundary.
+	lastUserRemovedResultAt atomic.Int64
+	// serveReplyAt is when the last byte was written of the latest answer the serve
+	// loop gave. A frame received before it waited behind the request it answers.
+	serveReplyAt atomic.Int64
 
 	// pendingAcks holds the client content messages still owed an
 	// acknowledgement, with their RPC constructor for failure diagnostics, and
@@ -268,6 +293,14 @@ type Conn struct {
 	// rpcReplay answers retransmitted requests without running them again.
 	// It is guarded by writeMu and, unlike rpcOutcomes, survives owner changes.
 	rpcReplay rpcReplayCache
+	// rpcOwners is guarded by writeMu and never reset.
+	rpcOwners rpcOwnerLedger
+	// Each replay rejection line has its own sampler, so a flood of one cannot
+	// hide another.
+	otherAuthorizationLog logSampler
+	otherUserResultLog    logSampler
+	forgottenRequestLog   logSampler
+	duplicateRequestLog   logSampler
 }
 
 func (c *Conn) setDeclaredLayer(layer int) {
@@ -339,6 +372,69 @@ type recoveryBinding struct {
 	Owner     int64
 	AuthKeyID int64
 	Session   int64
+}
+
+// sessionCreatedBarrier covers the new_session_created decision and any
+// pending layer declaration in the frame.
+type sessionCreatedBarrier struct {
+	done      chan struct{}
+	completed atomic.Bool
+	err       error
+	layerOnly chan struct{}
+}
+
+var (
+	errSessionCreatedBarrierUnavailable = errors.New("session-created barrier unavailable")
+	errSessionCreatedBarrierReplaced    = errors.New("session-created barrier replaced before completion")
+)
+
+func (b *sessionCreatedBarrier) complete(err error) {
+	if !b.completed.CompareAndSwap(false, true) {
+		return
+	}
+	b.err = err
+	close(b.done)
+}
+
+func (b *sessionCreatedBarrier) wait(ctx context.Context) error {
+	select {
+	case <-b.done:
+		return b.err
+	default:
+	}
+	select {
+	case <-b.done:
+		return b.err
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// Only the serve loop advances the barrier. Several entries can precede
+// the declaration, including entries inside nested containers.
+func (b *sessionCreatedBarrier) allowIndependentPushes() {
+	select {
+	case <-b.layerOnly:
+	default:
+		close(b.layerOnly)
+	}
+}
+
+func (b *sessionCreatedBarrier) waitForPush(ctx context.Context, enc bin.Encoder) error {
+	if b.completed.Load() {
+		return b.wait(ctx)
+	}
+	select {
+	case <-b.done:
+		return b.err
+	case <-b.layerOnly:
+		if layercompat.DependsOnLayer(enc) {
+			return b.wait(ctx)
+		}
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 type rpcOutcome struct {
@@ -839,6 +935,7 @@ func (c *Conn) setOwnerLocked(userID int64) {
 	}
 	previous := c.owner
 	c.owner = userID
+	c.ackBinding.Store(nil)
 	c.recoveryBinding.Store(&recoveryBinding{Owner: userID, AuthKeyID: c.authKeyID.Load(), Session: c.sessionID})
 	c.lastPushedPts.Store(0)
 	c.pendingRPCOwner = 0
@@ -873,10 +970,22 @@ func newConn(
 		writeTimeout: writeTimeout,
 		log:          log,
 		pushDrained:  make(chan struct{}),
+		answerSignal: make(chan struct{}, 1),
 	}
+	conn.sessionCreated.Store(readySessionCreatedBarrier())
 	conn.dialogFilterRecovery.Store(&dialogFilterRecovery{firstDifference: true})
 	conn.recoveryBinding.Store(&recoveryBinding{})
 	return conn
+}
+
+func pendingSessionCreatedBarrier() *sessionCreatedBarrier {
+	return &sessionCreatedBarrier{done: make(chan struct{}), layerOnly: make(chan struct{})}
+}
+
+func readySessionCreatedBarrier() *sessionCreatedBarrier {
+	barrier := pendingSessionCreatedBarrier()
+	barrier.complete(nil)
+	return barrier
 }
 
 // setKey binds the connection to the auth key for the frame being handled.
@@ -907,7 +1016,9 @@ func (c *Conn) setKeyWithIdentity(resolution AuthKeyResolution) {
 		expiresAt = resolution.expiresAt.UnixNano()
 	}
 	c.temporaryExpiresAt.Store(expiresAt)
-	c.ackBinding.Store(&readAheadAckBinding{key: key, session: c.sessionID})
+	if b := c.ackBinding.Load(); b != nil && !b.matches(resolution) {
+		c.ackBinding.Store(nil)
+	}
 	c.recoveryBinding.Store(&recoveryBinding{Owner: c.owner, AuthKeyID: authorizationID, Session: c.sessionID})
 	if c.owner != 0 && (c.owner != resolution.userID || authChanged) {
 		c.setOwnerLocked(0)
@@ -928,7 +1039,7 @@ func (c *Conn) setKeyWithIdentity(resolution AuthKeyResolution) {
 	// their first execution, a committed bind still answers invokeAfterMsg in the
 	// next frame, and a queued RPC is still acknowledged during a slow one.
 	if cipherChanged {
-		c.rpcReplay.reset(cipherKeyID, c.sessionID)
+		c.switchReplayLocked(cipherKeyID, c.sessionID)
 		c.resetRPCOutcomesLocked()
 		c.pendingAcks = nil
 	}
@@ -938,17 +1049,50 @@ func (c *Conn) setKeyWithIdentity(resolution AuthKeyResolution) {
 // setSession records the client session id for subsequent server writes.
 func (c *Conn) setSession(id int64) {
 	c.writeMu.Lock()
+	c.setSessionLocked(id)
+	c.writeMu.Unlock()
+}
+
+// setSessionForDispatch updates the session and closes the window in which a
+// push could precede this frame's new_session_created decision. It runs only
+// after the frame's MAC has verified.
+func (c *Conn) setSessionForDispatch(id int64) *sessionCreatedBarrier {
+	c.writeMu.Lock()
+	c.setSessionLocked(id)
+	barrier := pendingSessionCreatedBarrier()
+	c.sessionCreated.Store(barrier)
+	c.writeMu.Unlock()
+	return barrier
+}
+
+func (c *Conn) setSessionLocked(id int64) {
 	changed := c.sessionID != id
 	c.sessionID = id
-	c.ackBinding.Store(&readAheadAckBinding{key: c.authKey, session: id})
 	c.recoveryBinding.Store(&recoveryBinding{Owner: c.owner, AuthKeyID: c.authKeyID.Load(), Session: id})
 	if changed {
+		c.ackBinding.Store(nil)
 		c.resetDialogFilterRecoveryLocked(c.owner, id)
 		c.resetRPCOutcomesLocked()
 		c.pendingAcks = nil
-		c.rpcReplay.reset(c.authKey.IntID(), id)
+		c.switchReplayLocked(c.authKey.IntID(), id)
 	}
-	c.writeMu.Unlock()
+}
+
+// completeSessionCreated wakes waiters on the frame's barrier. If a later
+// frame replaced it, the old barrier still completes so its waiters can retry;
+// the caller receives an error for the violated serve-loop invariant.
+func (c *Conn) completeSessionCreated(barrier *sessionCreatedBarrier, err error) error {
+	if barrier == nil {
+		return nil
+	}
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+	if c.sessionCreated.Load() != barrier {
+		barrier.complete(err)
+		return errSessionCreatedBarrierReplaced
+	}
+	barrier.complete(err)
+	return nil
 }
 
 func (c *Conn) resetDialogFilterRecoveryLocked(owner, session int64) {
@@ -1178,12 +1322,13 @@ func (c *Conn) RPCDependencyOutcome(session, dependency, current int64) (found, 
 // The encrypt+write and the session-state reads it depends on are serialized by
 // writeMu so reply and Push writes never interleave on one socket.
 func (c *Conn) send(ctx context.Context, t proto.MessageType, message bin.Encoder) error {
-	return c.sendAnswer(ctx, t, message, 0)
+	return c.sendAnswer(ctx, t, message, 0, nil)
 }
 
 // sendAnswer is send for a response to the client message answered, which the
-// response acknowledges; 0 answers nothing.
-func (c *Conn) sendAnswer(ctx context.Context, t proto.MessageType, message bin.Encoder, answered int64) error {
+// response acknowledges; 0 answers nothing. onWrite is as for
+// sendLockedWithWriteTime.
+func (c *Conn) sendAnswer(ctx context.Context, t proto.MessageType, message bin.Encoder, answered int64, onWrite func(time.Time)) error {
 	ctx, cancel := c.boundedWriteContext(ctx)
 	defer cancel()
 
@@ -1197,13 +1342,33 @@ func (c *Conn) sendAnswer(ctx context.Context, t proto.MessageType, message bin.
 	if answered != 0 {
 		c.answeredLocked(answered)
 	}
-	return c.sendLocked(ctx, t, &b)
+	return c.sendLockedWithWriteTime(ctx, t, &b, onWrite, onWrite != nil)
+}
+
+// replyStamp records when the last byte of an answer the serve loop gives req
+// was written. It
+// is nil for one written off the loop, which no frame waits behind.
+func (c *Conn) replyStamp(req *Request) func(time.Time) {
+	if req.offServeLoop {
+		return nil
+	}
+	return func(startedAt time.Time) { c.serveReplyAt.Store(startedAt.UnixNano()) }
 }
 
 // sendLocked encrypts an already-encoded body under the session key and writes
 // it to the transport. writeMu must be held: it guards both the session state
 // read here and the write itself.
 func (c *Conn) sendLocked(ctx context.Context, t proto.MessageType, b *bin.Buffer) error {
+	return c.sendLockedWithWriteTime(ctx, t, b, nil, false)
+}
+
+// onWrite, when set, runs once Send succeeds and gets the time the last socket
+// write of the message started. A transport that cannot tell gives the time Send
+// was called. beforeLastByte, for a message whose time bars later frames, moves
+// that time to the write of its last byte: the client can have the message, and
+// send its next frame, only from then on, even before Send returns, so a frame
+// received while the message waits or is stalled partway counts as earlier.
+func (c *Conn) sendLockedWithWriteTime(ctx context.Context, t proto.MessageType, b *bin.Buffer, onWrite func(time.Time), beforeLastByte bool) error {
 	if err := c.writeContextError(ctx); err != nil {
 		return fmt.Errorf("send: %w", err)
 	}
@@ -1248,8 +1413,23 @@ func (c *Conn) sendLocked(ctx context.Context, t proto.MessageType, b *bin.Buffe
 		c.markWriteDeadlineExpired(writeGeneration)
 	})
 	defer writeDeadlineTimer.Stop()
+	// Atomic: a write outside writeMu can run the hook while this send waits.
+	var startedAt atomic.Pointer[time.Time]
+	if onWrite != nil {
+		markStart := func() {
+			now := time.Now()
+			startedAt.Store(&now)
+		}
+		markStart()
+		if starter, ok := c.transport.(writeStarter); ok && starter.watchWrites(markStart, beforeLastByte) {
+			defer starter.watchWrites(nil, false)
+		}
+	}
 	err := c.transport.Send(ctx, b)
 	writeDeadlineExpired := !time.Now().Before(writeDeadline)
+	if err == nil && onWrite != nil {
+		onWrite(*startedAt.Load())
+	}
 	c.finishWriteDeadline(writeGeneration, err != nil && writeDeadlineExpired)
 	if err != nil {
 		wrapped := markRequestFailureCause(requestFailureTransport, fmt.Errorf("send: %w", err))
@@ -1321,6 +1501,18 @@ func (c *Conn) boundedWriteContext(ctx context.Context) (context.Context, contex
 		return ctx, func() {}
 	}
 	return c.shutdown.boundedWriteContext(ctx)
+}
+
+// keyKind classifies the key the current frame was encrypted with.
+func (c *Conn) keyKind() AuthKeyKind {
+	switch {
+	case !c.temporaryKey.Load():
+		return AuthKeyPermanent
+	case c.AuthKeyID() == c.CipherAuthKeyID():
+		return AuthKeyTemporaryUnbound
+	default:
+		return AuthKeyTemporaryBound
+	}
 }
 
 // temporaryKeyExpired reports whether the connection's bound temporary key has
@@ -1418,16 +1610,106 @@ func (c *Conn) pushTo(ctx context.Context, owner, authKeyID, sessionID int64, ch
 	if c.temporaryKeyExpired() {
 		return false, nil
 	}
-	c.pushDeliveryMu.RLock()
-	defer c.pushDeliveryMu.RUnlock()
 	ctx, cancel := c.boundedWriteContext(ctx)
 	defer cancel()
 
+	push := sessionPush{conn: c}
+	defer push.finish()
+	if err := push.wait(ctx, enc); err != nil {
+		return false, fmt.Errorf("push [%T]: %w", enc, c.notAttemptedPushError(enc, err))
+	}
+	if c.temporaryKeyExpired() {
+		return false, nil
+	}
+	pushed, _, err := c.pushToReadySession(ctx, owner, authKeyID, sessionID, checkBinding, enc, pts, &push, nil)
+	return pushed, err
+}
+
+// A waiter publishes its predecessor by closing done. Normally the
+// predecessor has already finished and is nil. Cancellation while queued
+// passes the unfinished predecessor on to the next push.
+type sessionPushWaiter struct {
+	done     chan struct{}
+	previous *sessionPushWaiter
+}
+
+type sessionPush struct {
+	conn    *Conn
+	waiter  *sessionPushWaiter
+	barrier *sessionCreatedBarrier
+}
+
+func (p *sessionPush) finish() {
+	w := p.waiter
+	if w == nil {
+		return
+	}
+	close(w.done)
+	// Remove a canceled tail without losing a predecessor still writing.
+	for p.conn.sessionPushTail.CompareAndSwap(w, w.previous) && w.previous != nil {
+		w = w.previous
+		select {
+		case <-w.done:
+		default:
+			return
+		}
+	}
+}
+
+func (p *sessionPush) wait(ctx context.Context, enc bin.Encoder) error {
+	c := p.conn
+	for {
+		barrier := c.sessionCreated.Load()
+		if barrier == nil {
+			return errSessionCreatedBarrierUnavailable
+		}
+		// Avoid queueing on an established session. A push retrying after
+		// session replacement keeps its original place in the queue.
+		if p.waiter == nil && (!barrier.completed.Load() || c.sessionPushTail.Load() != nil) {
+			w := &sessionPushWaiter{done: make(chan struct{})}
+			p.waiter = w
+			w.previous = c.sessionPushTail.Swap(w)
+			for w.previous != nil {
+				select {
+				case <-w.previous.done:
+					w.previous = w.previous.previous
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+			}
+			continue
+		}
+		err := barrier.waitForPush(ctx, enc)
+		if err != nil && ctx.Err() != nil {
+			return err
+		}
+		if c.sessionCreated.Load() != barrier {
+			continue
+		}
+		p.barrier = barrier
+		return err
+	}
+}
+
+// pushToReadySession rechecks the current session barrier under writeMu before
+// sending. expectedPts is non-nil for ordered updates and guards their watermark.
+func (c *Conn) pushToReadySession(
+	ctx context.Context,
+	owner, authKeyID, sessionID int64,
+	checkBinding bool,
+	enc bin.Encoder,
+	pts int,
+	push *sessionPush,
+	expectedPts *int,
+) (pushed, stale bool, retErr error) {
 	var sendErr error
-	var attempted, pushed bool
+	var attempted bool
 	for attempt := range maxDeclaredLayerEncodeAttempts {
+		c.pushDeliveryMu.RLock()
+		lockHeld := true
 		if err := c.writeContextError(ctx); err != nil {
 			sendErr = c.notAttemptedPushError(enc, err)
+			c.pushDeliveryMu.RUnlock()
 			break
 		}
 		layer, known := c.DeclaredLayer()
@@ -1435,40 +1717,75 @@ func (c *Conn) pushTo(ctx context.Context, owner, authKeyID, sessionID int64, ch
 		var b bin.Buffer
 		encodeErr := layered.Encode(&b)
 		var encodeFailure error
-		retry := c.withDeclaredLayerWrite(layer, known, func() {
-			if encodeErr != nil {
-				encodeFailure = fmt.Errorf("push encode [%T]: %w", layered, MarkPushEncodeError(encodeErr))
-				return
-			}
-			if err := c.writeContextError(ctx); err != nil {
-				sendErr = c.notAttemptedPushError(layered, err)
-				return
-			}
-			if c.owner != owner || (checkBinding && (c.authKeyID.Load() != authKeyID || c.sessionID != sessionID)) {
-				return
-			}
-			// The expiry check above ran before pushDeliveryMu and writeMu, so a
-			// push that waited behind them may have crossed the expiry since.
-			if c.temporaryKeyExpired() {
-				return
-			}
-			attempted = true
-			sendErr = c.sendLocked(ctx, proto.MessageFromServer, &b)
-			if sendErr == nil {
-				if pts > 0 {
-					c.lastPushedPts.Store(int64(pts))
+		var retryLayer bool
+		for {
+			retrySession := false
+			retryLayer = c.withDeclaredLayerWrite(layer, known, func() {
+				if encodeErr != nil {
+					encodeFailure = fmt.Errorf("push encode [%T]: %w", layered, MarkPushEncodeError(encodeErr))
+					return
 				}
-				pushed = true
+				if err := c.writeContextError(ctx); err != nil {
+					sendErr = c.notAttemptedPushError(layered, err)
+					return
+				}
+				barrier := push.barrier
+				if c.sessionCreated.Load() != barrier {
+					retrySession = true
+					return
+				}
+				if barrier != nil && barrier.completed.Load() {
+					if barrierErr := barrier.wait(ctx); barrierErr != nil {
+						sendErr = c.notAttemptedPushError(layered, barrierErr)
+						return
+					}
+				}
+				if c.owner != owner || (checkBinding && (c.authKeyID.Load() != authKeyID || c.sessionID != sessionID)) {
+					return
+				}
+				// The expiry check above ran before pushDeliveryMu and writeMu, so a
+				// push that waited behind them may have crossed the expiry since.
+				if c.temporaryKeyExpired() {
+					return
+				}
+				if expectedPts != nil && int(c.lastPushedPts.Load()) != *expectedPts {
+					stale = true
+					return
+				}
+				attempted = true
+				sendErr = c.sendLocked(ctx, proto.MessageFromServer, &b)
+				if sendErr == nil {
+					if pts > 0 && (expectedPts == nil || int64(pts) > c.lastPushedPts.Load()) {
+						c.lastPushedPts.Store(int64(pts))
+					}
+					pushed = true
+				}
+			})
+			if retryLayer || encodeFailure != nil || sendErr != nil || !retrySession {
+				break
 			}
-		})
-		if retry {
+			// An inline updates.getState child may need the write side to finish
+			// the session barrier, so wait only after releasing the read lock.
+			c.pushDeliveryMu.RUnlock()
+			lockHeld = false
+			if waitErr := push.wait(ctx, enc); waitErr != nil {
+				sendErr = c.notAttemptedPushError(enc, waitErr)
+				break
+			}
+			c.pushDeliveryMu.RLock()
+			lockHeld = true
+		}
+		if lockHeld {
+			c.pushDeliveryMu.RUnlock()
+		}
+		if retryLayer {
 			if attempt == maxDeclaredLayerEncodeAttempts-1 {
-				return false, fmt.Errorf("push encode [%T]: %w", layered, MarkPushEncodeError(errDeclaredLayerChangedDuringEncode))
+				return false, false, fmt.Errorf("push encode [%T]: %w", layered, MarkPushEncodeError(errDeclaredLayerChangedDuringEncode))
 			}
 			continue
 		}
 		if encodeFailure != nil {
-			return false, encodeFailure
+			return false, false, encodeFailure
 		}
 		break
 	}
@@ -1478,16 +1795,16 @@ func (c *Conn) pushTo(ctx context.Context, owner, authKeyID, sessionID int64, ch
 				sendErr = errors.Join(sendErr, fmt.Errorf("close failed push transport: %w", closeErr))
 			}
 		}
-		return false, fmt.Errorf("push [%T]: %w", enc, sendErr)
+		return false, false, fmt.Errorf("push [%T]: %w", enc, sendErr)
 	}
-	return pushed, nil
+	return pushed, stale, nil
 }
 
 // PushDialogFilterRecovery writes a claimed recovery nudge only while the
 // connection still has the owner, session and claim that were captured before
-// the asynchronous write was scheduled. The binding check and write share
-// writeMu with session rebinding, so an old session's repair cannot reach a
-// newly bound session for the same owner.
+// the asynchronous write was scheduled. It waits for the current session's
+// new_session_created decision and rechecks its barrier under writeMu, so the
+// push cannot precede that decision or reach a replaced session.
 func (c *Conn) PushDialogFilterRecovery(ctx context.Context, owner, session int64, claimID uint64, enc bin.Encoder) (bool, error) {
 	if !c.beginPush() {
 		return false, nil
@@ -1495,6 +1812,15 @@ func (c *Conn) PushDialogFilterRecovery(ctx context.Context, owner, session int6
 	defer c.finishPush()
 	ctx, cancel := c.boundedWriteContext(ctx)
 	defer cancel()
+
+	push := sessionPush{conn: c}
+	defer push.finish()
+	if err := push.wait(ctx, enc); err != nil {
+		return false, fmt.Errorf("push [%T]: %w", enc, c.notAttemptedPushError(enc, err))
+	}
+	if c.temporaryKeyExpired() {
+		return false, nil
+	}
 
 	var sendErr error
 	var attempted, pushed bool
@@ -1508,27 +1834,49 @@ func (c *Conn) PushDialogFilterRecovery(ctx context.Context, owner, session int6
 		var b bin.Buffer
 		encodeErr := layered.Encode(&b)
 		var encodeFailure error
-		retry := c.withDeclaredLayerWrite(layer, known, func() {
-			if encodeErr != nil {
-				encodeFailure = fmt.Errorf("push encode [%T]: %w", layered, MarkPushEncodeError(encodeErr))
-				return
+		var retryLayer, retrySession bool
+		for {
+			retrySession = false
+			retryLayer = c.withDeclaredLayerWrite(layer, known, func() {
+				if encodeErr != nil {
+					encodeFailure = fmt.Errorf("push encode [%T]: %w", layered, MarkPushEncodeError(encodeErr))
+					return
+				}
+				if err := c.writeContextError(ctx); err != nil {
+					sendErr = c.notAttemptedPushError(layered, err)
+					return
+				}
+				barrier := push.barrier
+				if c.sessionCreated.Load() != barrier {
+					retrySession = true
+					return
+				}
+				if barrier != nil && barrier.completed.Load() {
+					if barrierErr := barrier.wait(ctx); barrierErr != nil {
+						sendErr = c.notAttemptedPushError(layered, barrierErr)
+						return
+					}
+				}
+				state := c.dialogFilterRecovery.Load()
+				if c.owner != owner || c.sessionID != session || state == nil || state.owner != owner || state.session != session || !state.initialized || !state.inFlight || state.claimID != claimID {
+					return
+				}
+				if c.temporaryKeyExpired() {
+					return
+				}
+				attempted = true
+				sendErr = c.sendLocked(ctx, proto.MessageFromServer, &b)
+				pushed = sendErr == nil
+			})
+			if retryLayer || encodeFailure != nil || sendErr != nil || !retrySession {
+				break
 			}
-			if err := c.writeContextError(ctx); err != nil {
-				sendErr = c.notAttemptedPushError(layered, err)
-				return
+			if waitErr := push.wait(ctx, enc); waitErr != nil {
+				sendErr = c.notAttemptedPushError(enc, waitErr)
+				break
 			}
-			state := c.dialogFilterRecovery.Load()
-			if c.owner != owner || c.sessionID != session || state == nil || state.owner != owner || state.session != session || !state.initialized || !state.inFlight || state.claimID != claimID {
-				return
-			}
-			if c.temporaryKeyExpired() {
-				return
-			}
-			attempted = true
-			sendErr = c.sendLocked(ctx, proto.MessageFromServer, &b)
-			pushed = sendErr == nil
-		})
-		if retry {
+		}
+		if retryLayer {
 			if attempt == maxDeclaredLayerEncodeAttempts-1 {
 				return false, fmt.Errorf("push encode [%T]: %w", layered, MarkPushEncodeError(errDeclaredLayerChangedDuringEncode))
 			}
@@ -1536,6 +1884,9 @@ func (c *Conn) PushDialogFilterRecovery(ctx context.Context, owner, session int6
 		}
 		if encodeFailure != nil {
 			return false, encodeFailure
+		}
+		if sendErr != nil {
+			break
 		}
 		break
 	}
@@ -1650,74 +2001,18 @@ func (c *Conn) PushToAtWatermark(ctx context.Context, owner int64, expectedPts i
 	if c.temporaryKeyExpired() {
 		return false, false, nil
 	}
-	c.pushDeliveryMu.RLock()
-	defer c.pushDeliveryMu.RUnlock()
 	ctx, cancel := c.boundedWriteContext(ctx)
 	defer cancel()
 
-	var sendErr error
-	var attempted, pushed, stale bool
-	for attempt := range maxDeclaredLayerEncodeAttempts {
-		if err := c.writeContextError(ctx); err != nil {
-			sendErr = c.notAttemptedPushError(enc, err)
-			break
-		}
-		layer, known := c.DeclaredLayer()
-		layered := layercompat.ForLayer(enc, layer, known)
-		var b bin.Buffer
-		encodeErr := layered.Encode(&b)
-		var encodeFailure error
-		retry := c.withDeclaredLayerWrite(layer, known, func() {
-			if encodeErr != nil {
-				encodeFailure = fmt.Errorf("push encode [%T]: %w", layered, MarkPushEncodeError(encodeErr))
-				return
-			}
-			if err := c.writeContextError(ctx); err != nil {
-				sendErr = c.notAttemptedPushError(layered, err)
-				return
-			}
-			if c.owner != owner {
-				return
-			}
-			if c.temporaryKeyExpired() {
-				return
-			}
-			if int(c.lastPushedPts.Load()) != expectedPts {
-				stale = true
-				return
-			}
-			attempted = true
-			sendErr = c.sendLocked(ctx, proto.MessageFromServer, &b)
-			if sendErr == nil {
-				if pts > 0 && int64(pts) > c.lastPushedPts.Load() {
-					c.lastPushedPts.Store(int64(pts))
-				}
-				pushed = true
-			}
-		})
-		if retry {
-			if attempt == maxDeclaredLayerEncodeAttempts-1 {
-				return false, false, fmt.Errorf("push encode [%T]: %w", layered, MarkPushEncodeError(errDeclaredLayerChangedDuringEncode))
-			}
-			continue
-		}
-		if encodeFailure != nil {
-			return false, false, encodeFailure
-		}
-		break
+	push := sessionPush{conn: c}
+	defer push.finish()
+	if err := push.wait(ctx, enc); err != nil {
+		return false, false, fmt.Errorf("push [%T]: %w", enc, c.notAttemptedPushError(enc, err))
 	}
-	if sendErr != nil {
-		if attempted {
-			if closeErr := c.closeAfterSendFailure(sendErr); closeErr != nil {
-				sendErr = errors.Join(sendErr, fmt.Errorf("close failed push transport: %w", closeErr))
-			}
-		}
-		return false, false, fmt.Errorf("push [%T]: %w", enc, sendErr)
+	if c.temporaryKeyExpired() {
+		return false, false, nil
 	}
-	if stale {
-		return false, true, nil
-	}
-	return pushed, false, nil
+	return c.pushToReadySession(ctx, owner, 0, 0, false, enc, pts, &push, &expectedPts)
 }
 
 func (c *Conn) sendResult(req *Request, msg bin.Encoder, onSuccess func()) error {
@@ -1767,7 +2062,20 @@ func (c *Conn) sendResult(req *Request, msg bin.Encoder, onSuccess func()) error
 			if wire.Len() <= rpcReplayMaxEntryBytes && c.rpcReplay.awaiting(authKeyID, req.SessionID, req.MsgID) {
 				replay = slices.Clone(wire.Buf)
 			}
-			sendErr = c.sendLocked(writeCtx, proto.MessageServerResponse, &wire)
+			// A result still unclassified here is a success once written.
+			removedUser := req.rpcResult == RPCResultPasswordRequired ||
+				((req.rpcResult == "" || req.rpcResult == RPCResultSuccess) && requestIsSelfRevocation(req))
+			sendErr = c.sendLockedWithWriteTime(writeCtx, proto.MessageServerResponse, &wire, func(startedAt time.Time) {
+				if removedUser {
+					c.lastUserRemovedResultAt.CompareAndSwap(0, startedAt.UnixNano())
+				}
+				if req.rpcResult == "" {
+					req.rpcResult = RPCResultSuccess
+				}
+				if stamp := c.replyStamp(req); stamp != nil {
+					stamp(startedAt)
+				}
+			}, removedUser || !req.offServeLoop)
 			if sendErr != nil {
 				req.rpcResult = RPCResultTransportFailure
 				return
@@ -1775,8 +2083,31 @@ func (c *Conn) sendResult(req *Request, msg bin.Encoder, onSuccess func()) error
 			if req.rpcResult == "" {
 				req.rpcResult = RPCResultSuccess
 			}
-			c.rpcReplay.record(authKeyID, req.SessionID, req.MsgID, replay, source, layercompat.NeedsLegacyConstructors(layer, known))
+			answeredUser := cmp.Or(req.SignedInUser(), req.UserID)
+			c.rpcReplay.record(authKeyID, req.SessionID, req.MsgID, rpcReplayResult{
+				wire:        replay,
+				message:     source,
+				legacyLayer: layercompat.NeedsLegacyConstructors(layer, known),
+				userID:      answeredUser,
+				removedUser: removedUser,
+				failed:      req.rpcResult != RPCResultSuccess,
+			})
 			c.recordRPCOutcome(req.MsgID, req.SessionID, req.rpcResult == RPCResultSuccess)
+			// A bind does not learn the owner it brings, so its result waits for
+			// the frame to adopt it. Only the serve loop runs one.
+			if !req.offServeLoop && req.KeyKind == AuthKeyTemporaryUnbound &&
+				req.rpcResult == RPCResultSuccess && c.authorizationBindingRecorded {
+				c.bindResultMsgID = req.MsgID
+			}
+			held := req.rpcResult
+			if _, ok := source.(*tg.AuthAuthorizationSignUpRequired); ok && held == RPCResultSuccess {
+				held = "" // the sign-in bound no user to the key
+			}
+			if held == RPCResultSuccess && (req.RemovedNoUser() || req.UserID != 0 && req.SignedInUser() == req.UserID) {
+				held = "" // the key had no user to lose, or already had this one
+			}
+			c.settleHeldLocked(req.SessionID, req.MsgID, held)
+			c.signalAnswer()
 			if onSuccess != nil {
 				onSuccess()
 			}
@@ -1840,7 +2171,7 @@ func (c *Conn) sendPong(req *Request, pingID int64) error {
 	if err := c.sendAnswer(context.WithoutCancel(req.Ctx), proto.MessageServerResponse, &mt.Pong{
 		MsgID:  req.MsgID,
 		PingID: pingID,
-	}, req.MsgID); err != nil {
+	}, req.MsgID, c.replyStamp(req)); err != nil {
 		return fmt.Errorf("send pong: %w", err)
 	}
 	return nil
@@ -1857,7 +2188,7 @@ func (c *Conn) sendEternalSalt(req *Request) error {
 			ValidUntil: math.MaxInt32,
 			Salt:       10,
 		}},
-	}, req.MsgID); err != nil {
+	}, req.MsgID, c.replyStamp(req)); err != nil {
 		return fmt.Errorf("send future salts: %w", err)
 	}
 	return nil
@@ -1883,7 +2214,7 @@ func (c *Conn) sendMsgsStateInfo(req *Request, msgIDs []int64) error {
 	if err := c.sendAnswer(context.WithoutCancel(req.Ctx), proto.MessageServerResponse, &mt.MsgsStateInfo{
 		ReqMsgID: req.MsgID,
 		Info:     info,
-	}, req.MsgID); err != nil {
+	}, req.MsgID, c.replyStamp(req)); err != nil {
 		return fmt.Errorf("send msgs_state_info: %w", err)
 	}
 	return nil
@@ -1893,11 +2224,11 @@ func (c *Conn) sendMsgsStateInfo(req *Request, msgIDs []int64) error {
 // Its envelope msg_id comes from the server clock, which lets a client correct
 // its own clock from it.
 func (c *Conn) sendBadMsgNotification(req *Request, code int) error {
-	if err := c.send(context.WithoutCancel(req.Ctx), proto.MessageServerResponse, &mt.BadMsgNotification{
+	if err := c.sendAnswer(context.WithoutCancel(req.Ctx), proto.MessageServerResponse, &mt.BadMsgNotification{
 		BadMsgID:    req.MsgID,
 		BadMsgSeqno: req.seqNo,
 		ErrorCode:   code,
-	}); err != nil {
+	}, 0, c.replyStamp(req)); err != nil {
 		return fmt.Errorf("send bad_msg_notification: %w", err)
 	}
 	return nil

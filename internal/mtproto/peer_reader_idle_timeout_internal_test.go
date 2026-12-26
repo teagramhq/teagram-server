@@ -65,9 +65,12 @@ func TestPeerFrameReaderClassifiesIdleReadTimeout(t *testing.T) {
 	conn := &Conn{transport: transport}
 	reader := &peerFrameReader{server: server, transport: transport, conn: conn}
 
-	_, _, err := reader.next(context.Background(), time.Time{}, true)
+	_, _, admission, err := reader.next(context.Background(), time.Time{}, true)
 	if !errors.Is(err, errIdleReadTimeout) {
 		t.Fatalf("peer read error = %v, want idle-timeout classification", err)
+	}
+	if admission != nil {
+		t.Fatal("idle timeout returned a read-ahead ACK admission")
 	}
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("peer read error = %v, want deadline cause", err)
@@ -102,13 +105,21 @@ func TestPeerFrameReaderCloseErrorsIncludeConnectionID(t *testing.T) {
 			reader := &peerFrameReader{server: server, transport: transport, conn: conn}
 
 			if tc.peerDisconnect {
-				reader.prefetch()
-				if _, _, err := reader.next(context.Background(), time.Time{}, false); !errors.Is(err, io.EOF) {
+				reader.prefetch(nil)
+				_, _, admission, err := reader.next(context.Background(), time.Time{}, false)
+				if !errors.Is(err, io.EOF) {
 					t.Fatalf("peer read error = %v, want EOF", err)
 				}
+				if admission != nil {
+					t.Fatal("peer disconnect returned a read-ahead ACK admission")
+				}
 			} else {
-				if _, _, err := reader.next(context.Background(), time.Time{}, true); !errors.Is(err, errIdleReadTimeout) {
+				_, _, admission, err := reader.next(context.Background(), time.Time{}, true)
+				if !errors.Is(err, errIdleReadTimeout) {
 					t.Fatalf("peer read error = %v, want idle timeout", err)
+				}
+				if admission != nil {
+					t.Fatal("idle timeout returned a read-ahead ACK admission")
 				}
 			}
 			reader.join()

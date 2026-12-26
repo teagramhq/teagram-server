@@ -3,6 +3,8 @@ package mtproto
 import (
 	"testing"
 	"time"
+
+	"github.com/gotd/td/tg"
 )
 
 func TestRPCReplayTombstonesAreBoundedAndReleased(t *testing.T) {
@@ -43,7 +45,7 @@ func TestRPCReplayTombstonesAreBoundedAndReleased(t *testing.T) {
 	pending := append([]int64(nil), cache.order...)
 	wire := make([]byte, rpcReplayMaxEntryBytes)
 	for _, msgID := range pending {
-		cache.record(authKey, session, msgID, wire, nil, false)
+		cache.record(authKey, session, msgID, rpcReplayResult{wire: wire})
 	}
 	if got := len(cache.recentlyEvictedIDs) - cache.recentlyEvictedHead; got > rpcReplayMaxEvictedIDs {
 		t.Fatalf("recently evicted IDs after pending results = %d, exceed hard cap %d", got, rpcReplayMaxEvictedIDs)
@@ -136,5 +138,67 @@ func TestRPCReplayTombstoneIndexTracksPruneAndCompacts(t *testing.T) {
 	cache.pruneRecentlyEvicted(epoch.Add(rpcReplayDispatchWindow + 31*time.Second))
 	if cache.recentlyEvictedSet != nil || cache.recentlyEvictedSetPeak != 0 {
 		t.Fatal("fully expired tombstone index was not released")
+	}
+}
+
+// What a connection keeps for the scopes it left shares one budget for result
+// bytes, one for evicted IDs, and holds no source encoders.
+func TestRPCReplayParkedScopesShareBounds(t *testing.T) {
+	t.Parallel()
+	const authKey = 1
+	cache := &rpcReplayCache{}
+	wire := make([]byte, rpcReplayMaxEntryBytes)
+	const perScope = rpcReplayMaxBytes / rpcReplayMaxEntryBytes
+	for session := range int64(rpcReplayMaxParked + 1) {
+		cache.switchTo(authKey, session)
+		for i := range int64(perScope) {
+			msgID := (i + 1) * 4
+			cache.begin(authKey, session, msgID, false)
+			cache.record(authKey, session, msgID, rpcReplayResult{wire: wire, message: &tg.BoolTrue{}})
+		}
+	}
+	if got := len(cache.parked); got != rpcReplayMaxParked {
+		t.Fatalf("parked scopes = %d, want %d", got, rpcReplayMaxParked)
+	}
+	bytes := 0
+	for _, scope := range cache.parked {
+		bytes += scope.bytes
+		for _, result := range scope.results {
+			if result != nil && result.message != nil {
+				t.Fatal("a parked result kept its source encoder")
+			}
+		}
+	}
+	if bytes > rpcReplayMaxBytes {
+		t.Errorf("parked result bytes = %d, want at most %d", bytes, rpcReplayMaxBytes)
+	}
+	// The scope left last keeps its answers; an older one only drops resends.
+	cache.switchTo(authKey, rpcReplayMaxParked-1)
+	if verdict, _ := cache.begin(authKey, rpcReplayMaxParked-1, 4, false); verdict != rpcReplayAnswer {
+		t.Errorf("resend in the scope left last = %v, want its answer", verdict)
+	}
+	cache.switchTo(authKey, 1)
+	if verdict, _ := cache.begin(authKey, 1, 4, false); verdict != rpcReplayDrop {
+		t.Errorf("resend in an older scope = %v, want silent drop", verdict)
+	}
+}
+
+// Leaving a scope must not free the room its evicted IDs take.
+func TestRPCReplayRateLimitCountsParkedScopes(t *testing.T) {
+	t.Parallel()
+	const authKey = 1
+	cache := &rpcReplayCache{}
+	cache.switchTo(authKey, 1)
+	for i := range rpcReplayMaxEntries + rpcReplayAdmissionTombstones {
+		if verdict, _ := cache.begin(authKey, 1, int64(i+1)*4, false); verdict != rpcReplayExecute {
+			t.Fatalf("begin %d = %v, want execute", i, verdict)
+		}
+	}
+	cache.switchTo(authKey, 2)
+	if verdict, _ := cache.begin(authKey, 2, 4, false); verdict != rpcReplayRateLimited {
+		t.Fatalf("new ID in another scope = %v, want rate limited", verdict)
+	}
+	if wait := cache.retryAfter(time.Now()); wait <= time.Second {
+		t.Errorf("retry after %s, want the wait for the parked IDs to expire", wait)
 	}
 }

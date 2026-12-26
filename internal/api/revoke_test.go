@@ -228,6 +228,16 @@ func TestRevocationPublishesEvictAroundTheReply(t *testing.T) {
 	}
 	noEvictYet(ctx, t, evicts, "unbound logOut published an evict")
 
+	// Only a logOut that found no user records it: the server stops holding
+	// later acknowledgements behind such a one.
+	twice := boundKey(ctx, t, s, user.ID, 5)
+	for _, want := range []bool{false, true} {
+		got, err := api.LogOutRemovedNoUserForTest(s, twice.ID)
+		if err != nil || got != want {
+			t.Fatalf("logout recorded no user removed = %v, err=%v; want %v", got, err, want)
+		}
+	}
+
 	// Revocation retains every key row while removing its account binding.
 	for _, k := range []crypto.AuthKey{caller, target, out, unbound} {
 		got, ok, err := s.AuthKeyByID(ctx, k.IntID())

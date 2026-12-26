@@ -144,6 +144,13 @@ type SignUpTestRunner struct {
 	authKeyID [8]byte
 	addr      netip.Addr
 	now       time.Time
+	// last is the request the latest SignUpBodyWithContext dispatched.
+	last *mtproto.Request
+}
+
+// SignedInUser reports the user the latest sign-up recorded on its request.
+func (r *SignUpTestRunner) SignedInUser() int64 {
+	return r.last.SignedInUser()
 }
 
 // NewSignUpTestRunner builds a sign-up handler with a captured logger and fixed
@@ -252,12 +259,13 @@ func (r *SignUpTestRunner) SignUpWithContext(ctx context.Context, req *tg.AuthSi
 
 // SignUpBodyWithContext dispatches a raw request body using ctx.
 func (r *SignUpTestRunner) SignUpBodyWithContext(ctx context.Context, body *bin.Buffer) (bin.Encoder, error) {
-	return r.handler.handleSignUp(&mtproto.Request{
+	r.last = &mtproto.Request{
 		Ctx:        ctx,
 		AuthKeyID:  r.authKeyID,
 		ClientAddr: r.addr,
 		Buf:        body,
-	})
+	}
+	return r.handler.handleSignUp(r.last)
 }
 
 // LogIssuedCodeForTest drives the gated login-code log line for the external
@@ -1199,6 +1207,18 @@ func LogOutForTest(s *store.Store, authKeyID [8]byte) (bin.Encoder, func(), erro
 	return testHandlers(s).handleLogOut(&mtproto.Request{
 		Ctx: context.Background(), AuthKeyID: authKeyID, Buf: &buf,
 	})
+}
+
+// LogOutRemovedNoUserForTest invokes handleLogOut for a request arriving on
+// authKeyID and reports whether it recorded that it removed no user.
+func LogOutRemovedNoUserForTest(s *store.Store, authKeyID [8]byte) (bool, error) {
+	var buf bin.Buffer
+	if err := (&tg.AuthLogOutRequest{}).Encode(&buf); err != nil {
+		return false, err
+	}
+	req := &mtproto.Request{Ctx: context.Background(), AuthKeyID: authKeyID, Buf: &buf}
+	_, _, err := testHandlers(s).handleLogOut(req)
+	return req.RemovedNoUser(), err
 }
 
 // LogOutWithContextForTest invokes handleLogOut with the caller context so a

@@ -79,6 +79,7 @@ var (
 	errAuthKeyLookupFailure      = errors.New("auth key lookup failed")
 	errRegistrationRevoked       = errors.New("auth key revoked before the socket was registered")
 	errBindingMoved              = errors.New("auth key binding moved before the socket was registered")
+	errRegistrationCap           = errors.New("user socket cap reached before request dispatch")
 	errAuthKeyPersistenceFailure = errors.New("auth key persistence failed")
 	errAuthKeyExchangeFailure    = errors.New("auth key exchange failed")
 	errRequestHandlingFailure    = errors.New("request handling failed")
@@ -1451,6 +1452,20 @@ func isDisconnect(err error) bool {
 	return false
 }
 
+// frameMsgID is the msg_id of a frame refused before dispatch, for its log line.
+// A frame that does not verify under key reports 0.
+func (s *Server) frameMsgID(key crypto.AuthKey, frame []byte) int64 {
+	encrypted := &crypto.EncryptedMessage{}
+	if err := encrypted.DecodeWithoutCopy(&bin.Buffer{Buf: frame}); err != nil {
+		return 0
+	}
+	msg, err := s.cipher.Decrypt(key, encrypted)
+	if err != nil {
+		return 0
+	}
+	return msg.MessageID
+}
+
 // serveConn reads frames from conn: zero auth key ID starts key exchange, a
 // known ID drives the RPC path, and an unknown non-zero ID gets an
 // AuthKeyNotFound protocol error.
@@ -1516,6 +1531,7 @@ func (s *Server) serveConnModeWithDiagnostics(readCtx, requestCtx context.Contex
 	conn.connectionID = closeDiagnostics.connectionID
 	conn.openedAt = closeDiagnostics.openedAt
 	conn.listenerPath = slot.listenerPath()
+	conn.signUpClosed = !handlerAllowsSignUp(handler)
 	conn.shutdown = s.shutdown
 	conn.peerCancels = s.peerCancels
 	conn.ackFailed = func(err error, rpcTypeIDs []uint32) {
@@ -1536,8 +1552,7 @@ func (s *Server) serveConnModeWithDiagnostics(readCtx, requestCtx context.Contex
 	}
 	var peerReader *peerFrameReader
 	if monitorPeer {
-		peerReader = &peerFrameReader{server: s, transport: tconn, conn: conn}
-		conn.startPeerRead = peerReader.prefetch
+		peerReader = &peerFrameReader{server: s, handler: handler, requestCtx: requestCtx, transport: tconn, conn: conn}
 	}
 	hardCutoffDone := make(chan struct{})
 	stopHardCutoff := context.AfterFunc(requestCtx, func() {
@@ -1563,6 +1578,8 @@ func (s *Server) serveConnModeWithDiagnostics(readCtx, requestCtx context.Contex
 				rErr = errors.Join(rErr, err)
 			}
 		}
+		// A worker can still refuse a request until the wait above returns.
+		conn.flushDroppedRequestLogs()
 		conn.stopAcks()
 		if err := conn.closeServer(); err != nil && rErr == nil && !isDisconnect(err) {
 			failureStage = "connection_cleanup"
@@ -1691,7 +1708,32 @@ func (s *Server) serveConnModeWithDiagnostics(readCtx, requestCtx context.Contex
 	var pendingLoginStart time.Time
 	var pendingLoginStartSet bool
 	var pendingLoginDeadline time.Time
+	var frameAckAdmission *readAheadAckAdmission
+	var frameAuthHold bool
+	releaseFrameAuthBinding := func() {
+		if frameAuthHold {
+			frameAuthHold = false
+			peerReader.prefetch(nil)
+		}
+	}
+	if peerReader != nil {
+		conn.onFrameAdmitted = func(hold *frameHold) {
+			conn.admitAckBinding(s)
+			// Every admitted frame rechecks the held ones: this one may have
+			// registered a newly signed-in key, or an earlier one answered what
+			// they wait on.
+			peerReader.prefetch(hold)
+			frameAuthHold = hold != nil
+		}
+	}
 	readFrame := func(readDeadline time.Time, idleDeadline bool) error {
+		releaseFrameAuthBinding()
+		// The reader keeps the admission for its receipts. It must not keep what
+		// was read out of the frame while the socket waits for the next one.
+		if frameAckAdmission != nil {
+			frameAckAdmission.inspection = nil
+		}
+		frameAckAdmission = nil
 		if peerReader == nil {
 			if err := s.readOrDrainWithTimeout(readCtx, tconn, b, readDeadline, s.readTimeout, idleDeadline); err != nil {
 				return err
@@ -1699,10 +1741,12 @@ func (s *Server) serveConnModeWithDiagnostics(readCtx, requestCtx context.Contex
 			conn.frameReceivedAt = time.Now()
 			return nil
 		}
-		frame, receivedAt, err := peerReader.next(s.shutdown.drainCtx, readDeadline, idleDeadline)
+		frame, receivedAt, ackAdmission, err := peerReader.next(s.shutdown.drainCtx, readDeadline, idleDeadline)
 		if frame != nil {
 			b.ResetTo(frame.Buf)
 			conn.frameReceivedAt = receivedAt
+			frameAckAdmission = ackAdmission
+			frameAuthHold = ackAdmission != nil && ackAdmission.authBinding && !ackAdmission.missingBinding
 		}
 		return err
 	}
@@ -1828,6 +1872,7 @@ func (s *Server) serveConnModeWithDiagnostics(readCtx, requestCtx context.Contex
 			idleDeadline = true
 		}
 		failureStage = "read_frame"
+		readStarted := time.Now()
 		if err := readFrame(readDeadline, idleDeadline); err != nil {
 			if errors.Is(err, errServerDraining) || s.shutdown.draining() {
 				retire()
@@ -1914,8 +1959,27 @@ func (s *Server) serveConnModeWithDiagnostics(readCtx, requestCtx context.Contex
 
 		failureStage = "auth_key_lookup"
 		resolved, ok, err := resolveAuthKey(requestCtx, s.keys, authKeyID, s.pendingLoginLifetime)
+		receipt := conn.claimReadAhead(frameAckAdmission)
 		if err != nil {
 			return errors.Join(errAuthKeyLookupFailure, errors.Join(errors.New("get auth key"), err))
+		}
+		if receipt != nil && (!ok || !receipt.matches(resolved) || receipt != conn.ackBinding.Load()) {
+			attrs := append(connectionIDLogAttrs(closeDiagnostics),
+				"msg_id", frameAckAdmission.messageID, "user_id", receipt.userID)
+			s.log.Info("skipped dispatch because authorization changed after acknowledgement", attrs...)
+			// Leave misses to the normal -404 path below so an unbound
+			// client can renew its expired temporary key on this socket.
+			if ok {
+				return nil
+			}
+		}
+		if ok && frameAckAdmission != nil && frameAckAdmission.missingBinding {
+			// Its hold was released at prefetch. Never revive that rejected
+			// operation after later frames have become eligible for receipts.
+			attrs := append(connectionIDLogAttrs(closeDiagnostics), "msg_id", frameAckAdmission.messageID,
+				"user_id", resolved.userID, "auth_key_id", hex.EncodeToString(authKeyID[:]))
+			s.log.Info("skipped authorization change because auth key was missing at prefetch", attrs...)
+			continue
 		}
 		if !ok {
 			activeTemporaryKey := conn.temporaryKey.Load() && conn.CipherAuthKeyID() == AuthKeyIDInt64(authKeyID)
@@ -1949,6 +2013,28 @@ func (s *Server) serveConnModeWithDiagnostics(readCtx, requestCtx context.Contex
 			}
 			continue
 		}
+		// The peer reader also receives frames while the serve loop is idle.
+		// Those can resync an unbound key. A frame queued behind an earlier
+		// request must not run as unbound even if logout suppressed its ACK.
+		// The write of the answer ahead of it is the boundary, not this loop's
+		// read: a read-ahead frame can arrive between the two. When that request
+		// removed the user, as a logOut or a staged password login does, its own
+		// answer is the boundary. With nothing answered yet, the read is.
+		boundary := readStarted.UnixNano()
+		if repliedAt := conn.serveReplyAt.Load(); repliedAt != 0 {
+			boundary = repliedAt
+		}
+		if userRemovedAt := conn.lastUserRemovedResultAt.Load(); userRemovedAt != 0 {
+			boundary = userRemovedAt
+		}
+		frameReceivedBeforeAnswer := conn.frameReceivedAt.UnixNano() < boundary
+		if frameReceivedBeforeAnswer && registeredUser != 0 && resolved.userID == 0 &&
+			conn.CipherAuthKeyID() == AuthKeyIDInt64(authKeyID) {
+			attrs := append(connectionIDLogAttrs(closeDiagnostics),
+				"msg_id", s.frameMsgID(resolved.key, b.Buf), "user_id", registeredUser)
+			s.log.Info("connection closed before dispatch because queued frame lost its user", attrs...)
+			return nil
+		}
 		key := resolved.key
 		authorizationKeyID := resolved.authorizationKeyID
 		userID := resolved.userID
@@ -1970,12 +2056,6 @@ func (s *Server) serveConnModeWithDiagnostics(readCtx, requestCtx context.Contex
 		}
 		conn.setKeyWithIdentity(resolved)
 		conn.observeAuthorizationOwner(userID)
-		// Stop delivering updates under the old identity before dispatching a
-		// frame whose key now resolves to a different user (including no user).
-		// The post-dispatch rebind below registers the newly resolved identity.
-		if registeredUser != userID {
-			unbind()
-		}
 		// A pending auth key can arrive on any replica after a reconnect. Charge
 		// this socket against the shared pending-login cap and arm its
 		// database-started lease before dispatching the first request.
@@ -2000,20 +2080,54 @@ func (s *Server) serveConnModeWithDiagnostics(readCtx, requestCtx context.Contex
 		// verification but before dispatch, because auth.signIn can mark the
 		// connection pending from inside the handler. A hold already charged to
 		// this key skips that reservation so the post-dispatch charge below still
-		// observes a same-frame rebind.
+		// observes a same-frame rebind. Signed-in sockets are also registered in
+		// this callback, before the frame can be answered or reach its handler.
 		conn.authorizationBindingRecorded = false
+		// The next serve-loop check compares against this frame's answer.
+		conn.lastUserRemovedResultAt.Store(0)
 		failureStage = "dispatch_rpc"
-		if err := s.rpcHandle(requestCtx, conn, b, userID, provisional, clientAddr, slot, handler, func() error {
+		admitRegistration := func(expectedUserID, expectedAuthKeyID int64) error {
+			current, ok, err := resolveAuthKey(requestCtx, s.keys, authKeyID, s.pendingLoginLifetime)
+			if err != nil {
+				return errors.Join(errors.New("read auth key for registration"), err)
+			}
+			if !ok {
+				return errRegistrationRevoked
+			}
+			if current.userID != expectedUserID ||
+				AuthKeyIDInt64(current.AuthorizationKeyID()) != expectedAuthKeyID {
+				return errBindingMoved
+			}
+			return nil
+		}
+		var verifiedMsgID int64 // set once the frame's MAC has verified
+		if err := s.rpcHandle(requestCtx, conn, b, userID, provisional, clientAddr, slot, frameAckAdmission, handler, func(msgID int64) error {
+			verifiedMsgID = msgID
 			if userID != 0 {
 				closeDiagnostics.markAuthorized()
 			}
-			if hold.signedIn || userID != 0 || (hold.charged && hold.key == authorizationKeyID) {
+			needsUnboundHold := !hold.signedIn && userID == 0 && (!hold.charged || hold.key != authorizationKeyID)
+			if needsUnboundHold && !hold.charge(authorizationKeyID, userID) {
+				return errUnboundKeyCap
+			}
+			// setKeyWithIdentity already stopped pushes for a changed owner.
+			// Only a verified frame can move the registration or drop it
+			// entirely when the key is now unbound.
+			failureStage = "read_registration_auth_key"
+			registered, err := rebind(userID, AuthKeyIDInt64(authorizationKeyID), func() error {
+				return admitRegistration(userID, AuthKeyIDInt64(authorizationKeyID))
+			})
+			switch {
+			case errors.Is(err, errRegistrationRevoked), errors.Is(err, errBindingMoved):
+				return err
+			case err != nil:
+				return errors.Join(errAuthKeyLookupFailure, err)
+			case !registered:
+				return errRegistrationCap
+			default:
+				failureStage = "dispatch_rpc"
 				return nil
 			}
-			if hold.charge(authorizationKeyID, userID) {
-				return nil
-			}
-			return errUnboundKeyCap
 		}); err != nil {
 			if errors.Is(err, errServerDraining) {
 				retire()
@@ -2029,6 +2143,22 @@ func (s *Server) serveConnModeWithDiagnostics(readCtx, requestCtx context.Contex
 			}
 			if errors.Is(err, errBindAdmissionRefused) {
 				// The pending-login cap was logged when it refused the lease.
+				return nil
+			}
+			refusalAttrs := func() []any {
+				return append(connectionIDLogAttrs(closeDiagnostics),
+					"msg_id", verifiedMsgID, "user_id", userID, "auth_key_id", hex.EncodeToString(authKeyID[:]))
+			}
+			if errors.Is(err, errRegistrationRevoked) {
+				s.log.Info("connection closed before request: key revoked before registration", refusalAttrs()...)
+				return nil
+			}
+			if errors.Is(err, errBindingMoved) {
+				s.log.Info("connection closed before request: auth key binding moved", refusalAttrs()...)
+				return nil
+			}
+			if errors.Is(err, errRegistrationCap) {
+				s.log.Info("connection closed before request at user cap", refusalAttrs()...)
 				return nil
 			}
 			return errors.Join(errRequestHandlingFailure, err)
@@ -2094,6 +2224,7 @@ func (s *Server) serveConnModeWithDiagnostics(readCtx, requestCtx context.Contex
 					}
 					conn.setKeyWithIdentity(updated)
 					conn.observeAuthorizationOwner(updated.userID)
+					conn.claimBindResult(updated.userID)
 					// The permanent key may already await its password. The bound socket
 					// then holds that login's slot and lease from this frame on, as a
 					// socket that arrived on the key does.
@@ -2128,26 +2259,12 @@ func (s *Server) serveConnModeWithDiagnostics(readCtx, requestCtx context.Contex
 		if chargeUser != 0 || hold.signedIn {
 			closeDiagnostics.markAuthorized()
 		}
-		// Register the conn for the key's current binding, which s.keys.Get
-		// re-reads every frame. A changed binding was removed before dispatch;
-		// this adds the resolved user after the frame has been handled.
-		//
-		// ponytail: resyncs on the conn's next frame, since the rebind lands
-		// inside the rpcHandle above, so a socket keeps the previous user until
-		// its next frame of any kind or the read timeout, whichever comes first.
+		// A signed-in socket was admitted before dispatch. Keep this rebind for a
+		// frame that gives an unbound key a user: its binding did not exist until
+		// the handler committed it. For an already admitted socket this is a no-op.
 		failureStage = "read_registration_auth_key"
 		registered, err := rebind(bindUser, AuthKeyIDInt64(authorizationKeyID), func() error {
-			current, ok, err := resolveAuthKey(requestCtx, s.keys, authKeyID, s.pendingLoginLifetime)
-			if err != nil {
-				return errors.Join(errors.New("read auth key for registration"), err)
-			}
-			if !ok {
-				return errRegistrationRevoked
-			}
-			if current.userID != bindUser || current.AuthorizationKeyID() != authorizationKeyID {
-				return errBindingMoved
-			}
-			return nil
+			return admitRegistration(bindUser, AuthKeyIDInt64(authorizationKeyID))
 		})
 		switch {
 		case errors.Is(err, errRegistrationRevoked):
@@ -2175,6 +2292,7 @@ func (s *Server) serveConnModeWithDiagnostics(readCtx, requestCtx context.Contex
 			s.log.Info("connection refused at user cap", attrs...)
 			return nil
 		}
+		releaseFrameAuthBinding()
 
 		// Advance last-seen only after rpcHandle has decrypted and dispatched the
 		// frame, so activity reflects MAC-authenticated traffic. A garbage frame

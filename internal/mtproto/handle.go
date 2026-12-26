@@ -102,6 +102,15 @@ func msgIDTimeError(msgID int64, now time.Time) int {
 	}
 }
 
+// oldestExecutableMsgTime is the earliest msg_id time still executed, or zero
+// when msg_id time is not checked.
+func (s *Server) oldestExecutableMsgTime() time.Time {
+	if !s.checkMsgIDTime {
+		return time.Time{}
+	}
+	return s.clock.Now().Add(-msgIDMaxPast)
+}
+
 func msgIDTime(msgID int64) time.Time {
 	// The upper 32 bits are Unix seconds and the lower 32 a binary fraction.
 	frac := time.Duration((uint64(uint32(msgID)) * uint64(time.Second)) >> 32) //nolint:gosec // bounded by one second
@@ -283,8 +292,9 @@ func (s *Server) admitRPC(ctx context.Context) (*rpcAdmission, bool) {
 // through a listener.
 // beforeDispatch runs after the frame's MAC verifies but before any response or
 // handler side effect. The serving loop uses it to reserve the unbound-key hold
-// before auth.signIn can mark the connection pending.
-func (s *Server) rpcHandle(ctx context.Context, c *Conn, b *bin.Buffer, userID int64, provisional bool, clientAddr netip.Addr, slot *preAuthSlot, handler Handler, beforeDispatch func() error) error {
+// before auth.signIn can mark the connection pending, and to admit a signed-in
+// socket before its request is executed or answered.
+func (s *Server) rpcHandle(ctx context.Context, c *Conn, b *bin.Buffer, userID int64, provisional bool, clientAddr netip.Addr, slot *preAuthSlot, ackAdmission *readAheadAckAdmission, handler Handler, beforeDispatch func(msgID int64) error) error {
 	m := &crypto.EncryptedMessage{}
 	if err := m.DecodeWithoutCopy(b); err != nil {
 		return markRequestFailureCause(requestFailureDecode, fmt.Errorf("decode encrypted message: %w", err))
@@ -293,6 +303,11 @@ func (s *Server) rpcHandle(ctx context.Context, c *Conn, b *bin.Buffer, userID i
 	msg, err := s.cipher.Decrypt(c.authKey, m)
 	if err != nil {
 		return markRequestFailureCause(requestFailureDecrypt, fmt.Errorf("decrypt message: %w", err))
+	}
+	if ackAdmission != nil && ackAdmission.binding != nil && ackAdmission.messageID != msg.MessageID {
+		c.log.Warn("read-ahead acknowledgement frame mismatch",
+			"msg_id", msg.MessageID, "admitted_msg_id", ackAdmission.messageID)
+		return errors.New("read-ahead acknowledgement frame mismatch")
 	}
 	if err := c.concurrentRPCs.failure(); err != nil {
 		return err
@@ -309,21 +324,30 @@ func (s *Server) rpcHandle(ctx context.Context, c *Conn, b *bin.Buffer, userID i
 	// including a handler slow enough to cross what remains of the ceiling,
 	// which would otherwise close a connection that had already authenticated.
 	slot.clear()
-	c.setSession(msg.SessionID)
+	sessionCreatedBarrier := c.setSessionForDispatch(msg.SessionID)
 	if c.pingDelayDisconnectDeadline.IsZero() {
 		c.authenticatedReadDeadline = time.Now().Add(s.authenticatedReadTimeout)
 	}
 	if beforeDispatch != nil {
-		if err := beforeDispatch(); err != nil {
+		if err := beforeDispatch(msg.MessageID); err != nil {
+			if completeErr := c.completeSessionCreated(sessionCreatedBarrier, err); completeErr != nil {
+				// A refusal closes without a failure log, so report this here.
+				c.log.Error("complete session-created barrier after refusal", "err", completeErr)
+				err = errors.Join(err, completeErr)
+			}
 			return markRequestFailureCause(requestFailureBeforeDispatch, err)
 		}
 	}
 
-	if err := s.registry.sendSessionCreatedOnce(ctx, c.authKey.ID, msg.SessionID, s.clock.Now, func() error {
+	sessionCreatedErr := s.registry.sendSessionCreatedOnce(ctx, c.authKey.ID, msg.SessionID, s.clock.Now, func() error {
 		firstMsgID := firstClientMsgID(s.log, msg.MessageID, msg.Data())
 		return c.sendSessionCreated(ctx, saltFromKeyID(c.authKey.ID), firstMsgID)
-	}); err != nil {
-		return markRequestFailureCause(requestFailureSessionCreated, err)
+	})
+	if sessionCreatedErr != nil {
+		if completeErr := c.completeSessionCreated(sessionCreatedBarrier, sessionCreatedErr); completeErr != nil {
+			sessionCreatedErr = errors.Join(sessionCreatedErr, completeErr)
+		}
+		return markRequestFailureCause(requestFailureSessionCreated, sessionCreatedErr)
 	}
 
 	// RPC deadlines start when work is admitted. Entries in one container share
@@ -333,19 +357,11 @@ func (s *Server) rpcHandle(ctx context.Context, c *Conn, b *bin.Buffer, userID i
 
 	// Buffer now holds the plaintext message body.
 	b.ResetTo(msg.Data())
-	c.prefetchPeerFrame()
-	keyKind := AuthKeyPermanent
-	if c.temporaryKey.Load() {
-		keyKind = AuthKeyTemporaryUnbound
-		if c.AuthKeyID() != c.CipherAuthKeyID() {
-			keyKind = AuthKeyTemporaryBound
-		}
-	}
 	req := &Request{
 		AuthKeyID:             authKeyIDFromInt64(c.AuthKeyID()),
 		UserID:                userID,
 		Provisional:           provisional,
-		KeyKind:               keyKind,
+		KeyKind:               c.keyKind(),
 		ClientAddr:            clientAddr,
 		RateLimitListener:     slot.rateLimitListener(),
 		conn:                  c,
@@ -354,14 +370,29 @@ func (s *Server) rpcHandle(ctx context.Context, c *Conn, b *bin.Buffer, userID i
 		SessionID:             msg.SessionID,
 		MsgID:                 msg.MessageID,
 		ReceivedAt:            c.frameReceivedAt,
+		ackAdmission:          ackAdmission,
 		seqNo:                 int(msg.SeqNo),
 		Buf:                   b,
 		Ctx:                   ctx,
 	}
+	if ackAdmission != nil {
+		req.frame = ackAdmission.inspection
+	}
+	if requestBodyHasDeclaredLayer(req) {
+		req.sessionCreatedBarrier = sessionCreatedBarrier
+	} else if completeErr := c.completeSessionCreated(sessionCreatedBarrier, nil); completeErr != nil {
+		return markRequestFailureCause(requestFailureSessionCreated, completeErr)
+	}
 	if handler == nil {
 		handler = s.handler
 	}
+	if c.onFrameAdmitted != nil {
+		c.onFrameAdmitted(c.holdFrameAcks(req, handlerAllowsInvokeWithReCaptcha(handler), s.oldestExecutableMsgTime))
+	}
 	if scheduled, err := s.dispatchConcurrentRPC(c, req, handler); scheduled {
+		if completeErr := req.completeSessionCreatedBarrier(c, err); completeErr != nil {
+			err = errors.Join(err, completeErr)
+		}
 		return err
 	}
 	return s.handleWithHandler(c, req, handler)
@@ -420,6 +451,9 @@ func (s *Server) handleWithHandler(c *Conn, req *Request, handler Handler) (err 
 		req.AuthorizationMetadata = c.AuthorizationMetadata()
 	}
 	defer func() {
+		if completeErr := req.completeSessionCreatedBarrier(c, err); completeErr != nil {
+			err = errors.Join(err, completeErr)
+		}
 		err = wrapRPCRequestFailure(req, err)
 	}()
 	if c != nil && c.peerLost.Load() {
@@ -438,7 +472,7 @@ func (s *Server) handleWithHandler(c *Conn, req *Request, handler Handler) (err 
 	req.rpcTypeIDSet = true
 	setRPCMethodForHandler(req, id, handler)
 	if c != nil && !req.ackQueued && needsAck(req.seqNo, id) {
-		c.queueInitialRPCAck(req.MsgID, id)
+		c.queueInitialRPCAck(req, id)
 	}
 
 	// Containers and acknowledgements are not executed; a container's entries
@@ -446,10 +480,15 @@ func (s *Server) handleWithHandler(c *Conn, req *Request, handler Handler) (err 
 	switch id {
 	case proto.MessageContainerTypeID, mt.MsgsAckTypeID, mt.MsgsAllInfoTypeID:
 	default:
+		// Before the time check: a change that passes it must not lapse.
+		if c != nil {
+			c.startHeldChange(req)
+		}
 		if !s.checkMsgIDTime || req.msgIDTimeChecked {
 			break
 		}
 		if code := msgIDTimeError(req.MsgID, s.clock.Now()); code != 0 {
+			c.releaseUnanswered(req)
 			return c.sendBadMsgNotification(req, code)
 		}
 	}
@@ -525,11 +564,11 @@ func (s *Server) handleWithHandler(c *Conn, req *Request, handler Handler) (err 
 		if req.gzipBody != nil {
 			req.Body = req.gzipBody
 		} else {
-			var content proto.GZIP
-			if err := content.Decode(in); err != nil {
+			content, err := req.inspection().inflate(in)
+			if err != nil {
 				return markRequestFailureCause(requestFailureDecode, fmt.Errorf("gzip: %w", err))
 			}
-			req.Body = &bin.Buffer{Buf: content.Data}
+			req.Body = content
 		}
 
 	case proto.MessageContainerTypeID:
@@ -547,7 +586,7 @@ func (s *Server) handleWithHandler(c *Conn, req *Request, handler Handler) (err 
 			defer admission.finish()
 		}
 		if c != nil {
-			c.queueAckRecords(containerAcks(&container)...)
+			c.queueContainerAcks(req.ackAdmission, req.MsgID, container.Messages)
 		}
 		for i := range container.Messages {
 			// An earlier entry may have committed a temporary key's bind. Later
@@ -557,6 +596,7 @@ func (s *Server) handleWithHandler(c *Conn, req *Request, handler Handler) (err 
 				return err
 			}
 			m := container.Messages[i]
+			ackQueued := c == nil || c.takeContainerEntry(m.ID)
 			child := &Request{
 				AuthKeyID:             req.AuthKeyID,
 				UserID:                req.UserID,
@@ -574,12 +614,27 @@ func (s *Server) handleWithHandler(c *Conn, req *Request, handler Handler) (err 
 				ReceivedAt:            req.ReceivedAt,
 				seqNo:                 m.SeqNo,
 				Buf:                   &bin.Buffer{Buf: m.Body},
+				frame:                 req.inspection(),
 				Ctx:                   req.Ctx,
 				admission:             admission,
-				ackQueued:             true,
+				ackQueued:             ackQueued,
+			}
+			if barrier := req.sessionCreatedBarrier; barrier != nil {
+				if requestBodyHasDeclaredLayer(child) {
+					child.sessionCreatedBarrier = barrier
+					child.barrierLender = req
+					req.sessionCreatedBarrier = nil
+				} else {
+					// The session notice has been sent. This entry can run for
+					// the entire RPC budget before a later layer is accepted.
+					barrier.allowIndependentPushes()
+				}
 			}
 			if scheduled, err := s.dispatchConcurrentRPC(c, child, handler); scheduled {
 				if err != nil {
+					if completeErr := child.completeSessionCreatedBarrier(c, err); completeErr != nil {
+						err = errors.Join(err, completeErr)
+					}
 					return err
 				}
 				continue
@@ -596,8 +651,21 @@ func (s *Server) handleWithHandler(c *Conn, req *Request, handler Handler) (err 
 	if c != nil && !req.contentRPCAdmitted {
 		execute, err := c.admitContentRPC(req)
 		if err != nil || !execute {
+			if err == nil {
+				c.releaseUnanswered(req)
+			}
 			return err
 		}
+		req.contentRPCAdmitted = true
+	}
+	if c != nil && !req.declaredLayerRecorded {
+		if layer, ok := declaredLayerFromBody(req.BodyBuffer()); ok {
+			c.setDeclaredLayer(layer)
+			req.declaredLayerRecorded = true
+		}
+	}
+	if completeErr := req.completeSessionCreatedBarrier(c, nil); completeErr != nil {
+		return completeErr
 	}
 
 	// Direct RPCs are admitted here. A container carries its admission through
@@ -699,5 +767,7 @@ func (s *Server) adoptCommittedBinding(c *Conn, admission *rpcAdmission, req *Re
 	req.Provisional = resolved.provisional
 	req.AuthKeyID = resolved.AuthorizationKeyID()
 	req.KeyKind = AuthKeyTemporaryBound
+	c.holdAdoptedChanges(req, s.oldestExecutableMsgTime)
+	c.claimBindResult(resolved.userID)
 	return nil
 }

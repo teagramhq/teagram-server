@@ -215,9 +215,3 @@ func (c *Conn) markServerCloseUnlessPeer() {
 		rpc.cancelByServer()
 	}
 }
-
-func (c *Conn) prefetchPeerFrame() {
-	if c.startPeerRead != nil {
-		c.startPeerRead()
-	}
-}

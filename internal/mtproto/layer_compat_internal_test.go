@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"fmt"
 	"io"
 	"slices"
 	"sync"
@@ -12,6 +13,8 @@ import (
 
 	"github.com/gotd/td/bin"
 	"github.com/gotd/td/crypto"
+	"github.com/gotd/td/exchange"
+	"github.com/gotd/td/proto"
 	"github.com/gotd/td/tg"
 
 	"github.com/teagramhq/teagram-server/internal/layercompat"
@@ -90,6 +93,39 @@ func TestPushToUsesDeclaredLayerConstructorForms(t *testing.T) {
 	}
 }
 
+func TestRefusedInvokeAfterMsgPreservesPushLayer(t *testing.T) {
+	t.Parallel()
+	key := layerCompatTestKey()
+	wire := &layerCompatTransport{}
+	conn := NewTestConn(wire, key)
+	conn.SetOwner(7)
+	conn.setDeclaredLayer(230)
+	body := encodeDispatchTestBody(t, &tg.InvokeAfterMsgRequest{
+		MsgID: 1 << 32,
+		Query: &tg.InvokeWithLayerRequest{Layer: 233, Query: &tg.HelpGetConfigRequest{}},
+	})
+	refused := false
+	handler := UnpackInvokeWithAfterMsg(HandlerFunc(func(*Conn, *Request) error {
+		t.Fatal("nested layer reached the handler")
+		return nil
+	}), func(_ *Conn, _ *Request, _ uint32, _ InvokeAfterMsgRefusal, _ UnimplementedVerdict) error {
+		refused = true
+		return nil
+	})
+	server := New(exchange.PrivateKey{}, 2, nil, handler, nil)
+	req := &Request{Ctx: t.Context(), Buf: &bin.Buffer{Buf: body}, SessionID: 123, MsgID: 2 << 32, UserID: 7, conn: conn}
+	if err := server.handleWithHandler(conn, req, handler); err != nil || !refused {
+		t.Fatalf("refused = %t, err = %v", refused, err)
+	}
+	if pushed, err := conn.PushTo(t.Context(), 7, &tg.UsersUserFull{FullUser: tg.UserFull{ID: 7}}, 0); err != nil || !pushed {
+		t.Fatalf("PushTo = (%t, %v)", pushed, err)
+	}
+	push := pushedBody(t, wire.frames[0], key)
+	if got := binary.LittleEndian.Uint32(push[4:8]); got != 0x06cbe645 {
+		t.Errorf("pushed userFull constructor = %#x, want layer 230", got)
+	}
+}
+
 func TestPushToUsesDeclaredLayerReplyHeaderForm(t *testing.T) {
 	key := layerCompatTestKey()
 	response := &tg.Updates{Updates: []tg.UpdateClass{&tg.UpdateNewMessage{
@@ -134,6 +170,88 @@ func TestPushToUsesDeclaredLayerReplyHeaderForm(t *testing.T) {
 				t.Fatalf("push has new reply header = %v, want %v", gotNew, !test.wantOld)
 			}
 		})
+	}
+}
+
+func TestPushDialogFilterRecoveryWaitsForSessionCreated(t *testing.T) {
+	key := layerCompatTestKey()
+	transport := &layerCompatTransport{}
+	conn := NewTestConn(transport, key)
+	conn.SetOwner(7)
+	conn.setSession(123)
+	conn.setDeclaredLayer(233)
+	conn.EnsureDialogFilterRecoveryBinding(7, 123, 0)
+	if !conn.MarkDialogFilterRecovery(7, 123, 1, 0) || !conn.AcknowledgeDialogFilterDifference(7, 123, true) {
+		t.Fatal("could not prepare a pending recovery push")
+	}
+	claimID, claimed := conn.ClaimDialogFilterRecoveryAttempt(7, 123, 0, time.Unix(1000, 0))
+	if !claimed {
+		t.Fatal("could not claim recovery push")
+	}
+
+	firstBarrier := conn.setSessionForDispatch(123)
+	encoder := &layerChangeBlockingEncoder{entered: make(chan struct{}), release: make(chan struct{}), once: new(sync.Once)}
+	var releaseOnce sync.Once
+	releaseEncoder := func() { releaseOnce.Do(func() { close(encoder.release) }) }
+	t.Cleanup(releaseEncoder)
+	result := make(chan struct {
+		pushed bool
+		err    error
+	}, 1)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	go func() {
+		pushed, err := conn.PushDialogFilterRecovery(ctx, 7, 123, claimID, encoder)
+		result <- struct {
+			pushed bool
+			err    error
+		}{pushed, err}
+	}()
+	select {
+	case <-encoder.entered:
+		t.Fatal("recovery push encoded before new_session_created completed")
+	case <-time.After(50 * time.Millisecond):
+	}
+	if len(transport.frames) != 0 {
+		t.Fatalf("captured %d recovery writes before session creation", len(transport.frames))
+	}
+
+	conn.setDeclaredLayer(230)
+	if err := conn.completeSessionCreated(firstBarrier, nil); err != nil {
+		t.Fatalf("complete first session-created barrier: %v", err)
+	}
+	select {
+	case <-encoder.entered:
+	case <-ctx.Done():
+		t.Fatal("recovery push did not encode after session creation")
+	}
+	secondBarrier := conn.setSessionForDispatch(123)
+	releaseEncoder()
+	select {
+	case got := <-result:
+		t.Fatalf("recovery push finished before the replacement session barrier: (%t, %v)", got.pushed, got.err)
+	case <-time.After(50 * time.Millisecond):
+	}
+	if len(transport.frames) != 0 {
+		t.Fatalf("captured %d recovery writes before the replacement session barrier", len(transport.frames))
+	}
+	if err := conn.completeSessionCreated(secondBarrier, nil); err != nil {
+		t.Fatalf("complete replacement session-created barrier: %v", err)
+	}
+	select {
+	case got := <-result:
+		if got.err != nil || !got.pushed {
+			t.Fatalf("recovery push = (%t, %v), want successful write", got.pushed, got.err)
+		}
+	case <-ctx.Done():
+		t.Fatal("recovery push did not finish after replacement barrier")
+	}
+	if len(transport.frames) != 1 {
+		t.Fatalf("captured %d recovery frames, want one", len(transport.frames))
+	}
+	body := pushedBody(t, transport.frames[0], key)
+	if !bytes.Contains(body, []byte{0x66, 0xdd, 0x97, 0x1b}) || bytes.Contains(body, []byte{0x75, 0xab, 0xb5, 0xdd}) {
+		t.Fatalf("recovery push used the pre-InvokeWithLayer schema: %x", body)
 	}
 }
 
@@ -208,6 +326,119 @@ func (e *layerChangeBlockingEncoder) Encode(b *bin.Buffer) error {
 	e.once.Do(func() { close(e.entered) })
 	<-e.release
 	return layercompat.ForLayer(&tg.MessageReplyHeader{ReplyToMsgID: 55}, e.layer, e.known).Encode(b)
+}
+
+func TestContainerGetStateCanAcquireDeliveryBarrierWhilePushRetriesSession(t *testing.T) {
+	key := layerCompatTestKey()
+	wire := newRegistrationTestFrameConn()
+	conn := NewTestConn(wire, key)
+	conn.SetOwner(7)
+	conn.writeTimeout = 500 * time.Millisecond
+	t.Cleanup(func() {
+		conn.stopAcks()
+		conn.writeMu.Lock()
+		if conn.ackTimer != nil {
+			conn.ackTimer.Stop()
+		}
+		conn.writeMu.Unlock()
+	})
+
+	encoder := &layerChangeBlockingEncoder{entered: make(chan struct{}), release: make(chan struct{}), once: new(sync.Once)}
+	var releaseOnce sync.Once
+	releaseEncoder := func() { releaseOnce.Do(func() { close(encoder.release) }) }
+	t.Cleanup(releaseEncoder)
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	type pushResult struct {
+		pushed bool
+		err    error
+	}
+	pushDone := make(chan pushResult, 1)
+	go func() {
+		pushed, err := conn.PushTo(ctx, 7, encoder, 0)
+		pushDone <- pushResult{pushed: pushed, err: err}
+	}()
+	select {
+	case <-encoder.entered:
+	case <-ctx.Done():
+		t.Fatal("push did not enter encoding")
+	}
+
+	barrier := conn.setSessionForDispatch(123)
+	stateBody := encodeDispatchTestBody(t, &tg.UpdatesGetStateRequest{})
+	layerBody := encodeDispatchTestBody(t, &tg.InvokeWithLayerRequest{
+		Layer: 228, Query: &tg.HelpGetConfigRequest{},
+	})
+	containerBody := encodeDispatchTestBody(t, &proto.MessageContainer{Messages: []proto.Message{
+		{ID: 1 << 32, SeqNo: 1, Bytes: len(stateBody), Body: stateBody},
+		{ID: 2 << 32, SeqNo: 1, Bytes: len(layerBody), Body: layerBody},
+	}})
+	stateAttempted := make(chan struct{})
+	stateEntered := make(chan struct{})
+	layerEntered := make(chan struct{})
+	handler := UnpackInvoke(HandlerFunc(func(c *Conn, req *Request) error {
+		id, err := req.BodyBuffer().PeekID()
+		if err != nil {
+			return err
+		}
+		switch id {
+		case tg.UpdatesGetStateRequestTypeID:
+			close(stateAttempted)
+			release := c.BeginPushDeliveryBarrier()
+			defer release()
+			close(stateEntered)
+			return c.SendResult(req, &tg.BoolTrue{})
+		case tg.HelpGetConfigRequestTypeID:
+			close(layerEntered)
+			return c.SendResult(req, &tg.BoolTrue{})
+		default:
+			return fmt.Errorf("unexpected container child %#x", id)
+		}
+	}))
+	server := New(exchange.PrivateKey{}, 2, nil, nil, nil)
+	req := &Request{
+		Buf:                   &bin.Buffer{Buf: containerBody},
+		Ctx:                   ctx,
+		MsgID:                 3 << 32,
+		SessionID:             123,
+		UserID:                7,
+		conn:                  conn,
+		sessionCreatedBarrier: barrier,
+	}
+	handlerDone := make(chan error, 1)
+	go func() { handlerDone <- server.handleWithHandler(conn, req, handler) }()
+	select {
+	case <-stateAttempted:
+	case <-ctx.Done():
+		t.Fatal("updates.getState did not attempt its delivery barrier")
+	}
+	releaseEncoder()
+	select {
+	case <-stateEntered:
+	case <-ctx.Done():
+		t.Fatal("updates.getState remained blocked behind the push")
+	}
+	select {
+	case <-layerEntered:
+	case <-ctx.Done():
+		t.Fatal("layered child did not run after updates.getState")
+	}
+	select {
+	case err := <-handlerDone:
+		if err != nil {
+			t.Fatalf("container handler = %v", err)
+		}
+	case <-ctx.Done():
+		t.Fatal("container handler did not finish")
+	}
+	select {
+	case got := <-pushDone:
+		if got.err != nil || !got.pushed {
+			t.Fatalf("push = (%t, %v), want successful write", got.pushed, got.err)
+		}
+	case <-ctx.Done():
+		t.Fatal("push did not retry after the session barrier completed")
+	}
 }
 
 func TestPushRetriesAfterLayerChangesDuringEncode(t *testing.T) {

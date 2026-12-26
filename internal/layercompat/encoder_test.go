@@ -24,6 +24,18 @@ func idAt(b []byte, offset int) uint32 {
 	return binary.LittleEndian.Uint32(b[offset : offset+4])
 }
 
+func TestDependsOnLayer(t *testing.T) {
+	message := &tg.Message{ID: 1, PeerID: &tg.PeerUser{UserID: 7}}
+	update := &tg.Updates{Updates: []tg.UpdateClass{&tg.UpdateNewMessage{Message: message}}}
+	if layercompat.DependsOnLayer(update) {
+		t.Fatal("plain message requires a layer declaration")
+	}
+	message.ReplyTo = &tg.MessageReplyHeader{ReplyToMsgID: 2}
+	if !layercompat.DependsOnLayer(update) {
+		t.Fatal("nested reply header needs the declared layer's constructor")
+	}
+}
+
 func TestForLayerKeepsConstructorFormsPerConnection(t *testing.T) {
 	channel := &tg.Channel{ID: 7, Photo: &tg.ChatPhotoEmpty{}}
 	channelFull := &tg.ChannelFull{

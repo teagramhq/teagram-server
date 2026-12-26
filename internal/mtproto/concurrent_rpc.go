@@ -170,12 +170,11 @@ func concurrentRPCRequestView(req *Request) (*Request, bool) {
 		return req, true
 	}
 	if req.gzipBody == nil {
-		var content proto.GZIP
-		compressed := &bin.Buffer{Buf: body.Buf}
-		if err := content.Decode(compressed); err != nil {
+		inflated, err := req.inspection().inflate(body)
+		if err != nil {
 			return nil, false
 		}
-		req.gzipBody = &bin.Buffer{Buf: content.Data}
+		req.gzipBody = inflated
 	}
 	view := *req
 	view.Body = req.gzipBody
@@ -192,6 +191,7 @@ func concurrentRPCMethodName(req *Request) string {
 }
 
 func (s *Server) runConcurrentRPC(c *Conn, req *Request, handler Handler, release func()) {
+	req.offServeLoop = true
 	err := s.handleWithHandler(c, req, handler)
 	if req.contextCanceled || errors.Is(err, errServerDraining) || errors.Is(err, errPeerDisconnected) {
 		err = nil
@@ -218,13 +218,34 @@ func (s *Server) runConcurrentRPC(c *Conn, req *Request, handler Handler, releas
 	}
 }
 
+// Dispatch has claimed the read-ahead receipt. A dependency can outlast
+// the ACK deadline, so acknowledge the admitted request before waiting, or
+// once it can no longer change the authorization.
+func (c *Conn) waitForConcurrentRPCs(req *Request) error {
+	if barrier := req.sessionCreatedBarrier; barrier != nil {
+		barrier.allowIndependentPushes()
+	}
+	left := false
+	if !req.ackQueued {
+		if id, err := req.BodyBuffer().PeekID(); err == nil && needsAck(req.seqNo, id) {
+			req.ackQueued = c.ackBeforeBarrier(req, id)
+			left = !req.ackQueued
+		}
+	}
+	err := c.concurrentRPCs.wait()
+	if left {
+		req.ackQueued = c.leaveBarrier()
+	}
+	return err
+}
+
 func (s *Server) dispatchConcurrentRPC(c *Conn, req *Request, handler Handler) (bool, error) {
 	if c == nil {
 		return false, nil
 	}
 	view, valid := concurrentRPCRequestView(req)
 	if valid && concurrentRPCBarrier(view) && c.concurrentRPCs.pending() {
-		if err := c.concurrentRPCs.wait(); err != nil {
+		if err := c.waitForConcurrentRPCs(req); err != nil {
 			return true, err
 		}
 	}
@@ -237,7 +258,7 @@ func (s *Server) dispatchConcurrentRPC(c *Conn, req *Request, handler Handler) (
 	}
 	typeID := method.typeID
 	if barrier, ok := handler.(ConcurrentRPCBarrierClassifier); ok && barrier.MustWaitForConcurrentRPC(typeID) && c.concurrentRPCs.pending() {
-		if err := c.concurrentRPCs.wait(); err != nil {
+		if err := c.waitForConcurrentRPCs(req); err != nil {
 			return true, err
 		}
 	}
@@ -264,11 +285,17 @@ func (s *Server) dispatchConcurrentRPC(c *Conn, req *Request, handler Handler) (
 		// connection's layer, even when its original RPC is queued or complete.
 		execute, err := c.admitContentRPC(req)
 		if err != nil || !execute {
+			if completeErr := req.completeSessionCreatedBarrier(c, err); completeErr != nil {
+				return true, errors.Join(err, completeErr)
+			}
 			return true, err
 		}
 		req.contentRPCAdmitted = true
 		c.setDeclaredLayer(method.declaredLayer)
 		req.declaredLayerRecorded = true
+		if completeErr := req.completeSessionCreatedBarrier(c, nil); completeErr != nil {
+			return true, completeErr
+		}
 	}
 	req.rpcTypeID = typeID
 	req.rpcTypeIDSet = true
@@ -279,6 +306,14 @@ func (s *Server) dispatchConcurrentRPC(c *Conn, req *Request, handler Handler) (
 			return true, errPeerDisconnected
 		}
 	}
+	// A standalone request can spend its entire ACK window waiting for a
+	// worker. Container entries were already queued together at admission.
+	if !req.ackQueued && needsAck(req.seqNo, typeID) {
+		c.queueRPCAck(req, typeID)
+		req.ackQueued = true
+	}
+	// The worker has its body already; the frame stays with the serve loop.
+	req.frame = nil
 	packed := req.Buf
 	req.Buf = &bin.Buffer{Buf: slices.Clone(packed.Buf)}
 	if req.Body == packed {

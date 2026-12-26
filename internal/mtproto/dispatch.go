@@ -107,15 +107,32 @@ type Request struct {
 	contextCanceled bool
 	// gzipBody caches a safely decoded request body for scheduling and dispatch.
 	gzipBody *bin.Buffer
-	// ackQueued is set when the enclosing container already queued the
-	// message's acknowledgement.
+	// frame is shared by every request the same frame carried.
+	frame *frameInspection
+	// ackQueued is set when the container or concurrent scheduler already
+	// queued the message's acknowledgement.
 	ackQueued bool
+	// ackAdmission carries the prefetched frame's ACK deadline into dispatch.
+	ackAdmission *readAheadAckAdmission
 	// declaredLayerRecorded is set before concurrent dispatch so a worker does
 	// not apply an older request's wrapper after a newer declaration arrived.
 	declaredLayerRecorded bool
 	// contentRPCAdmitted records that concurrent dispatch performed replay
 	// admission before recording an invokeWithLayer declaration.
 	contentRPCAdmitted bool
+	// selfRevocation is captured before a revocation handler consumes its body.
+	selfRevocation bool
+	// offServeLoop marks a request running beside the serve loop.
+	offServeLoop bool
+	// signedInUserID is the user this request signed in, 0 if it signed none in.
+	signedInUserID int64
+	// removedNoUser is set by a revocation that found no user to remove.
+	removedNoUser bool
+	// sessionCreatedBarrier keeps pushes queued until an accepted layer
+	// declaration has been applied to this connection.
+	sessionCreatedBarrier *sessionCreatedBarrier
+	// barrierLender is the container request that lent this entry the barrier.
+	barrierLender *Request
 	// msgIDTimeChecked records that concurrent dispatch validated the request
 	// before replay admission, so a queued worker does not validate it again.
 	msgIDTimeChecked bool
@@ -132,10 +149,53 @@ type Request struct {
 	rpcStart     func(string)
 }
 
+// RecordSignedInUser records that the request's answer belongs to userID, the
+// user it signed in. Its UserID is the identity its frame arrived with, which a
+// login, or an earlier entry of the same container, leaves behind.
+func (r *Request) RecordSignedInUser(userID int64) {
+	r.signedInUserID = userID
+}
+
+// SignedInUser is the user recorded by RecordSignedInUser, 0 if none was.
+func (r *Request) SignedInUser() int64 {
+	return r.signedInUserID
+}
+
+// RecordNoUserRemoved records that a revocation found no user on its key, so
+// its success leaves the authorization as it was.
+func (r *Request) RecordNoUserRemoved() {
+	r.removedNoUser = true
+}
+
+// RemovedNoUser reports whether RecordNoUserRemoved was called.
+func (r *Request) RemovedNoUser() bool {
+	return r.removedNoUser
+}
+
 // Temporary reports whether the frame was encrypted with a temporary key,
 // bound or not.
 func (r *Request) Temporary() bool {
 	return r != nil && (r.KeyKind == AuthKeyTemporaryUnbound || r.KeyKind == AuthKeyTemporaryBound)
+}
+
+func (r *Request) completeSessionCreatedBarrier(c *Conn, err error) error {
+	if r == nil || r.sessionCreatedBarrier == nil {
+		return nil
+	}
+	barrier := r.sessionCreatedBarrier
+	r.sessionCreatedBarrier = nil
+	// Drop the lender here: a queued request would otherwise keep the
+	// container's frame, with all that was inflated from it, while it runs.
+	lender := r.barrierLender
+	r.barrierLender = nil
+	// An entry that ends without an accepted declaration returns the barrier:
+	// a later entry may still declare the layer queued pushes must use.
+	if lender != nil && !r.declaredLayerRecorded && err == nil {
+		barrier.allowIndependentPushes()
+		lender.sessionCreatedBarrier = barrier
+		return nil
+	}
+	return c.completeSessionCreated(barrier, err)
 }
 
 // AuthenticatedAccountID returns the account resolved for a bound key on a
@@ -171,6 +231,30 @@ type Handler interface {
 	OnMessage(c *Conn, req *Request) error
 }
 
+// InvokeWithReCaptchaPolicy reports whether the active handler accepts the
+// invokeWithReCaptcha envelope. Handler decorators that forward dispatch must
+// forward this policy too so ACK classification matches the final dispatcher.
+type InvokeWithReCaptchaPolicy interface {
+	AllowsInvokeWithReCaptcha() bool
+}
+
+func handlerAllowsInvokeWithReCaptcha(handler Handler) bool {
+	policy, ok := handler.(InvokeWithReCaptchaPolicy)
+	return !ok || policy.AllowsInvokeWithReCaptcha()
+}
+
+// SignUpPolicy reports whether the active handler can admit auth.signUp at
+// all. Handler decorators must forward it for the same reason as
+// InvokeWithReCaptchaPolicy.
+type SignUpPolicy interface {
+	AllowsSignUp() bool
+}
+
+func handlerAllowsSignUp(handler Handler) bool {
+	policy, ok := handler.(SignUpPolicy)
+	return !ok || policy.AllowsSignUp()
+}
+
 var _ Handler = HandlerFunc(nil)
 
 // HandlerFunc adapts a function to the Handler interface.
@@ -201,6 +285,14 @@ type concurrentRPCHandler struct {
 
 func (h *concurrentRPCHandler) OnMessage(c *Conn, req *Request) error {
 	return h.next.OnMessage(c, req)
+}
+
+func (h *concurrentRPCHandler) AllowsInvokeWithReCaptcha() bool {
+	return handlerAllowsInvokeWithReCaptcha(h.next)
+}
+
+func (h *concurrentRPCHandler) AllowsSignUp() bool {
+	return handlerAllowsSignUp(h.next)
 }
 
 func (h *concurrentRPCHandler) CanRunConcurrently(typeID uint32) bool {
@@ -237,6 +329,14 @@ func (h *concurrentRPCBarrierHandler) OnMessage(c *Conn, req *Request) error {
 	return h.next.OnMessage(c, req)
 }
 
+func (h *concurrentRPCBarrierHandler) AllowsInvokeWithReCaptcha() bool {
+	return handlerAllowsInvokeWithReCaptcha(h.next)
+}
+
+func (h *concurrentRPCBarrierHandler) AllowsSignUp() bool {
+	return handlerAllowsSignUp(h.next)
+}
+
 func (h *concurrentRPCBarrierHandler) CanRunConcurrently(typeID uint32) bool {
 	classifier, ok := h.next.(ConcurrentRPCClassifier)
 	return ok && classifier.CanRunConcurrently(typeID)
@@ -262,6 +362,412 @@ func ConcurrentRPCBarriers(next Handler, typeIDs ...uint32) Handler {
 		registered[id] = struct{}{}
 	}
 	return &concurrentRPCBarrierHandler{next: next, typeIDs: registered}
+}
+
+func declaredLayerFromBody(body *bin.Buffer) (int, bool) {
+	if body == nil {
+		return 0, false
+	}
+	b := &bin.Buffer{Buf: body.Buf}
+	id, err := b.PeekID()
+	if err != nil {
+		return 0, false
+	}
+	obj := &peekIDObject{}
+	var declaredLayer int
+	hasLayer := false
+	// Only these envelopes let the dispatcher reach a nested declaration.
+	// In particular, invokeAfterMsg refuses a wrapped query.
+	for {
+		var wrapper bin.Decoder
+		var layer *tg.InvokeWithLayerRequest
+		switch id {
+		case tg.InvokeWithLayerRequestTypeID:
+			layer = &tg.InvokeWithLayerRequest{Query: obj}
+			wrapper = layer
+		case tg.InitConnectionRequestTypeID:
+			wrapper = &tg.InitConnectionRequest{Query: obj}
+		case tg.InvokeWithoutUpdatesRequestTypeID:
+			wrapper = &tg.InvokeWithoutUpdatesRequest{Query: obj}
+		default:
+			return declaredLayer, hasLayer
+		}
+		if err := wrapper.Decode(b); err != nil {
+			return declaredLayer, hasLayer
+		}
+		if layer != nil {
+			declaredLayer = layer.Layer
+			hasLayer = true
+		}
+		id = obj.TypeID
+	}
+}
+
+// inspectGZIPBudget is how many bytes of one frame's gzips are kept, and how far
+// the checks ahead of dispatch go on inflating them. A gzip begun within it can
+// still run to the decoder's own 10 MiB limit.
+const inspectGZIPBudget = 10 << 20
+
+// frameInspection is what has been read out of one frame's body. The reader, the
+// checks ahead of dispatch and dispatch share it, so that they reuse what one of
+// them inflated and draw on one budget. One goroutine holds it at a time.
+type frameInspection struct {
+	limit    int
+	retained int
+	// gzips is keyed by a gzip's encoded bytes.
+	gzips   map[string]inflatedGZIP
+	changes bodyChanges
+	// own is the receipts of a frame that holds its own, under own.binding.
+	own *readAheadAckAdmission
+}
+
+type inflatedGZIP struct {
+	data []byte
+	err  error
+}
+
+func newFrameInspection() *frameInspection {
+	return &frameInspection{limit: inspectGZIPBudget}
+}
+
+// inflate returns what the gzip that b holds contains, and keeps it for whoever
+// reads it next while the budget lasts. b is not consumed.
+func (f *frameInspection) inflate(b *bin.Buffer) (*bin.Buffer, error) {
+	if kept, ok := f.gzips[string(b.Buf)]; ok {
+		return &bin.Buffer{Buf: kept.data}, kept.err
+	}
+	var packed proto.GZIP
+	err := packed.Decode(&bin.Buffer{Buf: b.Buf})
+	if f.retained < f.limit {
+		if f.gzips == nil {
+			f.gzips = make(map[string]inflatedGZIP)
+		}
+		f.gzips[string(b.Buf)] = inflatedGZIP{data: packed.Data, err: err}
+		f.retained += len(b.Buf) + len(packed.Data)
+	}
+	return &bin.Buffer{Buf: packed.Data}, err
+}
+
+// release gives up the inflated bodies, and with them what they charged to the
+// budget. The listing stays.
+func (f *frameInspection) release() {
+	f.gzips, f.retained = nil, 0
+}
+
+// inspect is inflate for a check ahead of dispatch: past the budget it inflates
+// nothing and reports false.
+func (f *frameInspection) inspect(b *bin.Buffer) (*bin.Buffer, bool, error) {
+	if _, ok := f.gzips[string(b.Buf)]; !ok && f.retained >= f.limit {
+		return nil, false, nil
+	}
+	inflated, err := f.inflate(b)
+	return inflated, true, err
+}
+
+// inspection returns what has been read out of the frame that carried r.
+func (r *Request) inspection() *frameInspection {
+	if r.frame == nil {
+		r.frame = newFrameInspection()
+	}
+	return r.frame
+}
+
+// Like dispatch, this opens containers but nothing inside a gzip.
+func bodyHasDeclaredLayer(body *bin.Buffer, depth int, inspection *frameInspection) bool {
+	if body == nil {
+		return false
+	}
+	if depth >= 4 {
+		// A deeper body may still contain invokeWithLayer. Keep dependent pushes
+		// behind the barrier until dispatch resolves the declaration.
+		return true
+	}
+	b := &bin.Buffer{Buf: body.Buf}
+	id, err := b.PeekID()
+	if err != nil {
+		return false
+	}
+	switch id {
+	case proto.GZIPTypeID:
+		inflated, ok, err := inspection.inspect(b)
+		if !ok {
+			return true
+		}
+		if err != nil {
+			return false
+		}
+		_, hasLayer := declaredLayerFromBody(inflated)
+		return hasLayer
+	case proto.MessageContainerTypeID:
+		var container proto.MessageContainer
+		if err := container.Decode(b); err != nil {
+			return false
+		}
+		for _, message := range container.Messages {
+			if bodyHasDeclaredLayer(&bin.Buffer{Buf: message.Body}, depth+1, inspection) {
+				return true
+			}
+		}
+		return false
+	default:
+		_, hasLayer := declaredLayerFromBody(b)
+		return hasLayer
+	}
+}
+
+func requestBodyHasDeclaredLayer(req *Request) bool {
+	if req == nil {
+		return false
+	}
+	body := req.BodyBuffer()
+	if body == nil {
+		return false
+	}
+	b := &bin.Buffer{Buf: body.Buf}
+	id, err := b.PeekID()
+	if err != nil {
+		return false
+	}
+	if id != proto.GZIPTypeID {
+		return bodyHasDeclaredLayer(body, 0, req.inspection())
+	}
+	// Dispatch needs this one whatever the budget says.
+	if req.gzipBody == nil {
+		inflated, err := req.inspection().inflate(b)
+		if err != nil {
+			return false
+		}
+		req.gzipBody = inflated
+	}
+	_, hasLayer := declaredLayerFromBody(req.gzipBody)
+	return hasLayer
+}
+
+func requestBindsAuthorization(body *bin.Buffer, authorizationID int64, depth int) bool {
+	return requestBindsAuthorizationWithPolicy(body, authorizationID, depth, true)
+}
+
+func requestBindsAuthorizationWithPolicy(body *bin.Buffer, authorizationID int64, depth int, allowReCaptcha bool) bool {
+	return requestBindsAuthorizationAtMessage(body, authorizationID, 0, depth, allowReCaptcha, false, AuthKeyUnknown, time.Time{}, nil)
+}
+
+// The arguments after allowReCaptcha are those of bodyChanges.judge.
+func requestBindsAuthorizationAtMessage(body *bin.Buffer, authorizationID, messageID int64, depth int, allowReCaptcha, signUpClosed bool, keyKind AuthKeyKind, oldest time.Time, answered *answeredRequests) bool {
+	changes := newFrameInspection().list(body, messageID, depth, allowReCaptcha)
+	binds, _ := changes.newest(authorizationID, keyKind, signUpClosed, oldest, answered)
+	return binds
+}
+
+// authorizationChange is one request that can change the authorization.
+type authorizationChange struct {
+	msgID   int64
+	after   int64 // the invokeAfterMsg dependency, 0 when there is none
+	running bool  // taken up by dispatch, so no longer bound by the msg_id window
+}
+
+// bodyChanges lists what in a body could change an authorization, whatever key
+// it is judged under and whenever. Listing inflates, judging does not, so a body
+// is listed once and judged as often as the answer can differ.
+type bodyChanges struct {
+	listed bool
+	// unlisted reports that not all could be listed: the body nests too deeply,
+	// does not decode as a container or inflates past the budget.
+	unlisted bool
+	requests []listedRequest
+}
+
+type listedRequest struct {
+	msgID     int64
+	after     int64  // the invokeAfterMsg dependency, 0 when there is none
+	method    uint32 // 0 when the request does not decode
+	resetHash *int64 // account.resetAuthorization's target, nil when unreadable
+}
+
+// list returns what could change an authorization in body, the frame sent as
+// message messageID, reading it on the first call only.
+func (f *frameInspection) list(body *bin.Buffer, messageID int64, depth int, allowReCaptcha bool) *bodyChanges {
+	if !f.changes.listed {
+		f.changes.listed = true
+		f.changes.add(f, body, messageID, depth, allowReCaptcha)
+	}
+	return &f.changes
+}
+
+// add lists body, sent as message messageID. Like dispatch, it opens containers
+// but nothing inside a gzip.
+func (c *bodyChanges) add(inspection *frameInspection, body *bin.Buffer, messageID int64, depth int, allowReCaptcha bool) {
+	if body == nil {
+		return
+	}
+	b := &bin.Buffer{Buf: body.Buf}
+	id, err := b.PeekID()
+	if err != nil {
+		return
+	}
+	if depth >= 4 && (id == proto.GZIPTypeID || id == proto.MessageContainerTypeID) {
+		// Dispatch still unwraps containers at this depth. Hold later ACKs
+		// because a deeper request may revoke or replace this authorization.
+		c.unlisted = true
+		return
+	}
+	switch id {
+	case proto.MessageContainerTypeID:
+		var container proto.MessageContainer
+		if err := container.Decode(b); err != nil {
+			// A container's own msg_id is not checked before it is decoded.
+			c.unlisted = true
+			return
+		}
+		for _, message := range container.Messages {
+			c.add(inspection, &bin.Buffer{Buf: message.Body}, message.ID, depth+1, allowReCaptcha)
+		}
+		return
+	case proto.GZIPTypeID:
+		inflated, ok, err := inspection.inspect(b)
+		if !ok {
+			c.unlisted = true
+			return
+		}
+		if err != nil {
+			c.requests = append(c.requests, listedRequest{msgID: messageID})
+			return
+		}
+		b = inflated
+		if id, err = b.PeekID(); err != nil {
+			return
+		}
+	}
+	id, after, alwaysRefused, err := enclosedInvokeMethodID(b, id, allowReCaptcha, messageID, nil)
+	if alwaysRefused {
+		return
+	}
+	request := listedRequest{msgID: messageID, after: after, method: id}
+	switch {
+	case err != nil:
+		request.method = 0
+	case id == tg.AccountResetAuthorizationRequestTypeID:
+		var reset tg.AccountResetAuthorizationRequest
+		if reset.Decode(b) == nil {
+			request.resetHash = &reset.Hash
+		}
+	case id == tg.AuthBindTempAuthKeyRequestTypeID,
+		id == tg.AuthCheckPasswordRequestTypeID,
+		id == tg.AuthLogOutRequestTypeID,
+		id == tg.AuthSignInRequestTypeID,
+		id == tg.AuthSignUpRequestTypeID:
+	default:
+		return
+	}
+	c.requests = append(c.requests, request)
+}
+
+// judge visits every listed request that can change the authorization, and
+// reports whether there may be more than it can visit. keyKind is the kind of
+// the key the frame was encrypted with; AuthKeyUnknown counts every change. A
+// msg_id older than oldest is refused unexecuted, so it changes nothing; oldest
+// is zero when msg_id time is not checked. So does one answered refuses, or one
+// waiting on a request that failed. With signUpClosed the listener refuses every
+// auth.signUp.
+func (c *bodyChanges) judge(authorizationID int64, keyKind AuthKeyKind, signUpClosed bool, oldest time.Time, answered *answeredRequests, visit func(authorizationChange)) bool {
+	unlisted := c.unlisted
+	for _, request := range c.requests {
+		// Dispatch refuses such a message, whatever it holds, without running it.
+		if (!oldest.IsZero() && msgIDTime(request.msgID).Before(oldest)) ||
+			answered.refuses(request.msgID) || answered.failed(request.after) {
+			continue
+		}
+		switch {
+		case request.method == 0:
+			unlisted = true
+		case request.changesAuthorization(authorizationID, keyKind, signUpClosed):
+			visit(authorizationChange{msgID: request.msgID, after: request.after})
+		}
+	}
+	return unlisted
+}
+
+// newest reports whether anything listed can still change the authorization,
+// and the newest msg_id among those changes: 0 when there is none or they cannot
+// all be listed.
+func (c *bodyChanges) newest(authorizationID int64, keyKind AuthKeyKind, signUpClosed bool, oldest time.Time, answered *answeredRequests) (bool, int64) {
+	found, newest := false, int64(0)
+	unlisted := c.judge(authorizationID, keyKind, signUpClosed, oldest, answered,
+		func(change authorizationChange) { found, newest = true, max(newest, change.msgID) })
+	if unlisted {
+		return true, 0
+	}
+	return found, newest
+}
+
+func (r listedRequest) changesAuthorization(authorizationID int64, keyKind AuthKeyKind, signUpClosed bool) bool {
+	// An unbound temporary key can bind and nothing else here. Every other
+	// kind of key is refused a bind.
+	if keyKind == AuthKeyTemporaryUnbound {
+		return r.method == tg.AuthBindTempAuthKeyRequestTypeID
+	}
+	switch r.method {
+	case tg.AuthBindTempAuthKeyRequestTypeID:
+		return keyKind == AuthKeyUnknown
+	case tg.AuthCheckPasswordRequestTypeID,
+		tg.AuthLogOutRequestTypeID,
+		tg.AuthSignInRequestTypeID:
+		return true
+	case tg.AuthSignUpRequestTypeID:
+		return !signUpClosed
+	case tg.AccountResetAuthorizationRequestTypeID:
+		return r.resetHash == nil || *r.resetHash == authorizationID
+	default:
+		return false
+	}
+}
+
+func requestIsSelfRevocation(req *Request) bool {
+	if req == nil {
+		return false
+	}
+	if req.selfRevocation {
+		return true
+	}
+	if req.rpcTypeIDSet {
+		switch req.rpcTypeID {
+		case tg.AuthLogOutRequestTypeID:
+			return true
+		case tg.AccountResetAuthorizationRequestTypeID:
+		default:
+			return false
+		}
+	}
+	body := req.Buf
+	if req.gzipBody != nil {
+		body = req.gzipBody
+	}
+	if body == nil {
+		body = req.BodyBuffer()
+	}
+	if body == nil {
+		return false
+	}
+	b := &bin.Buffer{Buf: body.Buf}
+	id, err := b.PeekID()
+	if err != nil {
+		return false
+	}
+	id, _, _, err = enclosedInvokeMethodID(b, id, true, req.MsgID, nil)
+	if err != nil || (req.rpcTypeIDSet && req.rpcTypeID != id) {
+		return false
+	}
+	switch id {
+	case tg.AuthLogOutRequestTypeID:
+		return true
+	case tg.AccountResetAuthorizationRequestTypeID:
+		var reset tg.AccountResetAuthorizationRequest
+		if err := reset.Decode(b); err != nil {
+			return false
+		}
+		return reset.Hash == AuthKeyIDInt64(req.AuthKeyID)
+	default:
+		return false
+	}
 }
 
 // concurrentRPCMethodID returns a direct method ID through the two stateless
@@ -394,10 +900,11 @@ func (d *Dispatcher) OnMessage(c *Conn, req *Request) error {
 	}
 	req.rpcTypeID = id
 	req.rpcTypeIDSet = true
+	req.selfRevocation = requestIsSelfRevocation(req)
 	if c != nil && needsAck(req.seqNo, id) {
 		// Wrapper and gzip constructors are replaced before dispatch. Refresh
 		// the queued acknowledgement with the leaf RPC used by its handler.
-		c.queueRPCAck(req.MsgID, id)
+		c.queueRPCAck(req, id)
 	}
 
 	d.mux.Lock()
@@ -596,6 +1103,14 @@ func (h *invokeAfterMsgHandler) OnMessage(c *Conn, req *Request) error {
 	return h.onMessage(c, req)
 }
 
+func (h *invokeAfterMsgHandler) AllowsInvokeWithReCaptcha() bool {
+	return h.allowReCaptcha
+}
+
+func (h *invokeAfterMsgHandler) AllowsSignUp() bool {
+	return handlerAllowsSignUp(h.next)
+}
+
 func unpackInvokeWithAfterMsg(next Handler, onRefusal func(*Conn, *Request, uint32, InvokeAfterMsgRefusal, UnimplementedVerdict) error, allowReCaptcha bool) Handler {
 	return &invokeAfterMsgHandler{next: next, onRefusal: onRefusal, allowReCaptcha: allowReCaptcha}
 }
@@ -634,7 +1149,7 @@ func (h *invokeAfterMsgHandler) onMessage(c *Conn, req *Request) error {
 	refuseUnsupported := func(innerID uint32) error {
 		if isInvokeWrapper(innerID) {
 			var err error
-			innerID, err = enclosedInvokeMethodID(req.BodyBuffer(), innerID)
+			innerID, _, _, err = enclosedInvokeMethodID(req.BodyBuffer(), innerID, allowReCaptcha, req.MsgID, nil)
 			if err != nil {
 				return err
 			}
@@ -675,7 +1190,7 @@ func (h *invokeAfterMsgHandler) onMessage(c *Conn, req *Request) error {
 			if isInvokeWrapper(id) {
 				return refuseUnsupported(id)
 			}
-			if wrapper.MsgID <= 0 || wrapper.MsgID >= req.MsgID || c == nil {
+			if !invokeAfterMsgDependencyValid(wrapper.MsgID, req.MsgID) || c == nil {
 				return refuse(id, InvokeAfterMsgWaitTimeout, true)
 			}
 			found, success := c.RPCDependencyOutcome(req.SessionID, wrapper.MsgID, req.MsgID)
@@ -765,14 +1280,21 @@ func (h *invokeAfterMsgHandler) onMessage(c *Conn, req *Request) error {
 // enclosedInvokeMethodID walks supported wrapper bodies without dispatching
 // them, returning the leaf constructor for refusal accounting. In particular,
 // a nested folder mutation must still spend its attempt budget and repair only
-// its requester even though the wrapper form itself is unsupported.
-func enclosedInvokeMethodID(b *bin.Buffer, id uint32) (uint32, error) {
+// its requester even though the wrapper form itself is unsupported. It also
+// returns the msg_id an invokeAfterMsg on the way waits for, or 0.
+func enclosedInvokeMethodID(b *bin.Buffer, id uint32, allowReCaptcha bool, messageID int64, answered *answeredRequests) (uint32, int64, bool, error) {
 	obj := &peekIDObject{}
+	var after int64
+	alwaysRefused := false
 	for isInvokeWrapper(id) {
+		wrapperID := id
+		alwaysRefused = alwaysRefused || invokeWrapperAlwaysRefused(wrapperID)
 		var r bin.Decoder
+		var invokeAfter *tg.InvokeAfterMsgRequest
 		switch id {
 		case tg.InvokeAfterMsgRequestTypeID:
-			r = &tg.InvokeAfterMsgRequest{Query: obj}
+			invokeAfter = &tg.InvokeAfterMsgRequest{Query: obj}
+			r = invokeAfter
 		case tg.InvokeAfterMsgsRequestTypeID:
 			r = &tg.InvokeAfterMsgsRequest{Query: obj}
 		case tg.InvokeWithLayerRequestTypeID:
@@ -794,14 +1316,40 @@ func enclosedInvokeMethodID(b *bin.Buffer, id uint32) (uint32, error) {
 		case tg.InvokeWithMessagesRangeRequestTypeID:
 			r = &tg.InvokeWithMessagesRangeRequest{Query: obj}
 		default:
-			return id, nil
+			return id, after, alwaysRefused, nil
 		}
 		if err := r.Decode(b); err != nil {
-			return 0, err
+			return 0, after, alwaysRefused, err
 		}
 		id = obj.TypeID
+		switch wrapperID {
+		case tg.InvokeAfterMsgRequestTypeID:
+			after = invokeAfter.MsgID
+			alwaysRefused = alwaysRefused || !invokeAfterMsgDependencyValid(invokeAfter.MsgID, messageID) ||
+				answered.failed(invokeAfter.MsgID) || isInvokeWrapper(id)
+		case tg.InvokeWithReCaptchaRequestTypeID:
+			alwaysRefused = alwaysRefused || !allowReCaptcha || (id != tg.AuthSendCodeRequestTypeID && id != tg.AuthCheckPasswordRequestTypeID && id != tg.AuthSignUpRequestTypeID)
+		}
 	}
-	return id, nil
+	return id, after, alwaysRefused, nil
+}
+
+func invokeAfterMsgDependencyValid(dependencyID, messageID int64) bool {
+	return dependencyID > 0 && dependencyID < messageID
+}
+
+func invokeWrapperAlwaysRefused(id uint32) bool {
+	switch id {
+	case tg.InvokeAfterMsgsRequestTypeID,
+		tg.InvokeWithTakeoutRequestTypeID,
+		tg.InvokeWithGooglePlayIntegrityRequestTypeID,
+		tg.InvokeWithBusinessConnectionRequestTypeID,
+		tg.InvokeWithApnsSecretRequestTypeID,
+		tg.InvokeWithMessagesRangeRequestTypeID:
+		return true
+	default:
+		return false
+	}
 }
 
 func isInvokeWrapper(id uint32) bool {
