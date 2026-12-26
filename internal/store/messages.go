@@ -120,7 +120,10 @@ func messageFromRow(r db.Message) Message {
 		Action:            ChatAction(r.ActionType),
 		ActionUserID:      r.ActionUserID,
 		ReplyToTrusted:    r.ReplyToTrusted,
-		Quote:             quoteFromRow(r.QuoteText, r.QuoteEntities, r.QuoteOffset),
+	}
+	// A deleted row keeps its quote, but a repeated send still answers with it.
+	if !r.Deleted {
+		m.Quote = quoteFromRow(r.QuoteText, r.QuoteEntities, r.QuoteOffset)
 	}
 	if r.EditDate.Valid {
 		t := r.EditDate.Time

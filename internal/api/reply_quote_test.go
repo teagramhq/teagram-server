@@ -181,6 +181,12 @@ func (q *quoteRoom) mustSend(sender store.User, text string, replyTo *tg.InputRe
 
 func (q *quoteRoom) sendPhoto(sender store.User, caption string, replyTo *tg.InputReplyToMessage) (bin.Encoder, error) {
 	q.t.Helper()
+	return api.SendMediaForTest(q.s, sender.ID, q.blobs, api.TestMaxUserStorageBytes, q.photoRequest(sender, caption, replyTo))
+}
+
+// photoRequest uploads a photo and builds the send that carries it.
+func (q *quoteRoom) photoRequest(sender store.User, caption string, replyTo *tg.InputReplyToMessage) *tg.MessagesSendMediaRequest {
+	q.t.Helper()
 	fileID := q.id()
 	body := jpegPhotoPayload(q.t, 64, 48)
 	saveParts(q.t, q.s, sender.ID, fileID, body)
@@ -191,7 +197,7 @@ func (q *quoteRoom) sendPhoto(sender store.User, caption string, replyTo *tg.Inp
 	if replyTo != nil {
 		req.SetReplyTo(replyTo)
 	}
-	return api.SendMediaForTest(q.s, sender.ID, q.blobs, api.TestMaxUserStorageBytes, req)
+	return req
 }
 
 // albumRequest uploads two photos and builds the album that carries them, with
@@ -235,6 +241,10 @@ func (q *quoteRoom) sendAlbum(sender store.User, caption string, replyTo *tg.Inp
 
 // sendPoll sends a poll whose description is the given text.
 func (q *quoteRoom) sendPoll(sender store.User, description string, replyTo *tg.InputReplyToMessage, entities ...tg.MessageEntityClass) (bin.Encoder, error) {
+	return api.SendMediaForTest(q.s, sender.ID, q.blobs, api.TestMaxUserStorageBytes, q.pollRequest(sender, description, replyTo, entities...))
+}
+
+func (q *quoteRoom) pollRequest(sender store.User, description string, replyTo *tg.InputReplyToMessage, entities ...tg.MessageEntityClass) *tg.MessagesSendMediaRequest {
 	req := &tg.MessagesSendMediaRequest{
 		Peer: q.peer(sender), Media: fixedPollMedia("Which option?", "one", "two"),
 		Message: description, RandomID: q.id(), Entities: entities,
@@ -242,7 +252,7 @@ func (q *quoteRoom) sendPoll(sender store.User, description string, replyTo *tg.
 	if replyTo != nil {
 		req.SetReplyTo(replyTo)
 	}
-	return api.SendMediaForTest(q.s, sender.ID, q.blobs, api.TestMaxUserStorageBytes, req)
+	return req
 }
 
 // pts is the point a later difference call reads from.
@@ -786,6 +796,69 @@ func TestReplyQuoteLivesWithTheReply(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestReplyQuoteNotServedByResendAfterDelete(t *testing.T) {
+	t.Parallel()
+	for _, kind := range quoteKinds {
+		for _, form := range []string{"text", "photo", "album", "poll"} {
+			t.Run(kind+" "+form, func(t *testing.T) {
+				t.Parallel()
+				q := newQuoteRoom(t, kind)
+				q.mustSend(q.author, quoteOriginal, nil)
+				replyTo := quoteOf(q.find(q.replier, quoteOriginal).ID, quotedPart)
+
+				// resend repeats one request, random_id included.
+				var resend func() (bin.Encoder, error)
+				switch form {
+				case "text":
+					req := &tg.MessagesSendMessageRequest{Peer: q.peer(q.replier), Message: "answering", RandomID: q.id()}
+					req.SetReplyTo(replyTo)
+					resend = func() (bin.Encoder, error) { return api.SendMessageForTest(q.s, q.replier.ID, req) }
+				case "album":
+					req := q.albumRequest(q.replier, "answering", replyTo)
+					resend = func() (bin.Encoder, error) {
+						return api.SendMultiMediaForTestWithDemoGeneralChat(q.s, q.replier.ID, req)
+					}
+				default:
+					var req *tg.MessagesSendMediaRequest
+					if form == "photo" {
+						req = q.photoRequest(q.replier, "answering", replyTo)
+					} else {
+						req = q.pollRequest(q.replier, "answering", replyTo)
+					}
+					resend = func() (bin.Encoder, error) {
+						return api.SendMediaForTest(q.s, q.replier.ID, q.blobs, api.TestMaxUserStorageBytes, req)
+					}
+				}
+				enc, err := resend()
+				if err != nil {
+					t.Fatalf("send reply: %v", err)
+				}
+				for _, sent := range sentMessages(t, enc) {
+					q.deleteMessage(q.replier, sent.ID)
+				}
+
+				// Only a text message of a private chat or group is still answered
+				// with once deleted; the other resends are refused.
+				enc, err = resend()
+				if form != "text" || kind == "channel" {
+					if err == nil {
+						t.Fatalf("resend after delete answered: %+v", enc)
+					}
+					return
+				}
+				if err != nil {
+					t.Fatalf("resend after delete: %v", err)
+				}
+				stored := sentMessages(t, enc)
+				if len(stored) != 1 {
+					t.Fatalf("resend returned %d messages, want 1", len(stored))
+				}
+				assertNoQuote(t, stored[0], "resend after delete")
+			})
+		}
 	}
 }
 
