@@ -718,7 +718,9 @@ func TestEditChannelPostReachesPublicReader(t *testing.T) {
 	if err != nil {
 		t.Fatalf("channel state: %v", err)
 	}
-	if _, err = f.s.EditChannelMessage(ctx, f.channel.ID, f.creator.ID, int64(localID), "Hello", nil, 1024); err != nil {
+	req := &tg.MessagesEditMessageRequest{Peer: api.InputPeerChannel(f.creator.ID, f.channel.ID), ID: localID}
+	req.SetMessage("Hello")
+	if _, err = api.EditMessageForTest(f.s, f.creator.ID, req); err != nil {
 		t.Fatalf("edit: %v", err)
 	}
 	enc, err := api.GetChannelDifferenceForTest(f.s, f.reader.ID, &tg.UpdatesGetChannelDifferenceRequest{
