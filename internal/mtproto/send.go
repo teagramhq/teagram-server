@@ -300,6 +300,7 @@ type Conn struct {
 	otherAuthorizationLog logSampler
 	otherUserResultLog    logSampler
 	forgottenRequestLog   logSampler
+	duplicateRequestLog   logSampler
 }
 
 func (c *Conn) setDeclaredLayer(layer int) {

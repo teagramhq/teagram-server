@@ -1452,6 +1452,20 @@ func isDisconnect(err error) bool {
 	return false
 }
 
+// frameMsgID is the msg_id of a frame refused before dispatch, for its log line.
+// A frame that does not verify under key reports 0.
+func (s *Server) frameMsgID(key crypto.AuthKey, frame []byte) int64 {
+	encrypted := &crypto.EncryptedMessage{}
+	if err := encrypted.DecodeWithoutCopy(&bin.Buffer{Buf: frame}); err != nil {
+		return 0
+	}
+	msg, err := s.cipher.Decrypt(key, encrypted)
+	if err != nil {
+		return 0
+	}
+	return msg.MessageID
+}
+
 // serveConn reads frames from conn: zero auth key ID starts key exchange, a
 // known ID drives the RPC path, and an unknown non-zero ID gets an
 // AuthKeyNotFound protocol error.
@@ -1950,7 +1964,8 @@ func (s *Server) serveConnModeWithDiagnostics(readCtx, requestCtx context.Contex
 			return errors.Join(errAuthKeyLookupFailure, errors.Join(errors.New("get auth key"), err))
 		}
 		if receipt != nil && (!ok || !receipt.matches(resolved) || receipt != conn.ackBinding.Load()) {
-			attrs := connectionIDLogAttrs(closeDiagnostics)
+			attrs := append(connectionIDLogAttrs(closeDiagnostics),
+				"msg_id", frameAckAdmission.messageID, "user_id", receipt.userID)
 			s.log.Info("skipped dispatch because authorization changed after acknowledgement", attrs...)
 			// Leave misses to the normal -404 path below so an unbound
 			// client can renew its expired temporary key on this socket.
@@ -2015,7 +2030,8 @@ func (s *Server) serveConnModeWithDiagnostics(readCtx, requestCtx context.Contex
 		frameReceivedBeforeAnswer := conn.frameReceivedAt.UnixNano() < boundary
 		if frameReceivedBeforeAnswer && registeredUser != 0 && resolved.userID == 0 &&
 			conn.CipherAuthKeyID() == AuthKeyIDInt64(authKeyID) {
-			attrs := connectionIDLogAttrs(closeDiagnostics)
+			attrs := append(connectionIDLogAttrs(closeDiagnostics),
+				"msg_id", s.frameMsgID(resolved.key, b.Buf), "user_id", registeredUser)
 			s.log.Info("connection closed before dispatch because queued frame lost its user", attrs...)
 			return nil
 		}
@@ -2084,7 +2100,9 @@ func (s *Server) serveConnModeWithDiagnostics(readCtx, requestCtx context.Contex
 			}
 			return nil
 		}
-		if err := s.rpcHandle(requestCtx, conn, b, userID, provisional, clientAddr, slot, frameAckAdmission, handler, func() error {
+		var verifiedMsgID int64 // set once the frame's MAC has verified
+		if err := s.rpcHandle(requestCtx, conn, b, userID, provisional, clientAddr, slot, frameAckAdmission, handler, func(msgID int64) error {
+			verifiedMsgID = msgID
 			if userID != 0 {
 				closeDiagnostics.markAuthorized()
 			}
@@ -2127,19 +2145,20 @@ func (s *Server) serveConnModeWithDiagnostics(readCtx, requestCtx context.Contex
 				// The pending-login cap was logged when it refused the lease.
 				return nil
 			}
+			refusalAttrs := func() []any {
+				return append(connectionIDLogAttrs(closeDiagnostics),
+					"msg_id", verifiedMsgID, "user_id", userID, "auth_key_id", hex.EncodeToString(authKeyID[:]))
+			}
 			if errors.Is(err, errRegistrationRevoked) {
-				attrs := connectionIDLogAttrs(closeDiagnostics)
-				s.log.Info("connection closed before request: key revoked before registration", attrs...)
+				s.log.Info("connection closed before request: key revoked before registration", refusalAttrs()...)
 				return nil
 			}
 			if errors.Is(err, errBindingMoved) {
-				attrs := connectionIDLogAttrs(closeDiagnostics)
-				s.log.Info("connection closed before request: auth key binding moved", attrs...)
+				s.log.Info("connection closed before request: auth key binding moved", refusalAttrs()...)
 				return nil
 			}
 			if errors.Is(err, errRegistrationCap) {
-				attrs := append(connectionIDLogAttrs(closeDiagnostics), "user_id", userID)
-				s.log.Info("connection closed before request at user cap", attrs...)
+				s.log.Info("connection closed before request at user cap", refusalAttrs()...)
 				return nil
 			}
 			return errors.Join(errRequestHandlingFailure, err)

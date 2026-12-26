@@ -45,6 +45,7 @@ const (
 	otherAuthorizationMessage = "skipped request that already ran under another authorization"
 	otherUserResultMessage    = "skipped resend of a result produced for another user"
 	forgottenRequestMessage   = "skipped request too old to tell whether it ran under another authorization"
+	duplicateRequestMessage   = "skipped duplicate request with no result to send again"
 )
 
 // badMsgIDTooLow is the bad_msg_notification code for an old msg_id or an
@@ -523,6 +524,9 @@ func (c *Conn) flushDroppedRequestLogs() {
 	if suppressed, ok := c.forgottenRequestLog.flush(now); ok {
 		c.log.Warn(forgottenRequestMessage, "suppressed", suppressed)
 	}
+	if suppressed, ok := c.duplicateRequestLog.flush(now); ok {
+		c.log.Info(duplicateRequestMessage, "suppressed", suppressed)
+	}
 }
 
 // admitContentRPC reports whether req, a content request, should be executed.
@@ -562,6 +566,7 @@ func (c *Conn) admitContentRPC(req *Request) (bool, error) {
 		return sameOwner, nil
 	case rpcReplayDrop:
 		c.writeMu.Unlock()
+		c.logDroppedRequest(&c.duplicateRequestLog, slog.LevelInfo, duplicateRequestMessage, req)
 		return false, nil
 	case rpcReplayAnswer:
 		if !result.answers(req.UserID) {
@@ -579,6 +584,7 @@ func (c *Conn) admitContentRPC(req *Request) (bool, error) {
 		if layercompat.NeedsLegacyConstructors(layer, known) != result.legacyLayer {
 			if result.message == nil {
 				c.writeMu.Unlock()
+				c.logDroppedRequest(&c.duplicateRequestLog, slog.LevelInfo, duplicateRequestMessage, req)
 				return false, nil
 			}
 			wire, sendErr = encodeReplayResult(req.MsgID, result.message, layer, known)

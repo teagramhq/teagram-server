@@ -1067,8 +1067,12 @@ func TestQueuedFrameReceiptAndDispatch(t *testing.T) {
 				if err != nil || !slices.Equal(handled, []int64{slowID}) {
 					t.Errorf("handled %v, serve = %v, want only first request and clean close", handled, err)
 				}
+				lost := map[string]any{"msg_id": int64(queuedID), "user_id": tt.user}
 				if wantReceipt {
 					requireQueuedFrameLog(t, sink, diagnostics, "after acknowledgement")
+					requireLogAttrs(t, sink, "after acknowledgement", lost)
+				} else if tt.change == logout || tt.change == unbind {
+					requireLogAttrs(t, sink, "queued frame lost its user", lost)
 				}
 				for _, body := range frames.sentBodies(t, key) {
 					var result proto.Result

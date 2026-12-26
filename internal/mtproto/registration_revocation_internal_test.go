@@ -2,8 +2,10 @@ package mtproto
 
 import (
 	"context"
+	"encoding/hex"
 	"errors"
 	"io"
+	"log/slog"
 	"net/netip"
 	"sync/atomic"
 	"testing"
@@ -47,7 +49,8 @@ func TestSocketRevokedBeforeRegistrationIsNotRegistered(t *testing.T) {
 			handled.Add(1)
 			return c.SendResult(req, &tg.BoolTrue{})
 		})))
-		server := New(exchange.PrivateKey{}, 2, store, handler, nil)
+		sink := &serverErrorLogSink{}
+		server := New(exchange.PrivateKey{}, 2, store, handler, slog.New(sink))
 		server.clock = &advancingAuthorizationClock{nanos: atomic.Int64{}}
 		recorder := &statusRecorder{}
 		server.OnStatusChange(recorder.record)
@@ -61,6 +64,9 @@ func TestSocketRevokedBeforeRegistrationIsNotRegistered(t *testing.T) {
 		if err != nil {
 			t.Fatalf("serveConn error = %v, want clean refusal", err)
 		}
+		requireLogAttrs(t, sink, "key revoked before registration", map[string]any{
+			"msg_id": int64(1 << 32), "user_id": int64(7), "auth_key_id": hex.EncodeToString(key.ID[:]),
+		})
 		if conn.i != 1 {
 			t.Errorf("socket read %d frames, want only the refused first frame", conn.i)
 		}

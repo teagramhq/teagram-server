@@ -4,9 +4,11 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/netip"
 	"runtime"
 	"slices"
@@ -998,7 +1000,7 @@ func testReplacedSessionCreatedBarrier(t *testing.T, refusal error) {
 			handled.Store(true)
 			return nil
 		}),
-		func() error {
+		func(int64) error {
 			original = conn.sessionCreated.Load()
 			conn.sessionCreated.Store(replacement)
 			return refusal
@@ -1090,10 +1092,11 @@ func TestSocketAtUserCapIsRefusedBeforeRequestDispatch(t *testing.T) {
 		}
 		close(store.releaseRead)
 		var handled atomic.Int32
+		sink := &serverErrorLogSink{}
 		server := New(exchange.PrivateKey{}, 2, store, wrap(UnpackInvoke(HandlerFunc(func(c *Conn, req *Request) error {
 			handled.Add(1)
 			return c.SendResult(req, &tg.BoolTrue{})
-		}))), nil)
+		}))), slog.New(sink))
 		if err := server.Registry().setMaxUserConns(1); err != nil {
 			t.Fatalf("set user connection cap: %v", err)
 		}
@@ -1109,6 +1112,9 @@ func TestSocketAtUserCapIsRefusedBeforeRequestDispatch(t *testing.T) {
 		if err := server.serveConn(context.Background(), conn, netip.MustParseAddr("203.0.113.7"), nil); err != nil {
 			t.Fatalf("serveConn = %v, want clean refusal", err)
 		}
+		requireLogAttrs(t, sink, "at user cap", map[string]any{
+			"msg_id": int64(1 << 32), "user_id": int64(7), "auth_key_id": hex.EncodeToString(key.ID[:]),
+		})
 		if conn.i != 1 {
 			t.Errorf("socket read %d frames, want only the refused frame", conn.i)
 		}
@@ -1131,6 +1137,47 @@ func TestSocketAtUserCapIsRefusedBeforeRequestDispatch(t *testing.T) {
 			t.Errorf("presence changes after refusal = %v, want none", got)
 		}
 	})
+}
+
+// A sign-in frame has no user to register under until its handler has run, so
+// the socket is registered ahead of the frame that follows it.
+func TestSignInFrameStaysUnregisteredInItsHandler(t *testing.T) {
+	t.Parallel()
+	const signInID, nextID = 1 << 32, 2 << 32
+	key := authorizationRebindTestKey()
+	store := &logoutReadAheadAckStore{key: key}
+	var handled []int64
+	var server *Server
+	server = New(exchange.PrivateKey{}, 2, store, UnpackInvoke(HandlerFunc(func(c *Conn, req *Request) error {
+		handled = append(handled, req.MsgID)
+		registered := len(server.Registry().Conns(7))
+		switch req.MsgID {
+		case signInID:
+			if watches := registrationWatchCount(server); registered != 0 || watches != 0 {
+				t.Errorf("in the sign-in handler: %d registered sockets and %d registration watches, want none", registered, watches)
+			}
+			store.user.Store(7)
+		case nextID:
+			if registered != 1 {
+				t.Errorf("registered sockets for the next request = %d, want 1", registered)
+			}
+		}
+		return c.SendResult(req, &tg.BoolTrue{})
+	})), nil)
+
+	signIn := &tg.AuthSignInRequest{PhoneNumber: "15550000000", PhoneCodeHash: "hash"}
+	signIn.SetPhoneCode("12345")
+	conn := &authorizationFrameConn{frames: [][]byte{
+		authorizationFrame(t, key, 42, signInID, signIn),
+		authorizationFrame(t, key, 42, nextID, &tg.HelpGetConfigRequest{}),
+	}}
+	err := server.serveConn(context.Background(), conn, netip.MustParseAddr("203.0.113.7"), nil)
+	if err != nil && !errors.Is(err, io.EOF) {
+		t.Fatalf("serveConn = %v", err)
+	}
+	if !slices.Equal(handled, []int64{signInID, nextID}) {
+		t.Errorf("handled = %v, want the sign-in and then the next request", handled)
+	}
 }
 
 func TestPushFromSameUserSnapshotReturnsWhenKeyRevalidationIsRefused(t *testing.T) {

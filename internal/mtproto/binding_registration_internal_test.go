@@ -2,8 +2,10 @@ package mtproto
 
 import (
 	"context"
+	"encoding/hex"
 	"errors"
 	"io"
+	"log/slog"
 	"net/netip"
 	"sync/atomic"
 	"testing"
@@ -37,20 +39,55 @@ func (s *movedBeforeRegistrationKeyStore) Get(context.Context, [8]byte, time.Dur
 
 func (s *movedBeforeRegistrationKeyStore) Touch(context.Context, [8]byte) error { return nil }
 
+// reboundBeforeRegistrationKeyStore keeps its temporary key on user 7 and moves
+// it to another authorization key after the frame's lookup.
+type reboundBeforeRegistrationKeyStore struct {
+	movedBeforeRegistrationKeyStore
+}
+
+func (s *reboundBeforeRegistrationKeyStore) Resolve(context.Context, [8]byte, time.Duration) (AuthKeyResolution, bool, error) {
+	s.lookups++
+	authorizationKeyID := int64(100)
+	if s.lookups > 1 {
+		authorizationKeyID = 101
+	}
+	return NewTemporaryAuthKeyResolution(s.key, authorizationKeyID, 7, false, PendingLogin{}, time.Now().Add(time.Hour)), true, nil
+}
+
 // TestSocketBindingMovedBeforeDispatchIsRefused covers a binding that moves
 // after the frame lookup. The frame must not run under the stale user.
 func TestSocketBindingMovedBeforeDispatchIsRefused(t *testing.T) {
 	t.Parallel()
+	for name, newStore := range map[string]func(crypto.AuthKey) (AuthKeyStore, *int){
+		"another user": func(key crypto.AuthKey) (AuthKeyStore, *int) {
+			store := &movedBeforeRegistrationKeyStore{key: key}
+			return store, &store.lookups
+		},
+		"another authorization key of the same user": func(key crypto.AuthKey) (AuthKeyStore, *int) {
+			store := &reboundBeforeRegistrationKeyStore{movedBeforeRegistrationKeyStore{key: key}}
+			return store, &store.lookups
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			testBindingMovedBeforeDispatch(t, newStore)
+		})
+	}
+}
+
+func testBindingMovedBeforeDispatch(t *testing.T, newStore func(crypto.AuthKey) (AuthKeyStore, *int)) {
+	t.Helper()
 	onBothDispatchPaths(t, func(t *testing.T, request bin.Encoder, wrap func(Handler) Handler) {
 		t.Helper()
 		key := authorizationRebindTestKey()
-		store := &movedBeforeRegistrationKeyStore{key: key}
+		store, lookups := newStore(key)
 		var handled atomic.Int32
 		handler := wrap(UnpackInvoke(HandlerFunc(func(c *Conn, req *Request) error {
 			handled.Add(1)
 			return c.SendResult(req, &tg.BoolTrue{})
 		})))
-		server := New(exchange.PrivateKey{}, 2, store, handler, nil)
+		sink := &serverErrorLogSink{}
+		server := New(exchange.PrivateKey{}, 2, store, handler, slog.New(sink))
 		server.clock = &advancingAuthorizationClock{nanos: atomic.Int64{}}
 		recorder := &statusRecorder{}
 		server.OnStatusChange(recorder.record)
@@ -64,9 +101,12 @@ func TestSocketBindingMovedBeforeDispatchIsRefused(t *testing.T) {
 		if err != nil {
 			t.Fatalf("serveConn error = %v, want clean refusal", err)
 		}
-		if store.lookups != 2 {
-			t.Errorf("key reads = %d, want the frame lookup and registration re-read", store.lookups)
+		if *lookups != 2 {
+			t.Errorf("key reads = %d, want the frame lookup and registration re-read", *lookups)
 		}
+		requireLogAttrs(t, sink, "auth key binding moved", map[string]any{
+			"msg_id": int64(1 << 32), "user_id": int64(7), "auth_key_id": hex.EncodeToString(key.ID[:]),
+		})
 		if conn.i != 1 {
 			t.Errorf("socket read %d frames, want only the refused first frame", conn.i)
 		}

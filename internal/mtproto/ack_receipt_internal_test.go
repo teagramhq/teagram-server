@@ -802,6 +802,36 @@ func TestConnectionDropReportsSuppressedRequestLogs(t *testing.T) {
 	requireSuppressedCounts(t, sink, "resend of a result produced for another user", 0, 2)
 }
 
+// A duplicate of a request that has no result to send again gets no answer, so
+// the log is what tells a stalled client's request from a lost one.
+func TestDroppedDuplicateRequestsAreLogged(t *testing.T) {
+	t.Parallel()
+	const firstID, repeatedID = droppedMsgID, droppedMsgID + 4
+	key := ackTestKey()
+	store := &logoutReadAheadAckStore{key: key}
+	store.user.Store(droppedSecondUser)
+	repeated := ackTestFrame(t, key, repeatedID, &tg.HelpGetConfigRequest{})
+	frames := [][]byte{ackTestFrame(t, key, firstID, &tg.HelpGetConfigRequest{}), repeated, repeated, repeated}
+	// The first request leaves the msg_id the later frames repeat as running.
+	handler := HandlerFunc(func(c *Conn, req *Request) error {
+		c.writeMu.Lock()
+		defer c.writeMu.Unlock()
+		c.rpcReplay.begin(requestCipherKeyID(req), req.SessionID, repeatedID, false)
+		return nil
+	})
+	sink := &serverErrorLogSink{}
+	server := New(exchange.PrivateKey{}, 2, store, handler, slog.New(sink))
+
+	err := server.serveConn(t.Context(), newRegistrationTestFrameConn(frames...), netip.MustParseAddr("203.0.113.7"), nil)
+	if err != nil && !isDisconnect(err) {
+		t.Fatal(err)
+	}
+	requireSuppressedCounts(t, sink, "skipped duplicate request", 0, 2)
+	requireLogAttrs(t, sink, "skipped duplicate request", map[string]any{
+		"msg_id": repeatedID, "user_id": droppedSecondUser,
+	})
+}
+
 // A worker can refuse a queued request after the serve loop has already ended.
 func TestConnectionDropReportsRequestRefusedByRunningWorker(t *testing.T) {
 	t.Parallel()

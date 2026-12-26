@@ -294,7 +294,7 @@ func (s *Server) admitRPC(ctx context.Context) (*rpcAdmission, bool) {
 // handler side effect. The serving loop uses it to reserve the unbound-key hold
 // before auth.signIn can mark the connection pending, and to admit a signed-in
 // socket before its request is executed or answered.
-func (s *Server) rpcHandle(ctx context.Context, c *Conn, b *bin.Buffer, userID int64, provisional bool, clientAddr netip.Addr, slot *preAuthSlot, ackAdmission *readAheadAckAdmission, handler Handler, beforeDispatch func() error) error {
+func (s *Server) rpcHandle(ctx context.Context, c *Conn, b *bin.Buffer, userID int64, provisional bool, clientAddr netip.Addr, slot *preAuthSlot, ackAdmission *readAheadAckAdmission, handler Handler, beforeDispatch func(msgID int64) error) error {
 	m := &crypto.EncryptedMessage{}
 	if err := m.DecodeWithoutCopy(b); err != nil {
 		return markRequestFailureCause(requestFailureDecode, fmt.Errorf("decode encrypted message: %w", err))
@@ -329,7 +329,7 @@ func (s *Server) rpcHandle(ctx context.Context, c *Conn, b *bin.Buffer, userID i
 		c.authenticatedReadDeadline = time.Now().Add(s.authenticatedReadTimeout)
 	}
 	if beforeDispatch != nil {
-		if err := beforeDispatch(); err != nil {
+		if err := beforeDispatch(msg.MessageID); err != nil {
 			if completeErr := c.completeSessionCreated(sessionCreatedBarrier, err); completeErr != nil {
 				// A refusal closes without a failure log, so report this here.
 				c.log.Error("complete session-created barrier after refusal", "err", completeErr)
