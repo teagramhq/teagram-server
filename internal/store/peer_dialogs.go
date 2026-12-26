@@ -504,5 +504,8 @@ func channelMessageFromPeerDialogRow(row db.PeerChannelDialogsForOwnerRow) Chann
 		ActionType:        row.TopActionType,
 		TtlPeriod:         row.TopTtlPeriod,
 		PostAuthor:        row.TopPostAuthor,
+		QuoteText:         row.TopQuoteText,
+		QuoteEntities:     row.TopQuoteEntities,
+		QuoteOffset:       row.TopQuoteOffset,
 	})
 }

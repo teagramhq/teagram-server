@@ -8,7 +8,6 @@ import (
 	"slices"
 	"sort"
 	"time"
-	"unicode/utf8"
 
 	"github.com/gotd/td/bin"
 	"github.com/gotd/td/tg"
@@ -17,23 +16,6 @@ import (
 	"github.com/teagramhq/teagram-server/internal/peerhash"
 	"github.com/teagramhq/teagram-server/internal/store"
 )
-
-// replySnippet returns a short preview of the quoted message text, truncated
-// to Telegram snippet width. Uses word boundaries where possible.
-func replySnippet(s string) string {
-	if len(s) <= 25 {
-		return s
-	}
-	trunc := s[:25]
-	if r, size := utf8.DecodeLastRuneInString(trunc); r == utf8.RuneError && size == 1 {
-		// single byte of a multi-byte rune—drop it
-		trunc = trunc[:len(trunc)-1]
-	} else if r == utf8.RuneError {
-		// multi-byte rune started inside trunc; remove it entirely
-		trunc = trunc[:len(trunc)-size]
-	}
-	return trunc
-}
 
 // messageMedia keeps each message reference namespace separate. FileID names a
 // stored file, while StickerDocumentID names a user-set or catalogue sticker;
@@ -54,11 +36,11 @@ type messageMedia struct {
 // rather than fetching it. media carries separate file and sticker maps so
 // overlapping ids cannot change which reference a row renders.
 // reactions, when non-nil, populates the message's Reactions field.
-func messageToTL(m store.Message, createUsers []int64, media *messageMedia, replyTexts map[int32]string, reactions []store.Reaction, dcIDs ...int) tg.MessageClass {
-	return messageToTLWithStickerCatalog(m, createUsers, media, replyTexts, reactions, nil, dcIDs...)
+func messageToTL(m store.Message, createUsers []int64, media *messageMedia, reactions []store.Reaction, dcIDs ...int) tg.MessageClass {
+	return messageToTLWithStickerCatalog(m, createUsers, media, reactions, nil, dcIDs...)
 }
 
-func messageToTLWithStickerCatalog(m store.Message, createUsers []int64, media *messageMedia, replyTexts map[int32]string, reactions []store.Reaction, stickerSets *stickerSetCatalog, dcIDs ...int) tg.MessageClass {
+func messageToTLWithStickerCatalog(m store.Message, createUsers []int64, media *messageMedia, reactions []store.Reaction, stickerSets *stickerSetCatalog, dcIDs ...int) tg.MessageClass {
 	var files map[int64]tg.MessageMediaClass
 	var userStickers map[int64]tg.MessageMediaClass
 	if media != nil {
@@ -101,9 +83,7 @@ func messageToTLWithStickerCatalog(m store.Message, createUsers []int64, media *
 		hdr := new(tg.MessageReplyHeader)
 		hdr.SetReplyToMsgID(int(m.ReplyToMsgID))
 		hdr.SetReplyToPeerID(peerToTL(m.PeerType, m.PeerID))
-		if txt := replyTexts[m.ReplyToMsgID]; txt != "" {
-			hdr.SetQuoteText(replySnippet(txt))
-		}
+		setReplyQuote(hdr, m.Quote)
 		msg.SetReplyTo(hdr)
 	}
 	// SetMedia rather than a plain assignment: Media is a conditional field and
@@ -145,8 +125,22 @@ func messageToTLWithStickerCatalog(m store.Message, createUsers []int64, media *
 	return msg
 }
 
-func (h *handlers) messageToTL(m store.Message, createUsers []int64, media *messageMedia, replyTexts map[int32]string, reactions []store.Reaction, dcIDs ...int) tg.MessageClass {
-	return messageToTLWithStickerCatalog(m, createUsers, media, replyTexts, reactions, h.stickerSets, dcIDs...)
+func (h *handlers) messageToTL(m store.Message, createUsers []int64, media *messageMedia, reactions []store.Reaction, dcIDs ...int) tg.MessageClass {
+	return messageToTLWithStickerCatalog(m, createUsers, media, reactions, h.stickerSets, dcIDs...)
+}
+
+// setReplyQuote serves the stored quote and nothing else: the reply header never
+// carries the target's current text.
+func setReplyQuote(hdr *tg.MessageReplyHeader, quote store.Quote) {
+	if quote.Text == "" {
+		return
+	}
+	hdr.SetQuote(true)
+	hdr.SetQuoteText(quote.Text)
+	if entities := decodeMessageEntities(store.DecodeMessageEntities([]byte(quote.Entities))); len(entities) > 0 {
+		hdr.SetQuoteEntities(entities)
+	}
+	hdr.SetQuoteOffset(quote.Offset)
 }
 
 // reactionsToTL is the single wire projection of stored reactions, shared by
@@ -296,6 +290,7 @@ func channelMessageToTLWithStickerCatalog(m store.ChannelMessage, viewerID int64
 		hdr := new(tg.MessageReplyHeader)
 		hdr.SetReplyToMsgID(int(m.ReplyToMsgID))
 		hdr.SetReplyToPeerID(&tg.PeerChannel{ChannelID: m.ChannelID})
+		setReplyQuote(hdr, m.Quote)
 		msg.SetReplyTo(hdr)
 	}
 	// SetMedia rather than a plain assignment: Media is a conditional field and
@@ -960,9 +955,9 @@ func (h *handlers) eventToUpdate(ctx context.Context, userID int64, ev store.Eve
 				return nil, nil, nil, nil, err
 			}
 		}
-		tlMsg := h.messageToTL(m, createUsers, files, nil, nil, h.dcID)
+		tlMsg := h.messageToTL(m, createUsers, files, nil, h.dcID)
 		if poll, ok := pollViews[m.LocalID]; ok {
-			pollMessage, pollErr := messageToTLWithPoll(m, createUsers, files, nil, nil, poll)
+			pollMessage, pollErr := messageToTLWithPoll(m, createUsers, files, nil, poll)
 			if pollErr != nil {
 				return nil, nil, nil, nil, pollErr
 			}

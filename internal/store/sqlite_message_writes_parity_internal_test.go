@@ -1287,9 +1287,9 @@ func TestAlbumRowsWriteInterleavedOwnerCopiesMatchPostgres(t *testing.T) {
 			senderLocal := int64(101 + i)
 			recipientLocal := int64(201 + i)
 			rows.add(sender.ID, senderLocal, recipient.ID, int64(3101+i), recipientLocal,
-				0, files[i], int64(11+i), texts[i], entities[i], true)
+				0, files[i], int64(11+i), texts[i], entities[i], true, 0, Quote{})
 			rows.add(recipient.ID, recipientLocal, sender.ID, 0, senderLocal,
-				0, files[i], int64(21+i), texts[i], entities[i], false)
+				0, files[i], int64(21+i), texts[i], entities[i], false, 0, Quote{})
 		}
 		return albumFixture{sender: sender, recipient: recipient, files: files, texts: texts, entities: entities, rows: rows}
 	}

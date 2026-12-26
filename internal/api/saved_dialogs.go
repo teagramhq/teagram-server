@@ -53,14 +53,14 @@ func (h *handlers) handleGetSavedDialogs(r *mtproto.Request) (bin.Encoder, error
 		message := history[0]
 		topMessage = int(message.LocalID)
 		if poll, ok := pollViews[message.LocalID]; ok {
-			tlMessage, renderErr := messageToTLWithPoll(message, nil, files, nil, nil, poll)
+			tlMessage, renderErr := messageToTLWithPoll(message, nil, files, nil, poll)
 			if renderErr != nil {
 				h.log.Error("render saved dialog poll", "user_id", r.UserID, "local_id", message.LocalID, "err", renderErr)
 				return nil, errInternal
 			}
 			tlMessages = append(tlMessages, tlMessage)
 		} else {
-			tlMessages = append(tlMessages, h.messageToTL(message, nil, files, nil, nil, h.dcID))
+			tlMessages = append(tlMessages, h.messageToTL(message, nil, files, nil, h.dcID))
 		}
 	}
 

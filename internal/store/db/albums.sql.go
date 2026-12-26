@@ -135,7 +135,7 @@ func (q *Queries) BumpStateBy(ctx context.Context, arg BumpStateByParams) (BumpS
 const channelMessagesByRandomIDs = `-- name: ChannelMessagesByRandomIDs :many
 SELECT channel_id, local_id, from_id, date, message, edit_date, deleted,
        random_id, grouped_id, file_id, sticker_document_id, reply_to_msg_id,
-       action_type, ttl_period, post_author, entities
+       action_type, ttl_period, post_author, entities, quote_text, quote_entities, quote_offset
 FROM channel_messages
 WHERE channel_id = $1::bigint
   AND random_id = ANY($2::bigint[])
@@ -166,6 +166,9 @@ type ChannelMessagesByRandomIDsRow struct {
 	TtlPeriod         int32
 	PostAuthor        *string
 	Entities          []byte
+	QuoteText         *string
+	QuoteEntities     []byte
+	QuoteOffset       *int32
 }
 
 // ChannelMessagesByRandomIDs returns the posts carrying any of the presented
@@ -196,6 +199,9 @@ func (q *Queries) ChannelMessagesByRandomIDs(ctx context.Context, arg ChannelMes
 			&i.TtlPeriod,
 			&i.PostAuthor,
 			&i.Entities,
+			&i.QuoteText,
+			&i.QuoteEntities,
+			&i.QuoteOffset,
 		); err != nil {
 			return nil, err
 		}
@@ -398,7 +404,8 @@ func (q *Queries) ExpiredMessageRandomIDs(ctx context.Context, arg ExpiredMessag
 
 const insertAlbumMessages = `-- name: InsertAlbumMessages :exec
 INSERT INTO messages (owner_id, local_id, peer_type, peer_id, from_id, message, out, random_id, peer_local_id,
-                      fanout_id, file_id, grouped_id, entities)
+                      fanout_id, file_id, grouped_id, entities, reply_to_msg_id, reply_to_trusted,
+                      quote_text, quote_entities, quote_offset)
 SELECT unnest($1::bigint[]),
        unnest($2::bigint[]),
        $3::smallint,
@@ -411,23 +418,32 @@ SELECT unnest($1::bigint[]),
        unnest($10::bigint[]),
        unnest($11::bigint[]),
        $12::bigint,
-       NULLIF(unnest($13::text[]), '')::jsonb
+       NULLIF(unnest($13::text[]), '')::jsonb,
+       NULLIF(unnest($14::int[]), 0),
+       unnest($14::int[]) <> 0,
+       NULLIF(unnest($15::text[]), ''),
+       NULLIF(unnest($16::text[]), '')::jsonb,
+       NULLIF(unnest($17::int[]), -1)
 `
 
 type InsertAlbumMessagesParams struct {
-	OwnerIds     []int64
-	LocalIds     []int64
-	PeerType     int16
-	PeerIds      []int64
-	FromID       int64
-	Texts        []string
-	Outs         []bool
-	RandomIds    []int64
-	PeerLocalIds []int64
-	FanoutIds    []int64
-	FileIds      []int64
-	GroupedID    int64
-	Entities     []string
+	OwnerIds      []int64
+	LocalIds      []int64
+	PeerType      int16
+	PeerIds       []int64
+	FromID        int64
+	Texts         []string
+	Outs          []bool
+	RandomIds     []int64
+	PeerLocalIds  []int64
+	FanoutIds     []int64
+	FileIds       []int64
+	GroupedID     int64
+	Entities      []string
+	ReplyToMsgIds []int32
+	QuoteTexts    []string
+	QuoteEntities []string
+	QuoteOffsets  []int32
 }
 
 // InsertAlbumMessages writes every owner copy of every album item in one
@@ -447,13 +463,18 @@ func (q *Queries) InsertAlbumMessages(ctx context.Context, arg InsertAlbumMessag
 		arg.FileIds,
 		arg.GroupedID,
 		arg.Entities,
+		arg.ReplyToMsgIds,
+		arg.QuoteTexts,
+		arg.QuoteEntities,
+		arg.QuoteOffsets,
 	)
 	return err
 }
 
 const insertChannelAlbumMessages = `-- name: InsertChannelAlbumMessages :exec
 INSERT INTO channel_messages (
-    channel_id, local_id, from_id, message, random_id, file_id, reply_to_msg_id, grouped_id, post_author, entities
+    channel_id, local_id, from_id, message, random_id, file_id, reply_to_msg_id, grouped_id, post_author, entities,
+    quote_text, quote_entities, quote_offset
 )
 SELECT $1::bigint,
        unnest($2::bigint[]),
@@ -464,20 +485,26 @@ SELECT $1::bigint,
        $7::int,
        $8::bigint,
        $9::text,
-       NULLIF(unnest($10::text[]), '')::jsonb
+       NULLIF(unnest($10::text[]), '')::jsonb,
+       $11::text,
+       NULLIF($12::text, '')::jsonb,
+       $13::int
 `
 
 type InsertChannelAlbumMessagesParams struct {
-	ChannelID    int64
-	LocalIds     []int64
-	FromID       int64
-	Texts        []string
-	RandomIds    []int64
-	FileIds      []int64
-	ReplyToMsgID *int32
-	GroupedID    int64
-	PostAuthor   *string
-	Entities     []string
+	ChannelID     int64
+	LocalIds      []int64
+	FromID        int64
+	Texts         []string
+	RandomIds     []int64
+	FileIds       []int64
+	ReplyToMsgID  *int32
+	GroupedID     int64
+	PostAuthor    *string
+	Entities      []string
+	QuoteText     *string
+	QuoteEntities string
+	QuoteOffset   *int32
 }
 
 // InsertChannelAlbumMessages writes every post of one channel album.
@@ -493,6 +520,9 @@ func (q *Queries) InsertChannelAlbumMessages(ctx context.Context, arg InsertChan
 		arg.GroupedID,
 		arg.PostAuthor,
 		arg.Entities,
+		arg.QuoteText,
+		arg.QuoteEntities,
+		arg.QuoteOffset,
 	)
 	return err
 }
@@ -589,7 +619,7 @@ func (q *Queries) LockUploadGrants(ctx context.Context, arg LockUploadGrantsPara
 }
 
 const messagesByRandomIDs = `-- name: MessagesByRandomIDs :many
-SELECT owner_id, local_id, peer_id, from_id, date, message, out, edit_date, deleted, random_id, peer_local_id, peer_type, fanout_id, action_type, action_user_id, file_id, reply_to_msg_id, fwd_from_id, fwd_date, fwd_channel_id, fwd_channel_post, message_tsv, reply_to_trusted, grouped_id, fwd_post_author, ttl_period, expires_at, entities, sticker_document_id FROM messages
+SELECT owner_id, local_id, peer_id, from_id, date, message, out, edit_date, deleted, random_id, peer_local_id, peer_type, fanout_id, action_type, action_user_id, file_id, reply_to_msg_id, fwd_from_id, fwd_date, fwd_channel_id, fwd_channel_post, message_tsv, reply_to_trusted, grouped_id, fwd_post_author, ttl_period, expires_at, entities, sticker_document_id, quote_text, quote_entities, quote_offset FROM messages
 WHERE owner_id = $1::bigint
   AND random_id = ANY($2::bigint[])
   AND random_id <> 0
@@ -643,6 +673,9 @@ func (q *Queries) MessagesByRandomIDs(ctx context.Context, arg MessagesByRandomI
 			&i.ExpiresAt,
 			&i.Entities,
 			&i.StickerDocumentID,
+			&i.QuoteText,
+			&i.QuoteEntities,
+			&i.QuoteOffset,
 		); err != nil {
 			return nil, err
 		}

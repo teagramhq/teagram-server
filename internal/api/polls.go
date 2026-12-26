@@ -531,7 +531,7 @@ func (h *handlers) handleClosePollAfterReplyOnConn(
 		}
 		return nil, nil, nil, errInternal
 	}
-	messageTL, err := messageToTLWithPoll(message, nil, files, nil, nil, poll)
+	messageTL, err := messageToTLWithPoll(message, nil, files, nil, poll)
 	if err != nil {
 		h.log.Error("render poll close message", "user_id", r.UserID, "local_id", message.LocalID, "err", err)
 		if peerType == store.PeerTypeUser {
@@ -683,7 +683,7 @@ func (h *handlers) pollSendResponseWithAttempt(
 		}
 		return nil, nil, nil, errInternal
 	}
-	msg, err := messageToTLWithPoll(message, nil, nil, nil, nil, poll)
+	msg, err := messageToTLWithPoll(message, nil, nil, nil, poll)
 	if err != nil {
 		h.log.Error("render sent poll message", "user_id", r.UserID, "local_id", message.LocalID, "err", err)
 		if message.PeerType == store.PeerTypeUser {
@@ -827,11 +827,10 @@ func messageToTLWithPoll(
 	message store.Message,
 	createUsers []int64,
 	files *messageMedia,
-	replyTexts map[int32]string,
 	reactions []store.Reaction,
 	poll store.Poll,
 ) (tg.MessageClass, error) {
-	result := messageToTL(message, createUsers, files, replyTexts, reactions)
+	result := messageToTL(message, createUsers, files, reactions)
 	if msg, ok := result.(*tg.Message); ok {
 		entities := decodeMessageEntities(poll.DescriptionEntities)
 		if len(entities) > 0 {

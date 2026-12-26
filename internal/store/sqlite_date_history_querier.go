@@ -93,6 +93,9 @@ func (q *sqliteDateHistoryQuerier) ChannelHistoryPageByDate(
 			&row.TtlPeriod,
 			&row.PostAuthor,
 			&row.Entities,
+			&row.QuoteText,
+			&row.QuoteEntities,
+			&row.QuoteOffset,
 		); err != nil {
 			return nil, normalizeSQLiteQueryError(err)
 		}

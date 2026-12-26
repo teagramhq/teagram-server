@@ -242,7 +242,7 @@ func TestChannelCustomEmojiReferencesRespectMemberHistoryFloor(t *testing.T) {
 			Type: store.PollDescriptionEntityCustomEmoji, Offset: 0, Length: 1, Argument: file.ID,
 		}}
 		post, _, duplicate, postErr := s.PostChannelMessageAsWithEntities(
-			ctx, channelID, sender.ID, "⭐", randomID, nil, 0, entities,
+			ctx, channelID, sender.ID, "⭐", randomID, nil, 0, entities, store.QuoteRequest{},
 		)
 		if postErr != nil || duplicate {
 			t.Fatalf("post channel custom emoji %d: duplicate=%t err=%v", file.ID, duplicate, postErr)
@@ -343,7 +343,7 @@ func TestHistoricalCustomEmojiChannelMessagesRespectHistoryFloor(t *testing.T) {
 			}}
 		}
 		message, _, duplicate, err := s.PostChannelMessageAsWithEntities(
-			ctx, channel.ID, sender.ID, text, randomID, nil, 0, entities,
+			ctx, channel.ID, sender.ID, text, randomID, nil, 0, entities, store.QuoteRequest{},
 		)
 		if err != nil || duplicate {
 			t.Fatalf("post channel message %d: duplicate=%t err=%v", randomID, duplicate, err)
@@ -470,29 +470,29 @@ func TestRemovedCustomEmojiCannotBeReferencedByMessagesOrChannelPosts(t *testing
 	entities := []store.PollDescriptionEntity{{
 		Type: store.PollDescriptionEntityCustomEmoji, Offset: 0, Length: 1, Argument: removedItem.ID,
 	}}
-	firstMessage, _, _, duplicate, err := s.SendMessageWithEntities(ctx, sender.ID, recipient.ID, "⭐", 92000, 0, 0, entities)
+	firstMessage, _, _, duplicate, err := s.SendMessageWithEntities(ctx, sender.ID, recipient.ID, "⭐", 92000, 0, 0, entities, store.QuoteRequest{})
 	if err != nil || duplicate {
 		t.Fatalf("send custom emoji message: duplicate=%t err=%v", duplicate, err)
 	}
-	firstPost, _, duplicate, err := s.PostChannelMessageAsWithEntities(ctx, channel.ID, sender.ID, "⭐", 92001, nil, 0, entities)
+	firstPost, _, duplicate, err := s.PostChannelMessageAsWithEntities(ctx, channel.ID, sender.ID, "⭐", 92001, nil, 0, entities, store.QuoteRequest{})
 	if err != nil || duplicate {
 		t.Fatalf("post custom emoji channel message: duplicate=%t err=%v", duplicate, err)
 	}
 	if _, err = s.RemoveUserStickerSetItem(ctx, owner.ID, removedItem.ID, removedItem.AccessHash); err != nil {
 		t.Fatalf("remove emoji item: %v", err)
 	}
-	retriedMessage, _, _, duplicate, err := s.SendMessageWithEntities(ctx, sender.ID, recipient.ID, "⭐", 92000, 0, 0, entities)
+	retriedMessage, _, _, duplicate, err := s.SendMessageWithEntities(ctx, sender.ID, recipient.ID, "⭐", 92000, 0, 0, entities, store.QuoteRequest{})
 	if err != nil || !duplicate || retriedMessage.LocalID != firstMessage.LocalID {
 		t.Fatalf("retry removed emoji message = id %d duplicate=%t err=%v, want original id %d", retriedMessage.LocalID, duplicate, err, firstMessage.LocalID)
 	}
-	retriedPost, _, duplicate, err := s.PostChannelMessageAsWithEntities(ctx, channel.ID, sender.ID, "⭐", 92001, nil, 0, entities)
+	retriedPost, _, duplicate, err := s.PostChannelMessageAsWithEntities(ctx, channel.ID, sender.ID, "⭐", 92001, nil, 0, entities, store.QuoteRequest{})
 	if err != nil || !duplicate || retriedPost.LocalID != firstPost.LocalID {
 		t.Fatalf("retry removed emoji channel post = id %d duplicate=%t err=%v, want original id %d", retriedPost.LocalID, duplicate, err, firstPost.LocalID)
 	}
-	if _, _, _, _, err = s.SendMessageWithEntities(ctx, sender.ID, recipient.ID, "⭐", 92002, 0, 0, entities); !errors.Is(err, store.ErrMediaInvalid) {
+	if _, _, _, _, err = s.SendMessageWithEntities(ctx, sender.ID, recipient.ID, "⭐", 92002, 0, 0, entities, store.QuoteRequest{}); !errors.Is(err, store.ErrMediaInvalid) {
 		t.Fatalf("send message referencing removed emoji = %v, want ErrMediaInvalid", err)
 	}
-	if _, _, _, err = s.PostChannelMessageAsWithEntities(ctx, channel.ID, sender.ID, "⭐", 92003, nil, 0, entities); !errors.Is(err, store.ErrMediaInvalid) {
+	if _, _, _, err = s.PostChannelMessageAsWithEntities(ctx, channel.ID, sender.ID, "⭐", 92003, nil, 0, entities, store.QuoteRequest{}); !errors.Is(err, store.ErrMediaInvalid) {
 		t.Fatalf("post channel message referencing removed emoji = %v, want ErrMediaInvalid", err)
 	}
 }
@@ -537,14 +537,14 @@ func TestCustomEmojiEntityKeepsRemovedDocumentDownloadable(t *testing.T) {
 	deletedEntities := []store.PollDescriptionEntity{{
 		Type: store.PollDescriptionEntityCustomEmoji, Offset: 0, Length: 1, Argument: deletedItem.ID,
 	}}
-	sentRemoved, _, _, duplicate, err := s.SendMessageWithEntities(ctx, sender.ID, recipient.ID, "⭐", 92100, 0, 0, removedEntities)
+	sentRemoved, _, _, duplicate, err := s.SendMessageWithEntities(ctx, sender.ID, recipient.ID, "⭐", 92100, 0, 0, removedEntities, store.QuoteRequest{})
 	if err != nil || duplicate {
 		t.Fatalf("send removed emoji message: duplicate=%t err=%v", duplicate, err)
 	}
-	if _, _, _, duplicate, err = s.SendMessageWithEntities(ctx, sender.ID, recipient.ID, "⭐", 92101, 0, 0, deletedEntities); err != nil || duplicate {
+	if _, _, _, duplicate, err = s.SendMessageWithEntities(ctx, sender.ID, recipient.ID, "⭐", 92101, 0, 0, deletedEntities, store.QuoteRequest{}); err != nil || duplicate {
 		t.Fatalf("send deleted emoji message: duplicate=%t err=%v", duplicate, err)
 	}
-	if _, _, duplicate, err = s.PostChannelMessageAsWithEntities(ctx, channel.ID, sender.ID, "⭐", 92102, nil, 0, removedEntities); err != nil || duplicate {
+	if _, _, duplicate, err = s.PostChannelMessageAsWithEntities(ctx, channel.ID, sender.ID, "⭐", 92102, nil, 0, removedEntities, store.QuoteRequest{}); err != nil || duplicate {
 		t.Fatalf("post removed emoji channel message: duplicate=%t err=%v", duplicate, err)
 	}
 	if _, err = s.RemoveUserStickerSetItem(ctx, owner.ID, removedItem.ID, removedItem.AccessHash); err != nil {
@@ -603,7 +603,7 @@ func TestMessageEditsRejectOnlyNewRemovedCustomEmojiReferences(t *testing.T) {
 	priorEntities := []store.PollDescriptionEntity{{
 		Type: store.PollDescriptionEntityCustomEmoji, Offset: 0, Length: 1, Argument: priorItem.ID,
 	}}
-	directMessage, _, _, duplicate, err := s.SendMessageWithEntities(ctx, sender.ID, recipient.ID, "⭐", 92004, 0, 0, priorEntities)
+	directMessage, _, _, duplicate, err := s.SendMessageWithEntities(ctx, sender.ID, recipient.ID, "⭐", 92004, 0, 0, priorEntities, store.QuoteRequest{})
 	if err != nil || duplicate {
 		t.Fatalf("send direct message with live emoji: duplicate=%t err=%v", duplicate, err)
 	}

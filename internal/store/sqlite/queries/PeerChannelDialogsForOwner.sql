@@ -193,7 +193,10 @@ SELECT c.id AS channel_id,
        top.reply_to_msg_id AS top_reply_to_msg_id,
        coalesce(top.action_type, 0) AS top_action_type,
        coalesce(top.ttl_period, 0) AS top_ttl_period,
-       top.post_author AS top_post_author
+       top.post_author AS top_post_author,
+       top.quote_text AS top_quote_text,
+       top.quote_entities AS top_quote_entities,
+       top.quote_offset AS top_quote_offset
 FROM members AS p
 JOIN channels AS c ON c.id = p.channel_id
 JOIN channel_state ON channel_state.channel_id = c.id

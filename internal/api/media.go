@@ -391,19 +391,16 @@ func (h *handlers) handleSendMediaAfterReplyOnConn(c *mtproto.Conn, r *mtproto.R
 		}
 	}
 
-	// A channel photo post carries a reply header exactly as a channel text post
-	// does, so the same parse applies here: a reply form naming another peer is
-	// turned away here, before the server assembles anything, while a reply id
-	// naming a post that is not live in this channel is refused by the post
-	// transaction, which validates it under the channel state lock. A reply form
-	// with no message id means "reply to this channel" and stores no parent,
-	// which is what the text path does with it.
-	var replyToMsgID int64
-	if peerType == store.PeerTypeChannel {
-		replyTo, hasReplyTo := req.GetReplyTo()
-		if replyToMsgID, err = replyToMessageID(replyTo, hasReplyTo, peerType, toID, r.UserID); err != nil {
-			return nil, nil, nil, err
-		}
+	// Media keeps its reply exactly as text does, so the same parse applies: a
+	// reply form naming another peer is turned away here, before the server
+	// assembles anything, while a reply target or quote the sender may not use is
+	// refused by the send transaction, which validates both under its locks. A
+	// channel reply form with no message id means "reply to this channel" and
+	// stores no parent, which is what the text path does with it.
+	replyTo, hasReplyTo := req.GetReplyTo()
+	replyToMsgID, err := replyToMessageID(replyTo, hasReplyTo, peerType, toID, r.UserID)
+	if err != nil {
+		return nil, nil, nil, err
 	}
 
 	// A channel photo retry resolves in the channel's own (channel_id,
@@ -550,7 +547,7 @@ func (h *handlers) handleSendMediaAfterReplyOnConn(c *mtproto.Conn, r *mtproto.R
 				res := &tg.Updates{
 					Updates: []tg.UpdateClass{
 						&tg.UpdateMessageID{ID: int(existing.LocalID), RandomID: req.RandomID},
-						&tg.UpdateNewMessage{Message: h.messageToTL(existing, nil, files, nil, nil, h.dcID), Pts: pts, PtsCount: 1},
+						&tg.UpdateNewMessage{Message: h.messageToTL(existing, nil, files, nil, h.dcID), Pts: pts, PtsCount: 1},
 					},
 					Users: users,
 					Chats: chats,
@@ -575,7 +572,7 @@ func (h *handlers) handleSendMediaAfterReplyOnConn(c *mtproto.Conn, r *mtproto.R
 			res := &tg.Updates{
 				Updates: []tg.UpdateClass{
 					&tg.UpdateMessageID{ID: int(existing.LocalID), RandomID: req.RandomID},
-					&tg.UpdateNewMessage{Message: h.messageToTL(existing, nil, files, nil, nil, h.dcID), Pts: pts, PtsCount: 1},
+					&tg.UpdateNewMessage{Message: h.messageToTL(existing, nil, files, nil, h.dcID), Pts: pts, PtsCount: 1},
 				},
 				Users: users,
 				Date:  int(existing.Date.Unix()),
@@ -753,9 +750,9 @@ func (h *handlers) handleSendMediaAfterReplyOnConn(c *mtproto.Conn, r *mtproto.R
 
 	if peerType == store.PeerTypeChat {
 		if isSticker {
-			return h.sendChatMedia(c, r, toID, &req, fileID, mediaRights, messageEntities, stickerDocumentID)
+			return h.sendChatMedia(c, r, toID, &req, fileID, mediaRights, messageEntities, replyToMsgID, stickerDocumentID)
 		}
-		return h.sendChatMedia(c, r, toID, &req, fileID, mediaRights, messageEntities)
+		return h.sendChatMedia(c, r, toID, &req, fileID, mediaRights, messageEntities, replyToMsgID)
 	}
 	if peerType == store.PeerTypeChannel {
 		if isSticker {
@@ -768,9 +765,9 @@ func (h *handlers) handleSendMediaAfterReplyOnConn(c *mtproto.Conn, r *mtproto.R
 	var sender store.Message
 	var senderPts, recipientPts int
 	if isSticker {
-		sender, senderPts, recipientPts, duplicate, err = h.store.SendStickerMessageWithEntities(r.Ctx, r.UserID, toID, req.Message, req.RandomID, stickerDocumentID, 0, messageEntities)
+		sender, senderPts, recipientPts, duplicate, err = h.store.SendStickerMessageWithEntities(r.Ctx, r.UserID, toID, req.Message, req.RandomID, stickerDocumentID, replyToMsgID, messageEntities, replyQuote(req.ReplyTo))
 	} else {
-		sender, senderPts, recipientPts, duplicate, err = h.store.SendMessageWithEntities(r.Ctx, r.UserID, toID, req.Message, req.RandomID, fileID, 0, messageEntities)
+		sender, senderPts, recipientPts, duplicate, err = h.store.SendMessageWithEntities(r.Ctx, r.UserID, toID, req.Message, req.RandomID, fileID, replyToMsgID, messageEntities, replyQuote(req.ReplyTo))
 	}
 	if errors.Is(err, store.ErrRandomIDExpired) {
 		h.clearSenderAfterStoreFailure(attempt, r, err)
@@ -786,6 +783,14 @@ func (h *handlers) handleSendMediaAfterReplyOnConn(c *mtproto.Conn, r *mtproto.R
 	if errors.Is(err, store.ErrMediaInvalid) {
 		h.clearSenderAfterStoreFailure(attempt, r, err)
 		return nil, nil, nil, errMediaInvalid
+	}
+	if errors.Is(err, store.ErrMessageInvalid) {
+		h.clearSenderAfterStoreFailure(attempt, r, err)
+		return nil, nil, nil, errMessageIDInvalid
+	}
+	if errors.Is(err, store.ErrQuoteTextInvalid) {
+		h.clearSenderAfterStoreFailure(attempt, r, err)
+		return nil, nil, nil, errQuoteTextInvalid
 	}
 	if errors.Is(err, store.ErrUserDeleted) {
 		clearSenderRPC(attempt)
@@ -839,7 +844,7 @@ func (h *handlers) handleSendMediaAfterReplyOnConn(c *mtproto.Conn, r *mtproto.R
 	res := &tg.Updates{
 		Updates: []tg.UpdateClass{
 			&tg.UpdateMessageID{ID: int(sender.LocalID), RandomID: req.RandomID},
-			&tg.UpdateNewMessage{Message: h.messageToTL(sender, nil, files, nil, nil, h.dcID), Pts: senderPts, PtsCount: 1},
+			&tg.UpdateNewMessage{Message: h.messageToTL(sender, nil, files, nil, h.dcID), Pts: senderPts, PtsCount: 1},
 		},
 		Users: users,
 		Date:  int(sender.Date.Unix()),
@@ -863,7 +868,7 @@ func (h *handlers) handleSendMediaAfterReplyOnConn(c *mtproto.Conn, r *mtproto.R
 // and a hook that publishes the fan-out only after the RPC result is written.
 func (h *handlers) sendChatMedia(
 	c *mtproto.Conn, r *mtproto.Request, chatID int64, req *tg.MessagesSendMediaRequest, fileID int64, mediaRights []string,
-	entities []store.PollDescriptionEntity, stickerDocumentIDs ...int64,
+	entities []store.PollDescriptionEntity, replyToMsgID int64, stickerDocumentIDs ...int64,
 ) (bin.Encoder, *replyUpdate, func(), error) {
 	// Rate limit already checked in handleSendMedia before the peer split.
 	var stickerDocumentID *int64
@@ -875,6 +880,7 @@ func (h *handlers) sendChatMedia(
 	sender, perOwner, _, err := h.store.SendChatMessage(r.Ctx, store.FanOut{
 		ChatID: chatID, FromID: r.UserID, Text: req.Message, RandomID: req.RandomID, FileID: fileID,
 		StickerDocumentID: stickerDocumentID, MediaRights: mediaRights, Entities: entities,
+		ReplyToMsgID: replyToMsgID, Quote: replyQuote(req.ReplyTo),
 	})
 	// Every exit below releases a barrier that held this connection's generic
 	// delivery back for the whole send, so an unrelated update that landed during
@@ -900,6 +906,14 @@ func (h *handlers) sendChatMedia(
 	if errors.Is(err, store.ErrRandomIDExpired) {
 		h.clearSenderAfterStoreFailure(attempt, r, err)
 		return nil, nil, nil, errRandomIDDuplicate
+	}
+	if errors.Is(err, store.ErrMessageInvalid) {
+		h.clearSenderAfterStoreFailure(attempt, r, err)
+		return nil, nil, nil, errMessageIDInvalid
+	}
+	if errors.Is(err, store.ErrQuoteTextInvalid) {
+		h.clearSenderAfterStoreFailure(attempt, r, err)
+		return nil, nil, nil, errQuoteTextInvalid
 	}
 	if err != nil {
 		h.clearSenderAfterStoreFailure(attempt, r, err)
@@ -941,7 +955,7 @@ func (h *handlers) sendChatMedia(
 	result := &tg.Updates{
 		Updates: []tg.UpdateClass{
 			&tg.UpdateMessageID{ID: int(sender.LocalID), RandomID: req.RandomID},
-			&tg.UpdateNewMessage{Message: h.messageToTL(sender, nil, files, nil, nil, h.dcID), Pts: senderPts, PtsCount: 1},
+			&tg.UpdateNewMessage{Message: h.messageToTL(sender, nil, files, nil, h.dcID), Pts: senderPts, PtsCount: 1},
 		},
 		Users: users,
 		Chats: chats,
@@ -970,7 +984,7 @@ func (h *handlers) sendChannelSticker(
 	if demoGeneralChat {
 		postSticker = h.store.PostDemoGeneralChannelStickerAsWithEntities
 	}
-	message, pts, duplicate, err := postSticker(r.Ctx, channelID, r.UserID, req.Message, req.RandomID, stickerDocumentID, replyToMsgID, entities, rateLimitCharges...)
+	message, pts, duplicate, err := postSticker(r.Ctx, channelID, r.UserID, req.Message, req.RandomID, stickerDocumentID, replyToMsgID, entities, replyQuote(req.ReplyTo), rateLimitCharges...)
 	if slowModeWait, ok := errors.AsType[*store.SlowModeWaitError](err); ok {
 		return nil, nil, nil, rpcErr(420, slowModeWait.Error())
 	}
@@ -982,7 +996,11 @@ func (h *handlers) sendChannelSticker(
 		return nil, nil, nil, errPeerIDInvalid
 	case errors.Is(err, store.ErrChatWriteForbidden):
 		return nil, nil, nil, errChatWriteForbidden
-	case errors.Is(err, store.ErrRandomIDDuplicate), errors.Is(err, store.ErrMessageInvalid), errors.Is(err, store.ErrMediaInvalid):
+	case errors.Is(err, store.ErrMessageInvalid):
+		return nil, nil, nil, errMessageIDInvalid
+	case errors.Is(err, store.ErrQuoteTextInvalid):
+		return nil, nil, nil, errQuoteTextInvalid
+	case errors.Is(err, store.ErrRandomIDDuplicate), errors.Is(err, store.ErrMediaInvalid):
 		return nil, nil, nil, errMediaInvalid
 	case err != nil:
 		h.log.Error("send channel sticker", "user_id", r.UserID, "channel_id", channelID, "err", err)
@@ -1010,7 +1028,7 @@ func (h *handlers) sendChannelPhoto(
 	r *mtproto.Request, channelID int64, req *tg.MessagesSendMediaRequest, fileID, replyToMsgID int64,
 	entities []store.PollDescriptionEntity, rateLimitCharges []store.RateLimitCharge,
 ) (bin.Encoder, *replyUpdate, func(), error) {
-	message, pts, duplicate, err := h.store.PostChannelPhotoAsWithEntities(r.Ctx, channelID, r.UserID, req.RandomID, req.Message, fileID, replyToMsgID, entities, rateLimitCharges...)
+	message, pts, duplicate, err := h.store.PostChannelPhotoAsWithEntities(r.Ctx, channelID, r.UserID, req.RandomID, req.Message, fileID, replyToMsgID, entities, replyQuote(req.ReplyTo), rateLimitCharges...)
 	if slowModeWait, ok := errors.AsType[*store.SlowModeWaitError](err); ok {
 		h.discardDemoGeneralChatPhoto(r, fileID, rateLimitCharges)
 		return nil, nil, nil, rpcErr(420, slowModeWait.Error())
@@ -1035,6 +1053,8 @@ func (h *handlers) sendChannelPhoto(
 		// text path gives for it, so a deleted parent is not distinguishable from
 		// one that never existed.
 		return nil, nil, nil, errMessageIDInvalid
+	case errors.Is(err, store.ErrQuoteTextInvalid):
+		return nil, nil, nil, errQuoteTextInvalid
 	case errors.Is(err, store.ErrMediaInvalid):
 		return nil, nil, nil, errMediaInvalid
 	case errors.Is(err, store.ErrFileMissing):

@@ -107,7 +107,7 @@ func TestMessagesReportDeduplicatesIdenticalAdminReport(t *testing.T) {
 	file := storedStickerDocument(t, s, blobs, owner.ID, validStickerTGS(t))
 	h := fullChannelDispatcher(s)
 	set := createStickerSet(t, h, owner.ID, createStickerRequest("report_cats", file, false, false))
-	if _, _, _, _, err := s.SendStickerMessageWithEntities(ctx, owner.ID, reporter.ID, "cat", 9420011, file.ID, 0, nil); err != nil {
+	if _, _, _, _, err := s.SendStickerMessageWithEntities(ctx, owner.ID, reporter.ID, "cat", 9420011, file.ID, 0, nil, store.QuoteRequest{}); err != nil {
 		t.Fatalf("send user sticker: %v", err)
 	}
 	history, err := s.History(ctx, reporter.ID, store.PeerTypeUser, owner.ID, 0, 10)
@@ -171,7 +171,7 @@ func TestMessagesReportProcessesMultipleSelectedMessages(t *testing.T) {
 		t.Fatalf("send ordinary selected message: duplicate %t, err %v", duplicate, err)
 	}
 	for i := range 2 {
-		if _, _, _, _, err := s.SendStickerMessageWithEntities(ctx, owner.ID, reporter.ID, "cat", int64(9420072+i), file.ID, 0, nil); err != nil {
+		if _, _, _, _, err := s.SendStickerMessageWithEntities(ctx, owner.ID, reporter.ID, "cat", int64(9420072+i), file.ID, 0, nil, store.QuoteRequest{}); err != nil {
 			t.Fatalf("send selected sticker message %d: %v", i, err)
 		}
 	}
@@ -298,7 +298,7 @@ func TestMessagesReportResolvesUserCustomEmojiFromMessageEntities(t *testing.T) 
 	entities := []store.PollDescriptionEntity{{
 		Type: store.PollDescriptionEntityCustomEmoji, Offset: 0, Length: 1, Argument: file.ID,
 	}}
-	if _, _, _, _, err := s.SendMessageWithEntities(ctx, owner.ID, reporter.ID, "x", 9420031, 0, 0, entities); err != nil {
+	if _, _, _, _, err := s.SendMessageWithEntities(ctx, owner.ID, reporter.ID, "x", 9420031, 0, 0, entities, store.QuoteRequest{}); err != nil {
 		t.Fatalf("send custom emoji message: %v", err)
 	}
 	history, err := s.History(ctx, reporter.ID, store.PeerTypeUser, owner.ID, 0, 10)
@@ -348,7 +348,7 @@ func TestMessagesReportAcceptsReadableChannelStickerWithCustomEmojiEntity(t *tes
 	entities := []store.PollDescriptionEntity{{
 		Type: store.PollDescriptionEntityCustomEmoji, Offset: 0, Length: 1, Argument: file.ID,
 	}}
-	post, _, _, err := s.PostChannelStickerAsWithEntities(ctx, channel.ID, owner.ID, "cat", 9420041, file.ID, 0, entities)
+	post, _, _, err := s.PostChannelStickerAsWithEntities(ctx, channel.ID, owner.ID, "cat", 9420041, file.ID, 0, entities, store.QuoteRequest{})
 	if err != nil {
 		t.Fatalf("post user sticker with custom emoji entity in channel: %v", err)
 	}
@@ -596,7 +596,7 @@ func postReportableEmoji(t *testing.T, ctx context.Context, s *store.Store, chan
 	post, _, _, err := s.PostChannelStickerAsWithEntities(ctx, channelID, ownerID, "cat", randomID, fileID, 0,
 		[]store.PollDescriptionEntity{{
 			Type: store.PollDescriptionEntityCustomEmoji, Offset: 0, Length: 1, Argument: fileID,
-		}})
+		}}, store.QuoteRequest{})
 	if err != nil {
 		t.Fatalf("post custom emoji to channel: %v", err)
 	}

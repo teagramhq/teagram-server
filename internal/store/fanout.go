@@ -52,6 +52,8 @@ type FanOut struct {
 	// ReplyToMsgID is the message-local-id the message should quote in this chat.
 	// Non-zero to link; 0 means the message is not a reply.
 	ReplyToMsgID int64
+	// Quote is the part of that target the message quotes.
+	Quote QuoteRequest
 
 	// Extra is a member id to include in this fan-out even though the chat's
 	// current member set may not contain them — needed so a removed user
@@ -338,7 +340,21 @@ func fanOutWithChatSnapshot(ctx context.Context, tx Tx, qtx Querier, log *slog.L
 	if f.StickerDocumentID != nil {
 		stickerDocumentIDs = append(stickerDocumentIDs, *f.StickerDocumentID)
 	}
-	if err = lockLiveUserStickerDocuments(ctx, qtx, stickerDocumentIDs...); err != nil {
+	if f.ReplyToMsgID > 0 && f.Action != ChatActionNone {
+		return Message{}, nil, false, ErrMessageInvalid
+	}
+	replyTarget, match, err := dialogReply(ctx, qtx, f.FromID, PeerTypeChat, f.ChatID, f.ReplyToMsgID, f.Quote)
+	if err != nil {
+		return Message{}, nil, false, err
+	}
+	var replyIDs map[int64]int64
+	if replyTarget != nil {
+		if replyIDs, err = chatReplyIDs(ctx, qtx, f.ChatID, *replyTarget); err != nil {
+			return Message{}, nil, false, err
+		}
+	}
+	quote, err := lockReplyDocuments(ctx, qtx, stickerDocumentIDs, match)
+	if err != nil {
 		return Message{}, nil, false, err
 	}
 	if err = validateLiveUserCustomEmojiDocuments(ctx, qtx, customEmojiDocumentIDs...); err != nil {
@@ -352,38 +368,6 @@ func fanOutWithChatSnapshot(ctx context.Context, tx Tx, qtx Querier, log *slog.L
 	// file id, and SetChatPhoto has already checked its ownership and metadata.
 	if err = lockFileRefs(ctx, qtx, f.FileID); err != nil {
 		return Message{}, nil, false, err
-	}
-	if f.ReplyToMsgID < 0 || f.ReplyToMsgID > int64(1<<31-1) {
-		return Message{}, nil, false, ErrMessageInvalid
-	}
-
-	var replyTarget *db.Message
-	targetCopies := make(map[int64]db.Message)
-	if f.ReplyToMsgID > 0 {
-		if f.Action != ChatActionNone {
-			return Message{}, nil, false, ErrMessageInvalid
-		}
-		target, targetErr := qtx.ActiveOrdinaryMessageInDialog(ctx, db.ActiveOrdinaryMessageInDialogParams{
-			OwnerID: f.FromID, LocalID: f.ReplyToMsgID, PeerType: int16(PeerTypeChat), PeerID: f.ChatID,
-		})
-		if errors.Is(targetErr, pgx.ErrNoRows) {
-			return Message{}, nil, false, ErrMessageInvalid
-		}
-		if targetErr != nil {
-			return Message{}, nil, false, fmt.Errorf("reply target: %w", targetErr)
-		}
-		replyTarget = &target
-		if target.FanoutID != 0 {
-			copies, copyErr := qtx.MessagesByFanout(ctx, target.FanoutID)
-			if copyErr != nil {
-				return Message{}, nil, false, fmt.Errorf("reply target copies: %w", copyErr)
-			}
-			for _, messageCopy := range copies {
-				if PeerType(messageCopy.PeerType) == PeerTypeChat && messageCopy.PeerID == f.ChatID && !messageCopy.Deleted && messageCopy.ActionType == int16(ChatActionNone) {
-					targetCopies[messageCopy.OwnerID] = messageCopy
-				}
-			}
-		}
 	}
 	if f.Action == ChatActionNone {
 		isMedia := f.FileID != 0 || f.StickerDocumentID != nil || f.MediaRights != nil
@@ -424,17 +408,12 @@ func fanOutWithChatSnapshot(ctx context.Context, tx Tx, qtx Querier, log *slog.L
 		}
 		replyToMsgID := (*int32)(nil)
 		replyToTrusted := false
-		if replyTarget != nil {
-			if owner == f.FromID {
-				id := int32(replyTarget.LocalID) //nolint:gosec // G115: validated Telegram message id fits int32
-				replyToMsgID = &id
-				replyToTrusted = true
-			} else if targetCopy, ok := targetCopies[owner]; ok {
-				id := int32(targetCopy.LocalID) //nolint:gosec // G115: validated Telegram message id fits int32
-				replyToMsgID = &id
-				replyToTrusted = true
-			}
+		if localID, ok := replyIDs[owner]; ok {
+			id := int32(localID) //nolint:gosec // G115: validated Telegram message id fits int32
+			replyToMsgID = &id
+			replyToTrusted = true
 		}
+		quoteText, quoteEntities, quoteOffset := quote.onTrusted(replyToTrusted).columns()
 		if err = qtx.InsertMessage(ctx, db.InsertMessageParams{
 			OwnerID: owner, LocalID: b.LocalID, PeerType: int16(PeerTypeChat), PeerID: f.ChatID, FromID: f.FromID,
 			Message: f.Text, Out: out, RandomID: randomID, PeerLocalID: 0,
@@ -448,6 +427,9 @@ func fanOutWithChatSnapshot(ctx context.Context, tx Tx, qtx Querier, log *slog.L
 			FwdChannelID:      f.FwdChannelID,
 			FwdChannelPost:    f.FwdChannelPost,
 			Entities:          entityData,
+			QuoteText:         quoteText,
+			QuoteEntities:     quoteEntities,
+			QuoteOffset:       quoteOffset,
 		}); err != nil {
 			return Message{}, nil, false, fmt.Errorf("insert message %d: %w", owner, err)
 		}

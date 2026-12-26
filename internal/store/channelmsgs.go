@@ -125,6 +125,8 @@ type ChannelMessage struct {
 	// PictureWithheld marks a photo service message whose reader may not have
 	// the channel's picture; FileID is then nil.
 	PictureWithheld bool
+	// Quote is the part of the reply target this post quotes.
+	Quote Quote
 }
 
 // ChannelRepliesSnapshot carries the authorization and page result from one
@@ -174,6 +176,9 @@ type channelMsgFields struct {
 	TtlPeriod         int32
 	PostAuthor        *string
 	Entities          []byte
+	QuoteText         *string
+	QuoteEntities     []byte
+	QuoteOffset       *int32
 }
 
 // channelMessageFromFields is the sole row-to-struct converter for channel
@@ -209,6 +214,7 @@ func channelMessageFromFields(r channelMsgFields) ChannelMessage {
 		r.PostAuthor,
 		string(r.Entities),
 		false,
+		quoteFromRow(r.QuoteText, r.QuoteEntities, r.QuoteOffset),
 	}
 	if message.Deleted {
 		message.FromID = 0
@@ -222,6 +228,7 @@ func channelMessageFromFields(r channelMsgFields) ChannelMessage {
 		message.Action = ChannelMessageActionNone
 		message.PostAuthor = nil
 		message.Entities = ""
+		message.Quote = Quote{}
 	}
 	return message
 }
@@ -483,7 +490,7 @@ func (s *Store) ChannelPostPts(ctx context.Context, channelID, localID int64) (i
 func (s *Store) PostChannelMessage(
 	ctx context.Context, channelID, fromID int64, text string, randomID int64, fileID *int64, replyToMsgID int64,
 ) (ChannelMessage, int, bool, error) {
-	return s.postChannelMessage(ctx, channelID, fromID, text, randomID, fileID, nil, replyToMsgID, false, nil, nil, false, false, nil, nil)
+	return s.postChannelMessage(ctx, channelID, fromID, text, randomID, fileID, nil, replyToMsgID, false, nil, nil, false, false, nil, QuoteRequest{}, nil)
 }
 
 // PostChannelMessageAs is PostChannelMessage with the post-rights check
@@ -512,25 +519,26 @@ func (s *Store) PostChannelMessage(
 func (s *Store) PostChannelMessageAs(
 	ctx context.Context, channelID, fromID int64, text string, randomID int64, fileID *int64, replyToMsgID int64,
 ) (ChannelMessage, int, bool, error) {
-	return s.PostChannelMessageAsWithEntities(ctx, channelID, fromID, text, randomID, fileID, replyToMsgID, nil)
+	return s.PostChannelMessageAsWithEntities(ctx, channelID, fromID, text, randomID, fileID, replyToMsgID, nil, QuoteRequest{})
 }
 
 // PostChannelMessageAsWithEntities stores the original text spans with the
-// channel row in the same post transaction.
+// channel row in the same post transaction. quote names the part of the reply
+// target the post quotes; text the target does not hold is ErrQuoteTextInvalid.
 func (s *Store) PostChannelMessageAsWithEntities(
 	ctx context.Context, channelID, fromID int64, text string, randomID int64, fileID *int64, replyToMsgID int64,
-	entities []PollDescriptionEntity, rateLimits ...RateLimitCharge,
+	entities []PollDescriptionEntity, quote QuoteRequest, rateLimits ...RateLimitCharge,
 ) (ChannelMessage, int, bool, error) {
-	return s.postChannelMessage(ctx, channelID, fromID, text, randomID, fileID, nil, replyToMsgID, true, nil, nil, false, false, entities, rateLimits)
+	return s.postChannelMessage(ctx, channelID, fromID, text, randomID, fileID, nil, replyToMsgID, true, nil, nil, false, false, entities, quote, rateLimits)
 }
 
 // PostChannelStickerAsWithEntities appends a catalogue or live user-set
 // sticker with the send_stickers check inside the channel post transaction.
 func (s *Store) PostChannelStickerAsWithEntities(
 	ctx context.Context, channelID, fromID int64, text string, randomID, stickerDocumentID, replyToMsgID int64,
-	entities []PollDescriptionEntity, rateLimits ...RateLimitCharge,
+	entities []PollDescriptionEntity, quote QuoteRequest, rateLimits ...RateLimitCharge,
 ) (ChannelMessage, int, bool, error) {
-	return s.postChannelStickerAsWithEntities(ctx, channelID, fromID, text, randomID, stickerDocumentID, replyToMsgID, entities, false, rateLimits)
+	return s.postChannelStickerAsWithEntities(ctx, channelID, fromID, text, randomID, stickerDocumentID, replyToMsgID, entities, quote, false, rateLimits)
 }
 
 // PostDemoGeneralChannelStickerAsWithEntities admits a sticker in the demo
@@ -538,19 +546,19 @@ func (s *Store) PostChannelStickerAsWithEntities(
 // the channel still owns the reserved demo handle before applying the exception.
 func (s *Store) PostDemoGeneralChannelStickerAsWithEntities(
 	ctx context.Context, channelID, fromID int64, text string, randomID, stickerDocumentID, replyToMsgID int64,
-	entities []PollDescriptionEntity, rateLimits ...RateLimitCharge,
+	entities []PollDescriptionEntity, quote QuoteRequest, rateLimits ...RateLimitCharge,
 ) (ChannelMessage, int, bool, error) {
-	return s.postChannelStickerAsWithEntities(ctx, channelID, fromID, text, randomID, stickerDocumentID, replyToMsgID, entities, true, rateLimits)
+	return s.postChannelStickerAsWithEntities(ctx, channelID, fromID, text, randomID, stickerDocumentID, replyToMsgID, entities, quote, true, rateLimits)
 }
 
 func (s *Store) postChannelStickerAsWithEntities(
 	ctx context.Context, channelID, fromID int64, text string, randomID, stickerDocumentID, replyToMsgID int64,
-	entities []PollDescriptionEntity, allowDemoGeneralSticker bool, rateLimits []RateLimitCharge,
+	entities []PollDescriptionEntity, quote QuoteRequest, allowDemoGeneralSticker bool, rateLimits []RateLimitCharge,
 ) (ChannelMessage, int, bool, error) {
 	if stickerDocumentID == 0 {
 		return ChannelMessage{}, 0, false, ErrMediaInvalid
 	}
-	return s.postChannelMessage(ctx, channelID, fromID, text, randomID, nil, &stickerDocumentID, replyToMsgID, true, nil, nil, false, allowDemoGeneralSticker, entities, rateLimits)
+	return s.postChannelMessage(ctx, channelID, fromID, text, randomID, nil, &stickerDocumentID, replyToMsgID, true, nil, nil, false, allowDemoGeneralSticker, entities, quote, rateLimits)
 }
 
 // ChannelPhotoRetryAs resolves a photo-send retry only after the caller's
@@ -762,20 +770,20 @@ func (s *Store) checkChannelPhotoPostPermission(ctx context.Context, channelID, 
 func (s *Store) PostChannelPhotoAs(
 	ctx context.Context, channelID, fromID, randomID int64, text string, fileID int64, replyToMsgID int64,
 ) (ChannelMessage, int, bool, error) {
-	return s.PostChannelPhotoAsWithEntities(ctx, channelID, fromID, randomID, text, fileID, replyToMsgID, nil)
+	return s.PostChannelPhotoAsWithEntities(ctx, channelID, fromID, randomID, text, fileID, replyToMsgID, nil, QuoteRequest{})
 }
 
 // PostChannelPhotoAsWithEntities stores the photo caption's entity spans with
 // the channel post.
 func (s *Store) PostChannelPhotoAsWithEntities(
 	ctx context.Context, channelID, fromID, randomID int64, text string, fileID int64, replyToMsgID int64,
-	entities []PollDescriptionEntity, rateLimits ...RateLimitCharge,
+	entities []PollDescriptionEntity, quote QuoteRequest, rateLimits ...RateLimitCharge,
 ) (ChannelMessage, int, bool, error) {
 	if fileID == 0 {
 		return ChannelMessage{}, 0, false, ErrFileMissing
 	}
 	id := fileID
-	return s.postChannelMessage(ctx, channelID, fromID, text, randomID, &id, nil, replyToMsgID, true, nil, nil, true, false, entities, rateLimits)
+	return s.postChannelMessage(ctx, channelID, fromID, text, randomID, &id, nil, replyToMsgID, true, nil, nil, true, false, entities, quote, rateLimits)
 }
 
 // ChannelTextMessageRetryAs resolves a text-send retry only after checking the
@@ -829,7 +837,7 @@ func (s *Store) PostChannelPollAs(
 	ctx context.Context, channelID, fromID, randomID int64, text string, draft PollDraft, rateLimits ...RateLimitCharge,
 ) (ChannelMessage, Poll, int, bool, error) {
 	var poll Poll
-	message, pts, duplicate, err := s.postChannelMessage(ctx, channelID, fromID, text, randomID, nil, nil, 0, true, &draft, &poll, false, false, nil, rateLimits)
+	message, pts, duplicate, err := s.postChannelMessage(ctx, channelID, fromID, text, randomID, nil, nil, 0, true, &draft, &poll, false, false, nil, QuoteRequest{}, rateLimits)
 	return message, poll, pts, duplicate, err
 }
 
@@ -879,7 +887,7 @@ func (s *Store) ChannelPollRetryAs(
 
 func (s *Store) postChannelMessage(
 	ctx context.Context, channelID, fromID int64, text string, randomID int64, fileID, stickerDocumentID *int64, replyToMsgID int64, checkRights bool,
-	pollDraft *PollDraft, pollResult *Poll, photoMedia, allowDemoGeneralSticker bool, entities []PollDescriptionEntity, rateLimits []RateLimitCharge,
+	pollDraft *PollDraft, pollResult *Poll, photoMedia, allowDemoGeneralSticker bool, entities []PollDescriptionEntity, quoteRequest QuoteRequest, rateLimits []RateLimitCharge,
 ) (ChannelMessage, int, bool, error) {
 	if channelID == 0 || fromID == 0 {
 		return ChannelMessage{}, 0, false, ErrMessageInvalid
@@ -958,6 +966,12 @@ func (s *Store) postChannelMessage(
 			return message, pts, true, nil
 		}
 	}
+	// The reply is validated under the lock, before any write, and ahead of the
+	// sticker set locks because the quote names documents of its own.
+	replyTo, match, err := channelReply(ctx, qtx, channelID, fromID, replyToMsgID, quoteRequest)
+	if err != nil {
+		return ChannelMessage{}, 0, false, err
+	}
 	customEmojiDocumentIDs := positiveCustomEmojiDocumentIDs(entities)
 	stickerDocumentIDs := append([]int64(nil), customEmojiDocumentIDs...)
 	if stickerDocumentID != nil {
@@ -968,7 +982,8 @@ func (s *Store) postChannelMessage(
 		customEmojiDocumentIDs = append(customEmojiDocumentIDs, additionalIDs...)
 		stickerDocumentIDs = append(stickerDocumentIDs, additionalIDs...)
 	}
-	if err = lockLiveUserStickerDocuments(ctx, qtx, stickerDocumentIDs...); err != nil {
+	quote, err := lockReplyDocuments(ctx, qtx, stickerDocumentIDs, match)
+	if err != nil {
 		return ChannelMessage{}, 0, false, err
 	}
 	if err = validateLiveUserCustomEmojiDocuments(ctx, qtx, customEmojiDocumentIDs...); err != nil {
@@ -1051,24 +1066,6 @@ func (s *Store) postChannelMessage(
 		}
 	}
 
-	// Validate reply_to_msg_id under the lock, before any write. A deleted or
-	// absent post returns ErrMessageInvalid without distinguishing the two cases,
-	// so the channel's post ids are not an existence oracle for another channel.
-	var replyTo *int32
-	if replyToMsgID > 0 {
-		_, verr := qtx.ChannelPostExistsActive(ctx, db.ChannelPostExistsActiveParams{
-			ChannelID: channelID, LocalID: replyToMsgID, UserID: fromID,
-		})
-		if errors.Is(verr, pgx.ErrNoRows) {
-			return ChannelMessage{}, 0, false, ErrMessageInvalid
-		}
-		if verr != nil {
-			return ChannelMessage{}, 0, false, fmt.Errorf("reply_to_msg_id check: %w", verr)
-		}
-		v := int32(replyToMsgID) //nolint:gosec // G115: local_id fits int32 wire space
-		replyTo = &v
-	}
-
 	// The file-reference interlock, taken after channel_state, rights, dedup,
 	// restriction and reply validation, and before the post row exists: this is
 	// the only thing that makes a send and an eraser agree about a file. Without
@@ -1094,10 +1091,12 @@ func (s *Store) postChannelMessage(
 	if err != nil {
 		return ChannelMessage{}, 0, false, fmt.Errorf("bump channel state: %w", err)
 	}
+	quoteText, quoteEntities, quoteOffset := quote.columns()
 	if err = qtx.InsertChannelMessage(ctx, db.InsertChannelMessageParams{
 		ChannelID: channelID, LocalID: b.LocalID, FromID: fromID,
 		Message: text, RandomID: randomID, FileID: fileID, StickerDocumentID: stickerDocumentID,
 		ReplyToMsgID: replyTo, PostAuthor: postAuthor, Entities: entityData,
+		QuoteText: quoteText, QuoteEntities: quoteEntities, QuoteOffset: quoteOffset,
 	}); err != nil {
 		return ChannelMessage{}, 0, false, fmt.Errorf("insert channel message: %w", err)
 	}
@@ -1679,6 +1678,8 @@ func (s *Store) ChannelRepliesWithOffset(
 			ActionType:   *row.ActionType,
 			TtlPeriod:    *row.TtlPeriod,
 			Entities:     row.Entities,
+
+			QuoteText: row.QuoteText, QuoteEntities: row.QuoteEntities, QuoteOffset: row.QuoteOffset,
 		}))
 	}
 	return snapshot, nil

@@ -93,6 +93,8 @@ type Message struct {
 	FwdChannelPost int32
 	// FwdPostAuthor is the source channel post's stored signature, if any.
 	FwdPostAuthor *string
+	// Quote is the part of the reply target this message quotes.
+	Quote Quote
 }
 
 func messageFromRow(r db.Message) Message {
@@ -118,6 +120,7 @@ func messageFromRow(r db.Message) Message {
 		Action:            ChatAction(r.ActionType),
 		ActionUserID:      r.ActionUserID,
 		ReplyToTrusted:    r.ReplyToTrusted,
+		Quote:             quoteFromRow(r.QuoteText, r.QuoteEntities, r.QuoteOffset),
 	}
 	if r.EditDate.Valid {
 		t := r.EditDate.Time
@@ -198,18 +201,21 @@ func messageRowByRandomID(ctx context.Context, q Querier, ownerID, randomID int6
 // positive id must name an active ordinary message in this destination dialog.
 // Returns the sender's stored copy plus both owners' resulting pts.
 //
+// quote names the part of that target the reply quotes. Text the target does not
+// hold is ErrQuoteTextInvalid and nothing is written.
+//
 // A new send to a recipient who blocked the sender is withheld: the sender's
 // copy is written as usual with peer_local_id 0, the recipient gets nothing,
 // and recipientPts is 0. A sender who blocked the recipient gets
 // ErrYouBlockedUser and nothing is written. A resend keeps its stored answer.
 func (s *Store) SendMessage(ctx context.Context, fromID, toID int64, text string, randomID, fileID, replyToMsgID int64) (Message, int, int, bool, error) {
-	return s.SendMessageWithEntities(ctx, fromID, toID, text, randomID, fileID, replyToMsgID, nil)
+	return s.SendMessageWithEntities(ctx, fromID, toID, text, randomID, fileID, replyToMsgID, nil, QuoteRequest{})
 }
 
 // SendMessageWithEntities stores the same entity spans on both owner rows so
 // send replies, updates and history all render one canonical message.
-func (s *Store) SendMessageWithEntities(ctx context.Context, fromID, toID int64, text string, randomID, fileID, replyToMsgID int64, entities []PollDescriptionEntity) (sender Message, senderPts, recipientPts int, dup bool, err error) {
-	return s.sendMessageWithMediaEntities(ctx, fromID, toID, text, randomID, fileID, nil, replyToMsgID, entities, false)
+func (s *Store) SendMessageWithEntities(ctx context.Context, fromID, toID int64, text string, randomID, fileID, replyToMsgID int64, entities []PollDescriptionEntity, quote QuoteRequest) (sender Message, senderPts, recipientPts int, dup bool, err error) {
+	return s.sendMessageWithMediaEntities(ctx, fromID, toID, text, randomID, fileID, nil, replyToMsgID, entities, quote, false)
 }
 
 // SendBotMessage sends a Bot API text message through the regular two-sided
@@ -219,7 +225,7 @@ func (s *Store) SendBotMessage(ctx context.Context, botID, userID int64, text st
 	if botID <= 0 || userID <= 0 || botID == userID {
 		return Message{}, 0, 0, ErrBotRecipientForbidden
 	}
-	sender, senderPts, recipientPts, _, err := s.sendMessageWithMediaEntities(ctx, botID, userID, text, randomID, 0, nil, 0, nil, true)
+	sender, senderPts, recipientPts, _, err := s.sendMessageWithMediaEntities(ctx, botID, userID, text, randomID, 0, nil, 0, nil, QuoteRequest{}, true)
 	return sender, senderPts, recipientPts, err
 }
 
@@ -261,14 +267,14 @@ func requireBotSendTarget(ctx context.Context, qtx Querier, botID, userID int64)
 
 // SendStickerMessageWithEntities stores a catalogue or live user-set document
 // on each owner row without treating its id as a files-table reference.
-func (s *Store) SendStickerMessageWithEntities(ctx context.Context, fromID, toID int64, text string, randomID, stickerDocumentID, replyToMsgID int64, entities []PollDescriptionEntity) (sender Message, senderPts, recipientPts int, dup bool, err error) {
+func (s *Store) SendStickerMessageWithEntities(ctx context.Context, fromID, toID int64, text string, randomID, stickerDocumentID, replyToMsgID int64, entities []PollDescriptionEntity, quote QuoteRequest) (sender Message, senderPts, recipientPts int, dup bool, err error) {
 	if stickerDocumentID == 0 {
 		return Message{}, 0, 0, false, ErrMessageInvalid
 	}
-	return s.sendMessageWithMediaEntities(ctx, fromID, toID, text, randomID, 0, &stickerDocumentID, replyToMsgID, entities, false)
+	return s.sendMessageWithMediaEntities(ctx, fromID, toID, text, randomID, 0, &stickerDocumentID, replyToMsgID, entities, quote, false)
 }
 
-func (s *Store) sendMessageWithMediaEntities(ctx context.Context, fromID, toID int64, text string, randomID, fileID int64, stickerDocumentID *int64, replyToMsgID int64, entities []PollDescriptionEntity, botSend bool) (sender Message, senderPts, recipientPts int, dup bool, err error) {
+func (s *Store) sendMessageWithMediaEntities(ctx context.Context, fromID, toID int64, text string, randomID, fileID int64, stickerDocumentID *int64, replyToMsgID int64, entities []PollDescriptionEntity, quoteRequest QuoteRequest, botSend bool) (sender Message, senderPts, recipientPts int, dup bool, err error) {
 	entityData, err := EncodeMessageEntities(entities)
 	if err != nil {
 		return Message{}, 0, 0, false, fmt.Errorf("encode message entities: %w", err)
@@ -326,7 +332,12 @@ func (s *Store) sendMessageWithMediaEntities(ctx context.Context, fromID, toID i
 	if stickerDocumentID != nil {
 		stickerDocumentIDs = append(stickerDocumentIDs, *stickerDocumentID)
 	}
-	if err = lockLiveUserStickerDocuments(ctx, qtx, stickerDocumentIDs...); err != nil {
+	target, match, err := dialogReply(ctx, qtx, fromID, PeerTypeUser, toID, replyToMsgID, quoteRequest)
+	if err != nil {
+		return Message{}, 0, 0, false, err
+	}
+	quote, err := lockReplyDocuments(ctx, qtx, stickerDocumentIDs, match)
+	if err != nil {
 		return Message{}, 0, 0, false, err
 	}
 	if err = validateLiveUserCustomEmojiDocuments(ctx, qtx, customEmojiDocumentIDs...); err != nil {
@@ -345,44 +356,26 @@ func (s *Store) sendMessageWithMediaEntities(ctx context.Context, fromID, toID i
 	if botSend && withhold {
 		return Message{}, 0, 0, false, ErrBotBlockedByUser
 	}
-	if replyToMsgID < 0 || replyToMsgID > int64(1<<31-1) {
-		return Message{}, 0, 0, false, ErrMessageInvalid
-	}
-
 	var senderReplyTo, recipientReplyTo *int32
 	var senderReplyTrusted, recipientReplyTrusted bool
-	if replyToMsgID > 0 {
-		target, e := qtx.ActiveOrdinaryMessageInDialog(ctx, db.ActiveOrdinaryMessageInDialogParams{
-			OwnerID: fromID, LocalID: replyToMsgID, PeerType: int16(PeerTypeUser), PeerID: toID,
-		})
-		if errors.Is(e, pgx.ErrNoRows) {
-			return Message{}, 0, 0, false, ErrMessageInvalid
-		}
-		if e != nil {
-			return Message{}, 0, 0, false, fmt.Errorf("reply target: %w", e)
-		}
+	if target != nil {
 		id := int32(target.LocalID) //nolint:gosec // G115: validated Telegram message id fits int32
 		senderReplyTo = &id
 		senderReplyTrusted = true
 
-		if fromID != toID && !withhold && target.PeerLocalID > 0 {
-			recipientTarget, copyErr := qtx.ActiveOrdinaryMessageInDialog(ctx, db.ActiveOrdinaryMessageInDialogParams{
-				OwnerID: toID, LocalID: target.PeerLocalID, PeerType: int16(PeerTypeUser), PeerID: fromID,
-			})
-			switch {
-			case copyErr == nil:
-				if recipientTarget.PeerLocalID == target.LocalID && recipientTarget.FromID == target.FromID {
-					copyID := int32(recipientTarget.LocalID) //nolint:gosec // G115: validated Telegram message id fits int32
-					recipientReplyTo = &copyID
-					recipientReplyTrusted = true
-				}
-			case errors.Is(copyErr, pgx.ErrNoRows):
-				// A recipient without the active reciprocal copy gets no quote.
-			default:
-				return Message{}, 0, 0, false, fmt.Errorf("recipient reply target: %w", copyErr)
+		if fromID != toID && !withhold {
+			copyID, copyErr := recipientReplyID(ctx, qtx, fromID, toID, *target)
+			if copyErr != nil {
+				return Message{}, 0, 0, false, copyErr
+			}
+			if copyID != 0 {
+				id := int32(copyID) //nolint:gosec // G115: validated Telegram message id fits int32
+				recipientReplyTo = &id
+				recipientReplyTrusted = true
 			}
 		}
 	}
+	quoteText, quoteEntities, quoteOffset := quote.columns()
 
 	if err = qtx.EnsureUpdateState(ctx, fromID); err != nil {
 		return Message{}, 0, 0, false, fmt.Errorf("ensure sender state: %w", err)
@@ -406,6 +399,7 @@ func (s *Store) sendMessageWithMediaEntities(ctx context.Context, fromID, toID i
 			FwdFromID:         nil, FwdDate: pgtype.Timestamptz{}, FwdChannelID: nil, FwdChannelPost: nil,
 			ReplyToTrusted: senderReplyTrusted,
 			Entities:       entityData,
+			QuoteText:      quoteText, QuoteEntities: quoteEntities, QuoteOffset: quoteOffset,
 		}); err != nil {
 			return Message{}, 0, 0, false, fmt.Errorf("insert self message: %w", err)
 		}
@@ -447,6 +441,7 @@ func (s *Store) sendMessageWithMediaEntities(ctx context.Context, fromID, toID i
 		FwdFromID:         nil, FwdDate: pgtype.Timestamptz{}, FwdChannelID: nil, FwdChannelPost: nil,
 		ReplyToTrusted: senderReplyTrusted,
 		Entities:       entityData,
+		QuoteText:      quoteText, QuoteEntities: quoteEntities, QuoteOffset: quoteOffset,
 	}); err != nil {
 		return Message{}, 0, 0, false, fmt.Errorf("insert sender message: %w", err)
 	}
@@ -459,6 +454,7 @@ func (s *Store) sendMessageWithMediaEntities(ctx context.Context, fromID, toID i
 	}
 
 	if !withhold {
+		recipientQuoteText, recipientQuoteEntities, recipientQuoteOffset := quote.onTrusted(recipientReplyTrusted).columns()
 		if err = qtx.InsertMessage(ctx, db.InsertMessageParams{
 			OwnerID: toID, LocalID: rb.LocalID, PeerType: int16(PeerTypeUser), PeerID: fromID, FromID: fromID,
 			Message: text, Out: false, RandomID: 0, PeerLocalID: sb.LocalID,
@@ -467,6 +463,7 @@ func (s *Store) sendMessageWithMediaEntities(ctx context.Context, fromID, toID i
 			FwdFromID:         nil, FwdDate: pgtype.Timestamptz{}, FwdChannelID: nil, FwdChannelPost: nil,
 			ReplyToTrusted: recipientReplyTrusted,
 			Entities:       entityData,
+			QuoteText:      recipientQuoteText, QuoteEntities: recipientQuoteEntities, QuoteOffset: recipientQuoteOffset,
 		}); err != nil {
 			return Message{}, 0, 0, false, fmt.Errorf("insert recipient message: %w", err)
 		}
