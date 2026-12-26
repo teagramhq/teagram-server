@@ -70,7 +70,10 @@ SELECT
     top.reply_to_msg_id AS top_reply_to_msg_id,
     COALESCE(top.action_type, 0)::smallint AS top_action_type,
     COALESCE(top.ttl_period, 0)::integer AS top_ttl_period,
-    top.post_author AS top_post_author
+    top.post_author AS top_post_author,
+    top.quote_text AS top_quote_text,
+    top.quote_entities AS top_quote_entities,
+    top.quote_offset AS top_quote_offset
 FROM channels c
 JOIN channel_participants p ON p.channel_id = c.id
 JOIN users AS viewer ON viewer.id = p.user_id AND viewer.deleted_at IS NULL
@@ -94,7 +97,7 @@ CROSS JOIN LATERAL (
 LEFT JOIN LATERAL (
     SELECT cm.local_id, cm.from_id, cm.date, cm.message, cm.edit_date,
            cm.random_id, cm.grouped_id, cm.file_id, cm.sticker_document_id, cm.reply_to_msg_id, cm.action_type,
-           cm.ttl_period, cm.post_author
+           cm.ttl_period, cm.post_author, cm.quote_text, cm.quote_entities, cm.quote_offset
     FROM channel_messages cm
     WHERE cm.channel_id = c.id AND cm.deleted = false
       AND cm.local_id > p.available_min_id

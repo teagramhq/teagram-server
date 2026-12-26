@@ -854,7 +854,7 @@ func TestPublicChannelPollExpiringDuringRead(t *testing.T) {
 	post, poll, _, _, err := s.PostChannelPollAs(ctx, f.channel.ID, creator.ID, 1, "poll", store.PollDraft{
 		Question: []byte("Which?"),
 		Answers:  []store.PollAnswer{{Option: []byte("a"), Text: []byte("A")}, {Option: []byte("b"), Text: []byte("B")}},
-	})
+	}, 0, store.QuoteRequest{})
 	if err != nil || poll.ID == 0 {
 		t.Fatalf("post poll %d: %v", poll.ID, err)
 	}
@@ -943,7 +943,7 @@ func TestPublicChannelPollStatementsDoNotGrowWithPolls(t *testing.T) {
 			if _, _, _, _, err := s.PostChannelPollAs(ctx, f.channel.ID, creator.ID, int64(polls*100+i), "poll", store.PollDraft{
 				Question: []byte("Which?"),
 				Answers:  []store.PollAnswer{{Option: []byte("a"), Text: []byte("A")}, {Option: []byte("b"), Text: []byte("B")}},
-			}); err != nil {
+			}, 0, store.QuoteRequest{}); err != nil {
 				t.Fatalf("post poll: %v", err)
 			}
 		}

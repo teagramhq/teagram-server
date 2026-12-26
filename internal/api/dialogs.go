@@ -244,14 +244,14 @@ func (h *handlers) handleGetDialogs(r *mtproto.Request) (bin.Encoder, error) {
 	tlMsgs := make([]tg.MessageClass, 0, len(tops))
 	for i, m := range tops {
 		if poll, ok := pollViews[m.LocalID]; ok {
-			tlMessage, pollErr := messageToTLWithPoll(m, topCreateUsers[i], files, nil, reactionsByMsg[m.LocalID], poll)
+			tlMessage, pollErr := messageToTLWithPoll(m, topCreateUsers[i], files, reactionsByMsg[m.LocalID], poll)
 			if pollErr != nil {
 				h.log.Error("render dialog poll description", "user_id", r.UserID, "local_id", m.LocalID, "err", pollErr)
 				return nil, errInternal
 			}
 			tlMsgs = append(tlMsgs, tlMessage)
 		} else {
-			tlMsgs = append(tlMsgs, h.messageToTL(m, topCreateUsers[i], files, nil, reactionsByMsg[m.LocalID], h.dcID))
+			tlMsgs = append(tlMsgs, h.messageToTL(m, topCreateUsers[i], files, reactionsByMsg[m.LocalID], h.dcID))
 		}
 	}
 	profile.mark("top message rendering")
@@ -494,13 +494,13 @@ func (h *handlers) peerDialogsToTL(ctx context.Context, snapshot store.PeerDialo
 				}
 			}
 			if poll, ok := pollViews[selected.Message.LocalID]; ok {
-				tlMessage, pollErr := messageToTLWithPoll(*selected.Message, createUsers, media, nil, snapshot.ReactionsByLocalID[selected.Message.LocalID], poll)
+				tlMessage, pollErr := messageToTLWithPoll(*selected.Message, createUsers, media, snapshot.ReactionsByLocalID[selected.Message.LocalID], poll)
 				if pollErr != nil {
 					return nil, pollErr
 				}
 				tlMsgs = append(tlMsgs, tlMessage)
 			} else {
-				tlMsgs = append(tlMsgs, h.messageToTL(*selected.Message, createUsers, media, nil, snapshot.ReactionsByLocalID[selected.Message.LocalID], h.dcID))
+				tlMsgs = append(tlMsgs, h.messageToTL(*selected.Message, createUsers, media, snapshot.ReactionsByLocalID[selected.Message.LocalID], h.dcID))
 			}
 		case selected.ChannelMessage != nil:
 			channel := snapshot.Channels[d.PeerID]

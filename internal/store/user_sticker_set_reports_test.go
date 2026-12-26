@@ -284,7 +284,7 @@ func TestCreateUserStickerSetReportsWaitsForConcurrentMembershipRevocation(t *te
 	if _, err := s.AddChannelMembers(ctx, channel.ID, owner.ID, []int64{reporter.ID}); err != nil {
 		t.Fatalf("add reporter to channel: %v", err)
 	}
-	post, _, _, err := s.PostChannelStickerAsWithEntities(ctx, channel.ID, owner.ID, "cat", 1041, file.ID, 0, nil)
+	post, _, _, err := s.PostChannelStickerAsWithEntities(ctx, channel.ID, owner.ID, "cat", 1041, file.ID, 0, nil, store.QuoteRequest{})
 	if err != nil {
 		t.Fatalf("post sticker to channel: %v", err)
 	}
@@ -374,7 +374,7 @@ func seedReportableSet(t *testing.T, ctx context.Context, s *store.Store, owner 
 // the id of the copy in the reporter's own message space.
 func sendReportableSticker(t *testing.T, ctx context.Context, s *store.Store, owner, reporter store.User, file store.File, randomID int64) int64 {
 	t.Helper()
-	sent, _, _, duplicate, err := s.SendStickerMessageWithEntities(ctx, owner.ID, reporter.ID, "cat", randomID, file.ID, 0, nil)
+	sent, _, _, duplicate, err := s.SendStickerMessageWithEntities(ctx, owner.ID, reporter.ID, "cat", randomID, file.ID, 0, nil, store.QuoteRequest{})
 	if err != nil || duplicate {
 		t.Fatalf("send sticker %d: duplicate %t, err %v", randomID, duplicate, err)
 	}

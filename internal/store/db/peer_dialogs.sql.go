@@ -98,7 +98,7 @@ func (q *Queries) ChatsByIDs(ctx context.Context, chatIds []int64) ([]Chat, erro
 }
 
 const messagesByOwnerLocals = `-- name: MessagesByOwnerLocals :many
-SELECT owner_id, local_id, peer_id, from_id, date, message, out, edit_date, deleted, random_id, peer_local_id, peer_type, fanout_id, action_type, action_user_id, file_id, reply_to_msg_id, fwd_from_id, fwd_date, fwd_channel_id, fwd_channel_post, message_tsv, reply_to_trusted, grouped_id, fwd_post_author, ttl_period, expires_at, entities, sticker_document_id FROM messages
+SELECT owner_id, local_id, peer_id, from_id, date, message, out, edit_date, deleted, random_id, peer_local_id, peer_type, fanout_id, action_type, action_user_id, file_id, reply_to_msg_id, fwd_from_id, fwd_date, fwd_channel_id, fwd_channel_post, message_tsv, reply_to_trusted, grouped_id, fwd_post_author, ttl_period, expires_at, entities, sticker_document_id, quote_text, quote_entities, quote_offset FROM messages
 WHERE owner_id = $1::bigint
   AND local_id = ANY($2::bigint[])
   AND deleted = false
@@ -149,6 +149,9 @@ func (q *Queries) MessagesByOwnerLocals(ctx context.Context, arg MessagesByOwner
 			&i.ExpiresAt,
 			&i.Entities,
 			&i.StickerDocumentID,
+			&i.QuoteText,
+			&i.QuoteEntities,
+			&i.QuoteOffset,
 		); err != nil {
 			return nil, err
 		}
@@ -200,7 +203,10 @@ SELECT
     top.reply_to_msg_id AS top_reply_to_msg_id,
     COALESCE(top.action_type, 0)::smallint AS top_action_type,
     COALESCE(top.ttl_period, 0)::integer AS top_ttl_period,
-    top.post_author AS top_post_author
+    top.post_author AS top_post_author,
+    top.quote_text AS top_quote_text,
+    top.quote_entities AS top_quote_entities,
+    top.quote_offset AS top_quote_offset
 FROM channels c
 JOIN channel_participants p ON p.channel_id = c.id
 JOIN users AS viewer ON viewer.id = p.user_id AND viewer.deleted_at IS NULL
@@ -224,7 +230,7 @@ CROSS JOIN LATERAL (
 LEFT JOIN LATERAL (
     SELECT cm.local_id, cm.from_id, cm.date, cm.message, cm.edit_date,
            cm.random_id, cm.grouped_id, cm.file_id, cm.sticker_document_id, cm.reply_to_msg_id, cm.action_type,
-           cm.ttl_period, cm.post_author
+           cm.ttl_period, cm.post_author, cm.quote_text, cm.quote_entities, cm.quote_offset
     FROM channel_messages cm
     WHERE cm.channel_id = c.id AND cm.deleted = false
       AND cm.local_id > p.available_min_id
@@ -282,6 +288,9 @@ type PeerChannelDialogsForOwnerRow struct {
 	TopActionType                 int16
 	TopTtlPeriod                  int32
 	TopPostAuthor                 *string
+	TopQuoteText                  *string
+	TopQuoteEntities              []byte
+	TopQuoteOffset                *int32
 }
 
 // PeerChannelDialogsForOwner is the channel counterpart of
@@ -338,6 +347,9 @@ func (q *Queries) PeerChannelDialogsForOwner(ctx context.Context, arg PeerChanne
 			&i.TopActionType,
 			&i.TopTtlPeriod,
 			&i.TopPostAuthor,
+			&i.TopQuoteText,
+			&i.TopQuoteEntities,
+			&i.TopQuoteOffset,
 		); err != nil {
 			return nil, err
 		}

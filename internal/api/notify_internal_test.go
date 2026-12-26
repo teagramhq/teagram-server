@@ -2284,7 +2284,7 @@ func TestDeliverChannelPollVoteUsesEachMembersHistoryFloor(t *testing.T) {
 	post, poll, _, duplicate, err := s.PostChannelPollAs(ctx, channel.ID, creator.ID, 224241, "old poll", store.PollDraft{
 		Question: []byte("Question?"),
 		Answers:  []store.PollAnswer{{Option: []byte("a"), Text: []byte("A")}, {Option: []byte("b"), Text: []byte("B")}},
-	})
+	}, 0, store.QuoteRequest{})
 	if err != nil || duplicate {
 		t.Fatalf("post poll: duplicate=%v err=%v", duplicate, err)
 	}

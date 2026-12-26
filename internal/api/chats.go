@@ -143,7 +143,7 @@ func (h *handlers) chatUpdate(ctx context.Context, callerID int64, edit store.Ch
 	return &tg.Updates{
 		Updates: []tg.UpdateClass{
 			&tg.UpdateNewMessage{
-				Message:  h.messageToTL(sender, createUsers, files, nil, nil, h.dcID),
+				Message:  h.messageToTL(sender, createUsers, files, nil, h.dcID),
 				Pts:      perOwner[callerID],
 				PtsCount: 1,
 			},

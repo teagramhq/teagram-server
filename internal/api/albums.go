@@ -73,12 +73,10 @@ func (h *handlers) handleSendMultiMediaAfterReplyOnConn(c *mtproto.Conn, r *mtpr
 			return nil, nil, nil, err
 		}
 	}
-	var replyToMsgID int64
-	if peerType == store.PeerTypeChannel {
-		replyTo, hasReplyTo := req.GetReplyTo()
-		if replyToMsgID, err = replyToMessageID(replyTo, hasReplyTo, peerType, toID, r.UserID); err != nil {
-			return nil, nil, nil, err
-		}
+	replyTo, hasReplyTo := req.GetReplyTo()
+	replyToMsgID, err := replyToMessageID(replyTo, hasReplyTo, peerType, toID, r.UserID)
+	if err != nil {
+		return nil, nil, nil, err
 	}
 
 	randomIDs := make([]int64, len(items))
@@ -162,10 +160,13 @@ func (h *handlers) handleSendMultiMediaAfterReplyOnConn(c *mtproto.Conn, r *mtpr
 		h.log.Error("album grouped id", "err", err)
 		return nil, nil, nil, errInternal
 	}
-	album := store.AlbumSend{FromID: r.UserID, Items: items, GroupedID: groupedID, GrantTTL: h.uploadGrantTTL}
+	album := store.AlbumSend{
+		FromID: r.UserID, Items: items, GroupedID: groupedID, GrantTTL: h.uploadGrantTTL,
+		ReplyToMsgID: replyToMsgID, Quote: replyQuote(replyTo),
+	}
 
 	if peerType == store.PeerTypeChannel {
-		result, postErr := h.store.PostChannelAlbumAs(r.Ctx, toID, replyToMsgID, album, demoGeneralChatRateLimitCharges...)
+		result, postErr := h.store.PostChannelAlbumAs(r.Ctx, toID, album, demoGeneralChatRateLimitCharges...)
 		if postErr != nil {
 			if replay, ok := h.retryCommittedChannelAlbum(r, toID, randomIDs); ok {
 				return h.channelAlbumResponse(r, toID, replay)
@@ -196,6 +197,10 @@ func (h *handlers) handleSendMultiMediaAfterReplyOnConn(c *mtproto.Conn, r *mtpr
 			return nil, nil, nil, errPeerIDInvalid
 		case errors.Is(err, store.ErrChatWriteForbidden):
 			return nil, nil, nil, errChatWriteForbidden
+		case errors.Is(err, store.ErrMessageInvalid):
+			return nil, nil, nil, errMessageIDInvalid
+		case errors.Is(err, store.ErrQuoteTextInvalid):
+			return nil, nil, nil, errQuoteTextInvalid
 		case errors.Is(err, store.ErrYouBlockedUser):
 			return nil, nil, nil, errYouBlockedUser
 		}
@@ -356,6 +361,8 @@ func (h *handlers) channelAlbumError(r *mtproto.Request, channelID int64, err er
 		return errChatWriteForbidden
 	case errors.Is(err, store.ErrMessageInvalid):
 		return errMessageIDInvalid
+	case errors.Is(err, store.ErrQuoteTextInvalid):
+		return errQuoteTextInvalid
 	case errors.Is(err, store.ErrMediaInvalid), errors.Is(err, store.ErrFileMissing), errors.Is(err, store.ErrRandomIDDuplicate):
 		return errMediaInvalid
 	}
@@ -409,7 +416,7 @@ func (h *handlers) userAlbumUpdates(r *mtproto.Request, peerType store.PeerType,
 	for i, message := range album.Messages {
 		res.Updates = append(res.Updates, &tg.UpdateMessageID{ID: int(message.LocalID), RandomID: message.RandomID})
 		res.Updates = append(res.Updates, &tg.UpdateNewMessage{
-			Message: h.messageToTL(message, nil, files, nil, nil, h.dcID), Pts: album.Pts[i], PtsCount: 1,
+			Message: h.messageToTL(message, nil, files, nil, h.dcID), Pts: album.Pts[i], PtsCount: 1,
 		})
 	}
 	if peerType == store.PeerTypeChat {

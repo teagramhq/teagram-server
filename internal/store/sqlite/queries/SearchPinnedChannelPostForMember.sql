@@ -2,7 +2,7 @@
 SELECT post.channel_id, post.local_id, post.from_id, post.date, post.message,
        post.edit_date, post.deleted, post.random_id, post.grouped_id,
        post.file_id, post.sticker_document_id, post.reply_to_msg_id,
-       post.action_type, post.ttl_period, post.post_author, post.entities
+       post.action_type, post.ttl_period, post.post_author, post.entities, post.quote_text, post.quote_entities, post.quote_offset
 FROM channels c
 JOIN channel_participants participant
   ON participant.channel_id = c.id

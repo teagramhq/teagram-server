@@ -71,6 +71,9 @@ func (q *Queries) ActiveOrdinaryMessageInDialog(ctx context.Context, arg ActiveO
 		&i.ExpiresAt,
 		&i.Entities,
 		&i.StickerDocumentID,
+		&i.QuoteText,
+		&i.QuoteEntities,
+		&i.QuoteOffset,
 	)
 	return i, err
 }
@@ -209,6 +212,9 @@ func (q *Queries) ChatMessageCopiesForDeletion(ctx context.Context, arg ChatMess
 			&i.ExpiresAt,
 			&i.Entities,
 			&i.StickerDocumentID,
+			&i.QuoteText,
+			&i.QuoteEntities,
+			&i.QuoteOffset,
 		); err != nil {
 			return nil, err
 		}
@@ -558,6 +564,9 @@ func (q *Queries) DeleteHistoryBatch(ctx context.Context, arg DeleteHistoryBatch
 			&i.ExpiresAt,
 			&i.Entities,
 			&i.StickerDocumentID,
+			&i.QuoteText,
+			&i.QuoteEntities,
+			&i.QuoteOffset,
 		); err != nil {
 			return nil, err
 		}
@@ -671,6 +680,9 @@ func (q *Queries) HistoryPage(ctx context.Context, arg HistoryPageParams) ([]Mes
 			&i.ExpiresAt,
 			&i.Entities,
 			&i.StickerDocumentID,
+			&i.QuoteText,
+			&i.QuoteEntities,
+			&i.QuoteOffset,
 		); err != nil {
 			return nil, err
 		}
@@ -751,6 +763,9 @@ func (q *Queries) HistoryPageByDate(ctx context.Context, arg HistoryPageByDatePa
 			&i.ExpiresAt,
 			&i.Entities,
 			&i.StickerDocumentID,
+			&i.QuoteText,
+			&i.QuoteEntities,
+			&i.QuoteOffset,
 		); err != nil {
 			return nil, err
 		}
@@ -868,6 +883,9 @@ type HistoryPageByDateAroundRow struct {
 	ExpiresAt         pgtype.Timestamptz
 	Entities          []byte
 	StickerDocumentID *int64
+	QuoteText         *string
+	QuoteEntities     []byte
+	QuoteOffset       *int32
 }
 
 // HistoryPageByDateAround shifts negative add_offset across the date anchor
@@ -920,6 +938,9 @@ func (q *Queries) HistoryPageByDateAround(ctx context.Context, arg HistoryPageBy
 			&i.ExpiresAt,
 			&i.Entities,
 			&i.StickerDocumentID,
+			&i.QuoteText,
+			&i.QuoteEntities,
+			&i.QuoteOffset,
 		); err != nil {
 			return nil, err
 		}
@@ -935,9 +956,11 @@ const insertMessage = `-- name: InsertMessage :exec
 INSERT INTO messages (owner_id, local_id, peer_type, peer_id, from_id, message, out, random_id, peer_local_id,
                       fanout_id, action_type, action_user_id, file_id, sticker_document_id, reply_to_msg_id,
                       fwd_from_id, fwd_date, fwd_channel_id, fwd_channel_post,
-                      fwd_post_author, reply_to_trusted, ttl_period, entities, grouped_id)
+                      fwd_post_author, reply_to_trusted, ttl_period, entities, grouped_id,
+                      quote_text, quote_entities, quote_offset)
 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22,
-        CAST(NULLIF(CAST(?23 AS TEXT), '') AS TEXT), CAST(?24 AS INTEGER));
+        CAST(NULLIF(CAST(?23 AS TEXT), '') AS TEXT), CAST(?24 AS INTEGER),
+        CAST(?25 AS TEXT), CAST(NULLIF(CAST(?26 AS TEXT), '') AS TEXT), CAST(?27 AS INTEGER));
 
 
 
@@ -969,6 +992,9 @@ type InsertMessageParams struct {
 	TtlPeriod         int32
 	Entities          string
 	GroupedID         *int64
+	QuoteText         *string
+	QuoteEntities     string
+	QuoteOffset       *int32
 }
 
 func (q *Queries) InsertMessage(ctx context.Context, arg InsertMessageParams) error {
@@ -997,6 +1023,9 @@ func (q *Queries) InsertMessage(ctx context.Context, arg InsertMessageParams) er
 		arg.TtlPeriod,
 		arg.Entities,
 		arg.GroupedID,
+		arg.QuoteText,
+		arg.QuoteEntities,
+		arg.QuoteOffset,
 	)
 	return err
 }
@@ -1169,6 +1198,9 @@ func (q *Queries) MessageByOwnerLocal(ctx context.Context, arg MessageByOwnerLoc
 		&i.ExpiresAt,
 		&i.Entities,
 		&i.StickerDocumentID,
+		&i.QuoteText,
+		&i.QuoteEntities,
+		&i.QuoteOffset,
 	)
 	return i, err
 }
@@ -1220,6 +1252,9 @@ func (q *Queries) MessageByRandomID(ctx context.Context, arg MessageByRandomIDPa
 		&i.ExpiresAt,
 		&i.Entities,
 		&i.StickerDocumentID,
+		&i.QuoteText,
+		&i.QuoteEntities,
+		&i.QuoteOffset,
 	)
 	return i, err
 }
@@ -1371,6 +1406,9 @@ func (q *Queries) MessagesByFanout(ctx context.Context, fanoutID int64) ([]Messa
 			&i.ExpiresAt,
 			&i.Entities,
 			&i.StickerDocumentID,
+			&i.QuoteText,
+			&i.QuoteEntities,
+			&i.QuoteOffset,
 		); err != nil {
 			return nil, err
 		}
@@ -1532,6 +1570,9 @@ func (q *Queries) SearchFilteredMessagesPage(ctx context.Context, arg SearchFilt
 			&i.ExpiresAt,
 			&i.Entities,
 			&i.StickerDocumentID,
+			&i.QuoteText,
+			&i.QuoteEntities,
+			&i.QuoteOffset,
 		); err != nil {
 			return nil, err
 		}
@@ -1688,6 +1729,9 @@ func (q *Queries) SearchFilteredMessagesPageAround(ctx context.Context, arg Sear
 			&i.ExpiresAt,
 			&i.Entities,
 			&i.StickerDocumentID,
+			&i.QuoteText,
+			&i.QuoteEntities,
+			&i.QuoteOffset,
 		); err != nil {
 			return nil, err
 		}
@@ -1769,6 +1813,9 @@ func (q *Queries) SearchMessages(ctx context.Context, arg SearchMessagesParams) 
 			&i.ExpiresAt,
 			&i.Entities,
 			&i.StickerDocumentID,
+			&i.QuoteText,
+			&i.QuoteEntities,
+			&i.QuoteOffset,
 		); err != nil {
 			return nil, err
 		}
@@ -1853,6 +1900,9 @@ func (q *Queries) SearchMessagesByPostings(ctx context.Context, arg SearchMessag
 			&i.ExpiresAt,
 			&i.Entities,
 			&i.StickerDocumentID,
+			&i.QuoteText,
+			&i.QuoteEntities,
+			&i.QuoteOffset,
 		); err != nil {
 			return nil, err
 		}

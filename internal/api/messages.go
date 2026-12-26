@@ -395,6 +395,17 @@ func replyToMessageID(replyTo tg.InputReplyToClass, present bool, peerType store
 	return 0, nil
 }
 
+// replyQuote reads which part of the reply target the client selected. Its
+// quote_entities are never read: the stored quote takes the target's own
+// formatting, so nobody can put a link on someone else's words.
+func replyQuote(replyTo tg.InputReplyToClass) store.QuoteRequest {
+	rep, ok := replyTo.(*tg.InputReplyToMessage)
+	if !ok {
+		return store.QuoteRequest{}
+	}
+	return store.QuoteRequest{Text: rep.QuoteText, Offset: rep.QuoteOffset}
+}
+
 // handleSendMessage is the direct handler entry used by tests and callers that
 // do not write an RPC result. The dispatcher uses handleSendMessageAfterReply
 // so the sender notification is published only after that result reaches the
@@ -480,7 +491,7 @@ func (h *handlers) handleSendMessageAfterReplyOnConn(c *mtproto.Conn, r *mtproto
 			res := &tg.Updates{
 				Updates: []tg.UpdateClass{
 					&tg.UpdateMessageID{ID: int(existing.LocalID), RandomID: req.RandomID},
-					&tg.UpdateNewMessage{Message: h.messageToTL(existing, nil, nil, nil, nil, h.dcID), Pts: pts, PtsCount: 1},
+					&tg.UpdateNewMessage{Message: h.messageToTL(existing, nil, nil, nil, h.dcID), Pts: pts, PtsCount: 1},
 				},
 				Users: users,
 				Date:  int(existing.Date.Unix()),
@@ -505,7 +516,7 @@ func (h *handlers) handleSendMessageAfterReplyOnConn(c *mtproto.Conn, r *mtproto
 	}
 
 	attempt := beginSenderRPC(c, r)
-	sender, senderPts, recipientPts, duplicate, err := h.store.SendMessageWithEntities(r.Ctx, r.UserID, toID, req.Message, req.RandomID, 0, replyToMsgID, messageEntities)
+	sender, senderPts, recipientPts, duplicate, err := h.store.SendMessageWithEntities(r.Ctx, r.UserID, toID, req.Message, req.RandomID, 0, replyToMsgID, messageEntities, replyQuote(replyTo))
 	if err != nil {
 		if errors.Is(err, store.ErrRandomIDExpired) {
 			clearSenderRPC(attempt)
@@ -518,6 +529,10 @@ func (h *handlers) handleSendMessageAfterReplyOnConn(c *mtproto.Conn, r *mtproto
 		if errors.Is(err, store.ErrMessageInvalid) {
 			clearSenderRPC(attempt)
 			return nil, nil, nil, errMessageIDInvalid
+		}
+		if errors.Is(err, store.ErrQuoteTextInvalid) {
+			clearSenderRPC(attempt)
+			return nil, nil, nil, errQuoteTextInvalid
 		}
 		if errors.Is(err, store.ErrUserDeleted) {
 			clearSenderRPC(attempt)
@@ -562,7 +577,7 @@ func (h *handlers) handleSendMessageAfterReplyOnConn(c *mtproto.Conn, r *mtproto
 		Updates: []tg.UpdateClass{
 			&tg.UpdateMessageID{ID: int(sender.LocalID), RandomID: req.RandomID},
 			// sendMessage never carries media; the media send path builds its own reply.
-			&tg.UpdateNewMessage{Message: h.messageToTL(sender, nil, nil, nil, nil, h.dcID), Pts: senderPts, PtsCount: 1},
+			&tg.UpdateNewMessage{Message: h.messageToTL(sender, nil, nil, nil, h.dcID), Pts: senderPts, PtsCount: 1},
 		},
 		Users: users,
 		Date:  int(sender.Date.Unix()),
@@ -656,7 +671,7 @@ func (h *handlers) sendChatMessageAfterReplyOnConn(c *mtproto.Conn, r *mtproto.R
 			return &tg.Updates{
 				Updates: []tg.UpdateClass{
 					&tg.UpdateMessageID{ID: int(existing.LocalID), RandomID: req.RandomID},
-					&tg.UpdateNewMessage{Message: h.messageToTL(existing, nil, nil, nil, nil, h.dcID), Pts: pts, PtsCount: 1},
+					&tg.UpdateNewMessage{Message: h.messageToTL(existing, nil, nil, nil, h.dcID), Pts: pts, PtsCount: 1},
 				},
 				Users: users,
 				Chats: chats,
@@ -681,7 +696,7 @@ func (h *handlers) sendChatMessageAfterReplyOnConn(c *mtproto.Conn, r *mtproto.R
 	attempt := beginSenderRPC(c, r)
 	sender, perOwner, _, err := h.store.SendChatMessage(r.Ctx, store.FanOut{
 		ChatID: chatID, FromID: r.UserID, Text: req.Message, RandomID: req.RandomID,
-		ReplyToMsgID: replyToMsgID, Entities: entities,
+		ReplyToMsgID: replyToMsgID, Quote: replyQuote(req.ReplyTo), Entities: entities,
 	})
 	if errors.Is(err, store.ErrNotMember) {
 		clearSenderRPC(attempt)
@@ -698,6 +713,10 @@ func (h *handlers) sendChatMessageAfterReplyOnConn(c *mtproto.Conn, r *mtproto.R
 	if errors.Is(err, store.ErrMessageInvalid) {
 		clearSenderRPC(attempt)
 		return nil, nil, nil, errMessageIDInvalid
+	}
+	if errors.Is(err, store.ErrQuoteTextInvalid) {
+		clearSenderRPC(attempt)
+		return nil, nil, nil, errQuoteTextInvalid
 	}
 	if errors.Is(err, store.ErrChatWriteForbidden) {
 		clearSenderRPC(attempt)
@@ -743,7 +762,7 @@ func (h *handlers) sendChatMessageAfterReplyOnConn(c *mtproto.Conn, r *mtproto.R
 		Updates: []tg.UpdateClass{
 			&tg.UpdateMessageID{ID: int(sender.LocalID), RandomID: req.RandomID},
 			// sendMessage never carries media; the media send path builds its own reply.
-			&tg.UpdateNewMessage{Message: h.messageToTL(sender, nil, nil, nil, nil, h.dcID), Pts: senderPts, PtsCount: 1},
+			&tg.UpdateNewMessage{Message: h.messageToTL(sender, nil, nil, nil, h.dcID), Pts: senderPts, PtsCount: 1},
 		},
 		Users: users,
 		Chats: chats,
@@ -910,14 +929,14 @@ func (h *handlers) handleGetHistory(r *mtproto.Request) (bin.Encoder, error) {
 	tlMsgs := make([]tg.MessageClass, len(msgs))
 	for i, m := range msgs {
 		if poll, ok := pollViews[m.LocalID]; ok {
-			tlMessage, pollErr := messageToTLWithPoll(m, nil, files, nil, reactionsByMsg[m.LocalID], poll)
+			tlMessage, pollErr := messageToTLWithPoll(m, nil, files, reactionsByMsg[m.LocalID], poll)
 			if pollErr != nil {
 				h.log.Error("render history poll description", "user_id", r.UserID, "local_id", m.LocalID, "err", pollErr)
 				return nil, errInternal
 			}
 			tlMsgs[i] = tlMessage
 		} else {
-			tlMsgs[i] = h.messageToTL(m, nil, files, nil, reactionsByMsg[m.LocalID], h.dcID)
+			tlMsgs[i] = h.messageToTL(m, nil, files, reactionsByMsg[m.LocalID], h.dcID)
 		}
 	}
 	var users []tg.UserClass
@@ -1015,14 +1034,14 @@ func (h *handlers) handleGetMessages(r *mtproto.Request) (bin.Encoder, error) {
 		message := *result.Message
 		createUsers := snapshot.CreateUsersByLocalID[message.LocalID]
 		if poll, ok := snapshot.Polls[message.LocalID]; ok {
-			tlMessage, renderErr := messageToTLWithPoll(message, createUsers, media, nil, snapshot.ReactionsByLocalID[message.LocalID], poll)
+			tlMessage, renderErr := messageToTLWithPoll(message, createUsers, media, snapshot.ReactionsByLocalID[message.LocalID], poll)
 			if renderErr != nil {
 				h.log.Error("render get message poll", "user_id", r.UserID, "local_id", message.LocalID, "err", renderErr)
 				return nil, errInternal
 			}
 			tlMessages[i] = tlMessage
 		} else {
-			tlMessages[i] = h.messageToTL(message, createUsers, media, nil, snapshot.ReactionsByLocalID[message.LocalID], h.dcID)
+			tlMessages[i] = h.messageToTL(message, createUsers, media, snapshot.ReactionsByLocalID[message.LocalID], h.dcID)
 		}
 	}
 	return &tg.MessagesMessages{Messages: tlMessages, Users: users, Chats: chats}, nil
@@ -1145,14 +1164,14 @@ func (h *handlers) chatHistory(r *mtproto.Request, snapshot store.ChatHistorySna
 	tlMsgs := make([]tg.MessageClass, len(msgs))
 	for i, m := range msgs {
 		if poll, ok := pollViews[m.LocalID]; ok {
-			tlMessage, pollErr := messageToTLWithPoll(m, createUsers, files, nil, reactionsByMsg[m.LocalID], poll)
+			tlMessage, pollErr := messageToTLWithPoll(m, createUsers, files, reactionsByMsg[m.LocalID], poll)
 			if pollErr != nil {
 				h.log.Error("render chat history poll description", "user_id", r.UserID, "local_id", m.LocalID, "err", pollErr)
 				return nil, errInternal
 			}
 			tlMsgs[i] = tlMessage
 		} else {
-			tlMsgs[i] = h.messageToTL(m, createUsers, files, nil, reactionsByMsg[m.LocalID], h.dcID)
+			tlMsgs[i] = h.messageToTL(m, createUsers, files, reactionsByMsg[m.LocalID], h.dcID)
 		}
 	}
 	users, err := h.renderUsers(r.Ctx, snapshot.Users, r.UserID, snapshot.EntitledUsers, nil)
@@ -1357,7 +1376,7 @@ func (h *handlers) handleEditMessageAfterReplyOnConn(c *mtproto.Conn, r *mtproto
 	}
 	res := &tg.Updates{
 		Updates: []tg.UpdateClass{
-			&tg.UpdateEditMessage{Message: h.messageToTL(edited, nil, files, nil, nil, h.dcID), Pts: newPts, PtsCount: 1},
+			&tg.UpdateEditMessage{Message: h.messageToTL(edited, nil, files, nil, h.dcID), Pts: newPts, PtsCount: 1},
 		},
 		Users: users,
 		Date:  int(time.Now().Unix()),
@@ -2331,7 +2350,7 @@ func (h *handlers) forwardReply(r *mtproto.Request, destPeerType store.PeerType,
 	for i, fm := range sentMsgs {
 		updates = append(updates,
 			&tg.UpdateMessageID{ID: int(fm.Message.LocalID), RandomID: randomIDs[i]},
-			&tg.UpdateNewMessage{Message: h.messageToTL(fm.Message, nil, files, nil, nil, h.dcID), Pts: fm.Pts, PtsCount: 1},
+			&tg.UpdateNewMessage{Message: h.messageToTL(fm.Message, nil, files, nil, h.dcID), Pts: fm.Pts, PtsCount: 1},
 		)
 	}
 	date := time.Now().Unix()
@@ -2744,14 +2763,14 @@ func (h *handlers) handleSearch(r *mtproto.Request) (bin.Encoder, error) {
 	tlMsgs := make([]tg.MessageClass, len(msgs))
 	for i, m := range msgs {
 		if poll, ok := pollViews[m.LocalID]; ok {
-			tlMessage, pollErr := messageToTLWithPoll(m, nil, files, nil, nil, poll)
+			tlMessage, pollErr := messageToTLWithPoll(m, nil, files, nil, poll)
 			if pollErr != nil {
 				h.log.Error("render search poll description", "user_id", r.UserID, "local_id", m.LocalID, "err", pollErr)
 				return nil, errInternal
 			}
 			tlMsgs[i] = tlMessage
 		} else {
-			tlMsgs[i] = h.messageToTL(m, nil, files, nil, nil, h.dcID)
+			tlMsgs[i] = h.messageToTL(m, nil, files, nil, h.dcID)
 		}
 	}
 
@@ -2810,14 +2829,14 @@ func (h *handlers) chatSearch(
 	authors := map[int64]bool{r.UserID: true}
 	for i, m := range msgs {
 		if poll, ok := pollViews[m.LocalID]; ok {
-			tlMessage, pollErr := messageToTLWithPoll(m, createUsers, files, nil, nil, poll)
+			tlMessage, pollErr := messageToTLWithPoll(m, createUsers, files, nil, poll)
 			if pollErr != nil {
 				h.log.Error("render chat search poll description", "user_id", r.UserID, "local_id", m.LocalID, "err", pollErr)
 				return nil, errInternal
 			}
 			tlMsgs[i] = tlMessage
 		} else {
-			tlMsgs[i] = h.messageToTL(m, createUsers, files, nil, nil, h.dcID)
+			tlMsgs[i] = h.messageToTL(m, createUsers, files, nil, h.dcID)
 		}
 		authors[m.FromID] = true
 		switch m.Action {

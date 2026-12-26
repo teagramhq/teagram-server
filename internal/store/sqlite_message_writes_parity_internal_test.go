@@ -290,6 +290,7 @@ func TestSQLiteGeneratedBulkMessageMethodsWriteRows(t *testing.T) {
 		PeerIds: []int64{peer.ID}, FromID: owner.ID, Texts: []string{"generated album"},
 		Outs: []bool{true}, RandomIds: []int64{32}, PeerLocalIds: []int64{33},
 		FanoutIds: []int64{34001}, FileIds: []int64{file.ID}, GroupedID: 35, Entities: []string{""},
+		ReplyToMsgIds: []int32{0}, QuoteTexts: []string{""}, QuoteEntities: []string{""}, QuoteOffsets: []int32{-1},
 	}); err != nil {
 		t.Fatalf("generated album insert: %v", err)
 	}
@@ -304,6 +305,7 @@ func TestSQLiteGeneratedBulkMessageMethodsWriteRows(t *testing.T) {
 		PeerIds: []int64{peer.ID, peer.ID}, FromID: owner.ID, Texts: []string{"short file album", "short file album tail"},
 		Outs: []bool{true, true}, RandomIds: []int64{34, 35}, PeerLocalIds: []int64{36, 37},
 		FanoutIds: []int64{34002, 34003}, FileIds: []int64{file.ID, file.ID}, GroupedID: 38, Entities: []string{"[]"},
+		ReplyToMsgIds: []int32{0, 0}, QuoteTexts: []string{"", ""}, QuoteEntities: []string{"", ""}, QuoteOffsets: []int32{-1, -1},
 	}); err != nil {
 		t.Fatalf("generated album insert with nullable array tails: %v", err)
 	}
@@ -586,6 +588,7 @@ func TestAlbumMessageWriteQueriesMatchPostgres(t *testing.T) {
 			Outs: []bool{true, true, true}, RandomIds: []int64{8101, 8102, 8103},
 			PeerLocalIds: []int64{11, 12, 13}, FanoutIds: []int64{81001, 81002, 81003},
 			FileIds: fileIDs, GroupedID: 9101, Entities: entities,
+			ReplyToMsgIds: []int32{0, 0, 0}, QuoteTexts: []string{"", "", ""}, QuoteEntities: []string{"", "", ""}, QuoteOffsets: []int32{-1, -1, -1},
 		}
 		if err := insertMessageWriteAlbum(t, ctx, s, arg); err != nil {
 			t.Fatalf("insert album messages: %v", err)
@@ -595,6 +598,7 @@ func TestAlbumMessageWriteQueriesMatchPostgres(t *testing.T) {
 			PeerIds: []int64{}, FromID: sender.ID, Texts: []string{}, Outs: []bool{},
 			RandomIds: []int64{}, PeerLocalIds: []int64{}, FanoutIds: []int64{},
 			FileIds: []int64{}, GroupedID: 9102, Entities: []string{},
+			ReplyToMsgIds: []int32{}, QuoteTexts: []string{}, QuoteEntities: []string{}, QuoteOffsets: []int32{},
 		}); err != nil {
 			t.Fatalf("insert empty album: %v", err)
 		}
@@ -618,6 +622,7 @@ func TestAlbumMessageWriteQueriesMatchPostgres(t *testing.T) {
 			Outs: []bool{true, true}, RandomIds: []int64{8104, 8105},
 			PeerLocalIds: []int64{14, 15}, FanoutIds: []int64{81004, 81005},
 			FileIds: fileIDs, GroupedID: 9102, Entities: []string{boldEntities},
+			ReplyToMsgIds: []int32{0, 0}, QuoteTexts: []string{"", ""}, QuoteEntities: []string{"", ""}, QuoteOffsets: []int32{-1, -1},
 		}); err != nil {
 			t.Fatalf("insert album with missing trailing entity: %v", err)
 		}
@@ -1287,9 +1292,9 @@ func TestAlbumRowsWriteInterleavedOwnerCopiesMatchPostgres(t *testing.T) {
 			senderLocal := int64(101 + i)
 			recipientLocal := int64(201 + i)
 			rows.add(sender.ID, senderLocal, recipient.ID, int64(3101+i), recipientLocal,
-				0, files[i], int64(11+i), texts[i], entities[i], true)
+				0, files[i], int64(11+i), texts[i], entities[i], true, 0, Quote{})
 			rows.add(recipient.ID, recipientLocal, sender.ID, 0, senderLocal,
-				0, files[i], int64(21+i), texts[i], entities[i], false)
+				0, files[i], int64(21+i), texts[i], entities[i], false, 0, Quote{})
 		}
 		return albumFixture{sender: sender, recipient: recipient, files: files, texts: texts, entities: entities, rows: rows}
 	}
@@ -2255,6 +2260,7 @@ func TestBulkMessageWritesRejectMismatchedParallelArrays(t *testing.T) {
 					FromID: dialect.owner.ID, Texts: []string{"first", "second"}, Outs: []bool{true, true},
 					RandomIds: []int64{randomID, randomID + 1}, PeerLocalIds: []int64{11, 12}, FanoutIds: []int64{0, 0},
 					FileIds: fileIDs, GroupedID: 9101, Entities: []string{"", ""},
+					ReplyToMsgIds: []int32{0, 0}, QuoteTexts: []string{"", ""}, QuoteEntities: []string{"", ""}, QuoteOffsets: []int32{-1, -1},
 				}
 			}
 			for caseID, mismatch := range []struct {
@@ -2270,6 +2276,7 @@ func TestBulkMessageWritesRejectMismatchedParallelArrays(t *testing.T) {
 				{name: "peer local ids", mutate: func(arg *db.InsertAlbumMessagesParams) { arg.PeerLocalIds = arg.PeerLocalIds[:1] }},
 				{name: "fanout ids", mutate: func(arg *db.InsertAlbumMessagesParams) { arg.FanoutIds = arg.FanoutIds[:1] }},
 				{name: "file ids", mutate: func(arg *db.InsertAlbumMessagesParams) { arg.FileIds = arg.FileIds[:1] }},
+				{name: "reply ids", mutate: func(arg *db.InsertAlbumMessagesParams) { arg.ReplyToMsgIds = arg.ReplyToMsgIds[:1] }},
 				{name: "entities longer than rows", mutate: func(arg *db.InsertAlbumMessagesParams) { arg.Entities = append(arg.Entities, "") }},
 				{name: "duplicate owner/local id key", mutate: func(arg *db.InsertAlbumMessagesParams) { arg.LocalIds[1] = arg.LocalIds[0] }},
 				{name: "invalid UTF-8 text", mutate: func(arg *db.InsertAlbumMessagesParams) { arg.Texts[0] = string([]byte{0xff}) }},

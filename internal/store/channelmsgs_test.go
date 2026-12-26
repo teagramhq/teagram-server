@@ -138,17 +138,17 @@ func TestPostChannelStickerRetryRequiresSameDocumentID(t *testing.T) {
 	author := mustUser(t, s, "+15551260024")
 	ch := mustChannel(t, s, author.ID, "stickers").ID
 
-	first, firstPts, duplicate, err := s.PostChannelStickerAsWithEntities(ctx, ch, author.ID, "sticker", 2401, -2401, 0, nil)
+	first, firstPts, duplicate, err := s.PostChannelStickerAsWithEntities(ctx, ch, author.ID, "sticker", 2401, -2401, 0, nil, store.QuoteRequest{})
 	if err != nil || duplicate {
 		t.Fatalf("first sticker post = %+v, pts %d, duplicate %t, err %v; want new post", first, firstPts, duplicate, err)
 	}
 
-	_, _, duplicate, err = s.PostChannelStickerAsWithEntities(ctx, ch, author.ID, "different sticker", 2401, -2402, 0, nil)
+	_, _, duplicate, err = s.PostChannelStickerAsWithEntities(ctx, ch, author.ID, "different sticker", 2401, -2402, 0, nil, store.QuoteRequest{})
 	if !errors.Is(err, store.ErrMediaInvalid) || duplicate {
 		t.Fatalf("retry with different sticker = duplicate %t, err %v; want MEDIA_INVALID and no duplicate", duplicate, err)
 	}
 
-	again, againPts, duplicate, err := s.PostChannelStickerAsWithEntities(ctx, ch, author.ID, "sticker", 2401, -2401, 0, nil)
+	again, againPts, duplicate, err := s.PostChannelStickerAsWithEntities(ctx, ch, author.ID, "sticker", 2401, -2401, 0, nil, store.QuoteRequest{})
 	if err != nil || !duplicate || again.LocalID != first.LocalID || againPts != firstPts {
 		t.Fatalf("same-sticker retry = %+v, pts %d, duplicate %t, err %v; want original post at pts %d", again, againPts, duplicate, err, firstPts)
 	}
@@ -174,7 +174,7 @@ func TestPostChannelStickerRespectsSendDocsBanOutsideDemoGeneral(t *testing.T) {
 		t.Fatalf("ban generic documents: %v", err)
 	}
 
-	if _, _, _, err := s.PostChannelStickerAsWithEntities(ctx, channel.ID, member.ID, "sticker", 2402, -2402, 0, nil); !errors.Is(err, store.ErrChatWriteForbidden) {
+	if _, _, _, err := s.PostChannelStickerAsWithEntities(ctx, channel.ID, member.ID, "sticker", 2402, -2402, 0, nil, store.QuoteRequest{}); !errors.Is(err, store.ErrChatWriteForbidden) {
 		t.Fatalf("post sticker outside demo General with send_docs banned = %v, want ErrChatWriteForbidden", err)
 	}
 }
@@ -201,7 +201,7 @@ func TestPostDemoGeneralStickerAllowedWhenDefaultBansDocuments(t *testing.T) {
 	if _, _, err := s.SetChannelDefaultBannedRights(ctx, channel.ID, creator.ID, []string{"send_docs"}); err != nil {
 		t.Fatalf("ban generic documents: %v", err)
 	}
-	post, _, duplicate, err := s.PostDemoGeneralChannelStickerAsWithEntities(ctx, channel.ID, member.ID, "sticker", 2403, -2403, 0, nil)
+	post, _, duplicate, err := s.PostDemoGeneralChannelStickerAsWithEntities(ctx, channel.ID, member.ID, "sticker", 2403, -2403, 0, nil, store.QuoteRequest{})
 	if err != nil || duplicate || post.LocalID == 0 {
 		t.Fatalf("post demo General sticker with send_docs banned = %+v duplicate=%t err=%v; want a new sticker post", post, duplicate, err)
 	}
@@ -209,7 +209,7 @@ func TestPostDemoGeneralStickerAllowedWhenDefaultBansDocuments(t *testing.T) {
 	if _, found, err := s.UsernameByHandle(ctx, demo.SeedOwnerUsername); err != nil || found {
 		t.Errorf("deleted seed owner lookup = %v, %v", found, err)
 	}
-	if _, _, _, err := s.PostDemoGeneralChannelStickerAsWithEntities(ctx, channel.ID, member.ID, "sticker", 2404, -2403, 0, nil); !errors.Is(err, store.ErrChatWriteForbidden) {
+	if _, _, _, err := s.PostDemoGeneralChannelStickerAsWithEntities(ctx, channel.ID, member.ID, "sticker", 2404, -2403, 0, nil, store.QuoteRequest{}); !errors.Is(err, store.ErrChatWriteForbidden) {
 		t.Errorf("demo sticker exemption after owner deletion: %v", err)
 	}
 }

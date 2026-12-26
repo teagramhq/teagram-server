@@ -515,6 +515,9 @@ SELECT c.id AS channel_id,
        coalesce(top.ttl_period, 0) AS top_ttl_period,
        top.post_author AS top_post_author,
        top.entities AS top_entities,
+       top.quote_text AS top_quote_text,
+       top.quote_entities AS top_quote_entities,
+       top.quote_offset AS top_quote_offset,
        EXISTS (
            SELECT 1 FROM user_dialog_pins AS pin
            WHERE pin.owner_id = p.user_id AND pin.peer_type = 3
@@ -616,6 +619,9 @@ type ChannelDialogsForUserRow struct {
 	TopTtlPeriod         int32
 	TopPostAuthor        *string
 	TopEntities          []byte
+	TopQuoteText         *string
+	TopQuoteEntities     []byte
+	TopQuoteOffset       *int32
 	Pinned               bool
 }
 
@@ -676,6 +682,9 @@ func (q *Queries) ChannelDialogsForUser(ctx context.Context, arg ChannelDialogsF
 			&i.TopTtlPeriod,
 			&i.TopPostAuthor,
 			&i.TopEntities,
+			&i.TopQuoteText,
+			&i.TopQuoteEntities,
+			&i.TopQuoteOffset,
 			&i.Pinned,
 		); err != nil {
 			return nil, err

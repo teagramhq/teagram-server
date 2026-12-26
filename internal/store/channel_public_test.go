@@ -315,7 +315,7 @@ func TestPublicChannelPollsMatchMemberPollViews(t *testing.T) {
 	}
 	refs := make([]store.PollMessageRef, len(cases))
 	for i, tc := range cases {
-		post, _, _, _, err := s.PostChannelPollAs(ctx, channel.ID, creator.ID, int64(i+1), tc.name, tc.draft)
+		post, _, _, _, err := s.PostChannelPollAs(ctx, channel.ID, creator.ID, int64(i+1), tc.name, tc.draft, 0, store.QuoteRequest{})
 		if err != nil {
 			t.Fatalf("%s: post: %v", tc.name, err)
 		}

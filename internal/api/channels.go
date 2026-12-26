@@ -978,7 +978,7 @@ func (h *handlers) sendChannelMessage(r *mtproto.Request, channelID int64, req *
 
 	// PostChannelMessageAs, never PostChannelMessage: the latter is the
 	// unchecked primitive and trusts its caller to have decided post rights.
-	msg, pts, dup, err := h.store.PostChannelMessageAsWithEntities(r.Ctx, channelID, r.UserID, req.Message, req.RandomID, nil, replyToMsgID, entities, rateLimitCharges...)
+	msg, pts, dup, err := h.store.PostChannelMessageAsWithEntities(r.Ctx, channelID, r.UserID, req.Message, req.RandomID, nil, replyToMsgID, entities, replyQuote(req.ReplyTo), rateLimitCharges...)
 	if slowModeWait, ok := errors.AsType[*store.SlowModeWaitError](err); ok {
 		return nil, rpcErr(420, slowModeWait.Error())
 	}
@@ -996,6 +996,9 @@ func (h *handlers) sendChannelMessage(r *mtproto.Request, channelID int64, req *
 	}
 	if errors.Is(err, store.ErrMessageInvalid) {
 		return nil, errMessageIDInvalid
+	}
+	if errors.Is(err, store.ErrQuoteTextInvalid) {
+		return nil, errQuoteTextInvalid
 	}
 	if errors.Is(err, store.ErrRandomIDDuplicate) {
 		return nil, errRandomIDDuplicate

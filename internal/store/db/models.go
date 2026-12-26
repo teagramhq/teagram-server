@@ -147,6 +147,9 @@ type ChannelMessage struct {
 	ExpiresAt         pgtype.Timestamptz
 	Entities          []byte
 	StickerDocumentID *int64
+	QuoteText         *string
+	QuoteEntities     []byte
+	QuoteOffset       *int32
 }
 
 type ChannelMessageReaction struct {
@@ -602,6 +605,9 @@ type Message struct {
 	ExpiresAt         pgtype.Timestamptz
 	Entities          []byte
 	StickerDocumentID *int64
+	QuoteText         *string
+	QuoteEntities     []byte
+	QuoteOffset       *int32
 }
 
 type MessageDeleteCapacityRefusal struct {

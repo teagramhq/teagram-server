@@ -57,7 +57,7 @@ WITH clock AS MATERIALIZED (
 )
 SELECT cm.channel_id, cm.local_id, cm.from_id, cm.date, cm.message, cm.edit_date, cm.deleted,
        cm.random_id, cm.grouped_id, cm.file_id, cm.sticker_document_id, cm.reply_to_msg_id,
-       cm.action_type, cm.ttl_period, cm.post_author, cm.entities
+       cm.action_type, cm.ttl_period, cm.post_author, cm.entities, cm.quote_text, cm.quote_entities, cm.quote_offset
 FROM page_ids
 JOIN channel_messages cm ON cm.channel_id = sqlc.arg(channel_id) AND cm.local_id = page_ids.local_id
 WHERE (sqlc.arg(max_id) <= 0 OR cm.local_id < sqlc.arg(max_id))

@@ -157,6 +157,9 @@ func (q *Queries) MessagesByOwnerLocals(ctx context.Context, arg MessagesByOwner
 			&i.ExpiresAt,
 			&i.Entities,
 			&i.StickerDocumentID,
+			&i.QuoteText,
+			&i.QuoteEntities,
+			&i.QuoteOffset,
 		); err != nil {
 			return nil, err
 		}
@@ -363,7 +366,10 @@ SELECT c.id AS channel_id,
        top.reply_to_msg_id AS top_reply_to_msg_id,
        coalesce(top.action_type, 0) AS top_action_type,
        coalesce(top.ttl_period, 0) AS top_ttl_period,
-       top.post_author AS top_post_author
+       top.post_author AS top_post_author,
+       top.quote_text AS top_quote_text,
+       top.quote_entities AS top_quote_entities,
+       top.quote_offset AS top_quote_offset
 FROM members AS p
 JOIN channels AS c ON c.id = p.channel_id
 JOIN channel_state ON channel_state.channel_id = c.id
@@ -458,6 +464,9 @@ type PeerChannelDialogsForOwnerRow struct {
 	TopActionType                 int16
 	TopTtlPeriod                  int32
 	TopPostAuthor                 *string
+	TopQuoteText                  *string
+	TopQuoteEntities              []byte
+	TopQuoteOffset                *int32
 }
 
 // PeerChannelDialogsForOwner is the channel counterpart of
@@ -514,6 +523,9 @@ func (q *Queries) PeerChannelDialogsForOwner(ctx context.Context, arg PeerChanne
 			&i.TopActionType,
 			&i.TopTtlPeriod,
 			&i.TopPostAuthor,
+			&i.TopQuoteText,
+			&i.TopQuoteEntities,
+			&i.TopQuoteOffset,
 		); err != nil {
 			return nil, err
 		}

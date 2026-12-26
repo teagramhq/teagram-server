@@ -1584,7 +1584,7 @@ func TestStaleCatalogueStickerRetriesAndHistoryRenderUnsupported(t *testing.T) {
 	s, blobs, caller, receiver, _ := downloadFixture(t, "+15551810013", "+15551810014")
 	const staleID = int64(-799999999)
 	const randomID = int64(4815162421)
-	if _, _, _, _, err := s.SendStickerMessageWithEntities(ctx, caller.ID, receiver.ID, "stale catalogue sticker", randomID, staleID, 0, nil); err != nil {
+	if _, _, _, _, err := s.SendStickerMessageWithEntities(ctx, caller.ID, receiver.ID, "stale catalogue sticker", randomID, staleID, 0, nil, store.QuoteRequest{}); err != nil {
 		t.Fatalf("seed stale catalogue sticker: %v", err)
 	}
 	retried, err := api.SendMediaForTest(s, caller.ID, blobs, api.TestMaxUserStorageBytes, &tg.MessagesSendMediaRequest{

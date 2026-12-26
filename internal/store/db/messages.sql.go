@@ -12,7 +12,7 @@ import (
 )
 
 const activeOrdinaryMessageInDialog = `-- name: ActiveOrdinaryMessageInDialog :one
-SELECT owner_id, local_id, peer_id, from_id, date, message, out, edit_date, deleted, random_id, peer_local_id, peer_type, fanout_id, action_type, action_user_id, file_id, reply_to_msg_id, fwd_from_id, fwd_date, fwd_channel_id, fwd_channel_post, message_tsv, reply_to_trusted, grouped_id, fwd_post_author, ttl_period, expires_at, entities, sticker_document_id FROM messages
+SELECT owner_id, local_id, peer_id, from_id, date, message, out, edit_date, deleted, random_id, peer_local_id, peer_type, fanout_id, action_type, action_user_id, file_id, reply_to_msg_id, fwd_from_id, fwd_date, fwd_channel_id, fwd_channel_post, message_tsv, reply_to_trusted, grouped_id, fwd_post_author, ttl_period, expires_at, entities, sticker_document_id, quote_text, quote_entities, quote_offset FROM messages
 WHERE owner_id = $1::bigint
   AND local_id = $2::bigint
   AND peer_type = $3::smallint
@@ -70,6 +70,9 @@ func (q *Queries) ActiveOrdinaryMessageInDialog(ctx context.Context, arg ActiveO
 		&i.ExpiresAt,
 		&i.Entities,
 		&i.StickerDocumentID,
+		&i.QuoteText,
+		&i.QuoteEntities,
+		&i.QuoteOffset,
 	)
 	return i, err
 }
@@ -186,7 +189,7 @@ func (q *Queries) BotHasStartedPrivateChat(ctx context.Context, arg BotHasStarte
 }
 
 const chatMessageCopiesForDeletion = `-- name: ChatMessageCopiesForDeletion :many
-SELECT owner_id, local_id, peer_id, from_id, date, message, out, edit_date, deleted, random_id, peer_local_id, peer_type, fanout_id, action_type, action_user_id, file_id, reply_to_msg_id, fwd_from_id, fwd_date, fwd_channel_id, fwd_channel_post, message_tsv, reply_to_trusted, grouped_id, fwd_post_author, ttl_period, expires_at, entities, sticker_document_id FROM messages
+SELECT owner_id, local_id, peer_id, from_id, date, message, out, edit_date, deleted, random_id, peer_local_id, peer_type, fanout_id, action_type, action_user_id, file_id, reply_to_msg_id, fwd_from_id, fwd_date, fwd_channel_id, fwd_channel_post, message_tsv, reply_to_trusted, grouped_id, fwd_post_author, ttl_period, expires_at, entities, sticker_document_id, quote_text, quote_entities, quote_offset FROM messages
 WHERE peer_type = 2
   AND peer_id = $1::bigint
   AND owner_id = ANY($2::bigint[])
@@ -241,6 +244,9 @@ func (q *Queries) ChatMessageCopiesForDeletion(ctx context.Context, arg ChatMess
 			&i.ExpiresAt,
 			&i.Entities,
 			&i.StickerDocumentID,
+			&i.QuoteText,
+			&i.QuoteEntities,
+			&i.QuoteOffset,
 		); err != nil {
 			return nil, err
 		}
@@ -523,7 +529,7 @@ func (q *Queries) CountFilteredMessages(ctx context.Context, arg CountFilteredMe
 }
 
 const deleteHistoryBatch = `-- name: DeleteHistoryBatch :many
-SELECT owner_id, local_id, peer_id, from_id, date, message, out, edit_date, deleted, random_id, peer_local_id, peer_type, fanout_id, action_type, action_user_id, file_id, reply_to_msg_id, fwd_from_id, fwd_date, fwd_channel_id, fwd_channel_post, message_tsv, reply_to_trusted, grouped_id, fwd_post_author, ttl_period, expires_at, entities, sticker_document_id FROM messages
+SELECT owner_id, local_id, peer_id, from_id, date, message, out, edit_date, deleted, random_id, peer_local_id, peer_type, fanout_id, action_type, action_user_id, file_id, reply_to_msg_id, fwd_from_id, fwd_date, fwd_channel_id, fwd_channel_post, message_tsv, reply_to_trusted, grouped_id, fwd_post_author, ttl_period, expires_at, entities, sticker_document_id, quote_text, quote_entities, quote_offset FROM messages
 WHERE owner_id = $1::bigint
   AND peer_type = $2::smallint
   AND peer_id = $3::bigint
@@ -590,6 +596,9 @@ func (q *Queries) DeleteHistoryBatch(ctx context.Context, arg DeleteHistoryBatch
 			&i.ExpiresAt,
 			&i.Entities,
 			&i.StickerDocumentID,
+			&i.QuoteText,
+			&i.QuoteEntities,
+			&i.QuoteOffset,
 		); err != nil {
 			return nil, err
 		}
@@ -633,7 +642,7 @@ func (q *Queries) DeleteHistoryRemaining(ctx context.Context, arg DeleteHistoryR
 }
 
 const historyPage = `-- name: HistoryPage :many
-SELECT owner_id, local_id, peer_id, from_id, date, message, out, edit_date, deleted, random_id, peer_local_id, peer_type, fanout_id, action_type, action_user_id, file_id, reply_to_msg_id, fwd_from_id, fwd_date, fwd_channel_id, fwd_channel_post, message_tsv, reply_to_trusted, grouped_id, fwd_post_author, ttl_period, expires_at, entities, sticker_document_id FROM messages
+SELECT owner_id, local_id, peer_id, from_id, date, message, out, edit_date, deleted, random_id, peer_local_id, peer_type, fanout_id, action_type, action_user_id, file_id, reply_to_msg_id, fwd_from_id, fwd_date, fwd_channel_id, fwd_channel_post, message_tsv, reply_to_trusted, grouped_id, fwd_post_author, ttl_period, expires_at, entities, sticker_document_id, quote_text, quote_entities, quote_offset FROM messages
 WHERE owner_id = $1
   AND peer_type = $2
   AND peer_id = $3
@@ -700,6 +709,9 @@ func (q *Queries) HistoryPage(ctx context.Context, arg HistoryPageParams) ([]Mes
 			&i.ExpiresAt,
 			&i.Entities,
 			&i.StickerDocumentID,
+			&i.QuoteText,
+			&i.QuoteEntities,
+			&i.QuoteOffset,
 		); err != nil {
 			return nil, err
 		}
@@ -724,7 +736,7 @@ WITH shifted_window AS MATERIALIZED (
     ORDER BY local_id ASC
     LIMIT GREATEST(0::bigint, -$4::bigint)
 )
-SELECT page_message.owner_id, page_message.local_id, page_message.peer_id, page_message.from_id, page_message.date, page_message.message, page_message.out, page_message.edit_date, page_message.deleted, page_message.random_id, page_message.peer_local_id, page_message.peer_type, page_message.fanout_id, page_message.action_type, page_message.action_user_id, page_message.file_id, page_message.reply_to_msg_id, page_message.fwd_from_id, page_message.fwd_date, page_message.fwd_channel_id, page_message.fwd_channel_post, page_message.message_tsv, page_message.reply_to_trusted, page_message.grouped_id, page_message.fwd_post_author, page_message.ttl_period, page_message.expires_at, page_message.entities, page_message.sticker_document_id FROM messages AS page_message
+SELECT page_message.owner_id, page_message.local_id, page_message.peer_id, page_message.from_id, page_message.date, page_message.message, page_message.out, page_message.edit_date, page_message.deleted, page_message.random_id, page_message.peer_local_id, page_message.peer_type, page_message.fanout_id, page_message.action_type, page_message.action_user_id, page_message.file_id, page_message.reply_to_msg_id, page_message.fwd_from_id, page_message.fwd_date, page_message.fwd_channel_id, page_message.fwd_channel_post, page_message.message_tsv, page_message.reply_to_trusted, page_message.grouped_id, page_message.fwd_post_author, page_message.ttl_period, page_message.expires_at, page_message.entities, page_message.sticker_document_id, page_message.quote_text, page_message.quote_entities, page_message.quote_offset FROM messages AS page_message
 WHERE page_message.owner_id = $1
   AND page_message.peer_type = $2
   AND page_message.peer_id = $3
@@ -796,6 +808,9 @@ func (q *Queries) HistoryPageAround(ctx context.Context, arg HistoryPageAroundPa
 			&i.ExpiresAt,
 			&i.Entities,
 			&i.StickerDocumentID,
+			&i.QuoteText,
+			&i.QuoteEntities,
+			&i.QuoteOffset,
 		); err != nil {
 			return nil, err
 		}
@@ -808,7 +823,7 @@ func (q *Queries) HistoryPageAround(ctx context.Context, arg HistoryPageAroundPa
 }
 
 const historyPageByDate = `-- name: HistoryPageByDate :many
-SELECT owner_id, local_id, peer_id, from_id, date, message, out, edit_date, deleted, random_id, peer_local_id, peer_type, fanout_id, action_type, action_user_id, file_id, reply_to_msg_id, fwd_from_id, fwd_date, fwd_channel_id, fwd_channel_post, message_tsv, reply_to_trusted, grouped_id, fwd_post_author, ttl_period, expires_at, entities, sticker_document_id FROM messages
+SELECT owner_id, local_id, peer_id, from_id, date, message, out, edit_date, deleted, random_id, peer_local_id, peer_type, fanout_id, action_type, action_user_id, file_id, reply_to_msg_id, fwd_from_id, fwd_date, fwd_channel_id, fwd_channel_post, message_tsv, reply_to_trusted, grouped_id, fwd_post_author, ttl_period, expires_at, entities, sticker_document_id, quote_text, quote_entities, quote_offset FROM messages
 WHERE owner_id = $1
   AND peer_type = $2
   AND peer_id = $3
@@ -876,6 +891,9 @@ func (q *Queries) HistoryPageByDate(ctx context.Context, arg HistoryPageByDatePa
 			&i.ExpiresAt,
 			&i.Entities,
 			&i.StickerDocumentID,
+			&i.QuoteText,
+			&i.QuoteEntities,
+			&i.QuoteOffset,
 		); err != nil {
 			return nil, err
 		}
@@ -889,7 +907,7 @@ func (q *Queries) HistoryPageByDate(ctx context.Context, arg HistoryPageByDatePa
 
 const historyPageByDateAround = `-- name: HistoryPageByDateAround :many
 WITH shifted_window AS MATERIALIZED (
-    SELECT messages.owner_id, messages.local_id, messages.peer_id, messages.from_id, messages.date, messages.message, messages.out, messages.edit_date, messages.deleted, messages.random_id, messages.peer_local_id, messages.peer_type, messages.fanout_id, messages.action_type, messages.action_user_id, messages.file_id, messages.reply_to_msg_id, messages.fwd_from_id, messages.fwd_date, messages.fwd_channel_id, messages.fwd_channel_post, messages.message_tsv, messages.reply_to_trusted, messages.grouped_id, messages.fwd_post_author, messages.ttl_period, messages.expires_at, messages.entities, messages.sticker_document_id
+    SELECT messages.owner_id, messages.local_id, messages.peer_id, messages.from_id, messages.date, messages.message, messages.out, messages.edit_date, messages.deleted, messages.random_id, messages.peer_local_id, messages.peer_type, messages.fanout_id, messages.action_type, messages.action_user_id, messages.file_id, messages.reply_to_msg_id, messages.fwd_from_id, messages.fwd_date, messages.fwd_channel_id, messages.fwd_channel_post, messages.message_tsv, messages.reply_to_trusted, messages.grouped_id, messages.fwd_post_author, messages.ttl_period, messages.expires_at, messages.entities, messages.sticker_document_id, messages.quote_text, messages.quote_entities, messages.quote_offset
     FROM messages
     WHERE messages.owner_id = $2
       AND messages.peer_type = $3
@@ -909,7 +927,7 @@ window_state AS MATERIALIZED (
     FROM shifted_window
 ),
 shifted_page AS (
-    SELECT window_message.owner_id, window_message.local_id, window_message.peer_id, window_message.from_id, window_message.date, window_message.message, window_message.out, window_message.edit_date, window_message.deleted, window_message.random_id, window_message.peer_local_id, window_message.peer_type, window_message.fanout_id, window_message.action_type, window_message.action_user_id, window_message.file_id, window_message.reply_to_msg_id, window_message.fwd_from_id, window_message.fwd_date, window_message.fwd_channel_id, window_message.fwd_channel_post, window_message.message_tsv, window_message.reply_to_trusted, window_message.grouped_id, window_message.fwd_post_author, window_message.ttl_period, window_message.expires_at, window_message.entities, window_message.sticker_document_id
+    SELECT window_message.owner_id, window_message.local_id, window_message.peer_id, window_message.from_id, window_message.date, window_message.message, window_message.out, window_message.edit_date, window_message.deleted, window_message.random_id, window_message.peer_local_id, window_message.peer_type, window_message.fanout_id, window_message.action_type, window_message.action_user_id, window_message.file_id, window_message.reply_to_msg_id, window_message.fwd_from_id, window_message.fwd_date, window_message.fwd_channel_id, window_message.fwd_channel_post, window_message.message_tsv, window_message.reply_to_trusted, window_message.grouped_id, window_message.fwd_post_author, window_message.ttl_period, window_message.expires_at, window_message.entities, window_message.sticker_document_id, window_message.quote_text, window_message.quote_entities, window_message.quote_offset
     FROM shifted_window AS window_message
     WHERE (SELECT row_count FROM window_state) =
           LEAST(-$6::bigint, $1::bigint)
@@ -917,7 +935,7 @@ shifted_page AS (
     LIMIT $1::int
 ),
 older_page AS (
-    SELECT page_message.owner_id, page_message.local_id, page_message.peer_id, page_message.from_id, page_message.date, page_message.message, page_message.out, page_message.edit_date, page_message.deleted, page_message.random_id, page_message.peer_local_id, page_message.peer_type, page_message.fanout_id, page_message.action_type, page_message.action_user_id, page_message.file_id, page_message.reply_to_msg_id, page_message.fwd_from_id, page_message.fwd_date, page_message.fwd_channel_id, page_message.fwd_channel_post, page_message.message_tsv, page_message.reply_to_trusted, page_message.grouped_id, page_message.fwd_post_author, page_message.ttl_period, page_message.expires_at, page_message.entities, page_message.sticker_document_id
+    SELECT page_message.owner_id, page_message.local_id, page_message.peer_id, page_message.from_id, page_message.date, page_message.message, page_message.out, page_message.edit_date, page_message.deleted, page_message.random_id, page_message.peer_local_id, page_message.peer_type, page_message.fanout_id, page_message.action_type, page_message.action_user_id, page_message.file_id, page_message.reply_to_msg_id, page_message.fwd_from_id, page_message.fwd_date, page_message.fwd_channel_id, page_message.fwd_channel_post, page_message.message_tsv, page_message.reply_to_trusted, page_message.grouped_id, page_message.fwd_post_author, page_message.ttl_period, page_message.expires_at, page_message.entities, page_message.sticker_document_id, page_message.quote_text, page_message.quote_entities, page_message.quote_offset
     FROM messages AS page_message
     WHERE page_message.owner_id = $2
       AND page_message.peer_type = $3
@@ -939,7 +957,7 @@ older_page AS (
     )::int
 ),
 latest_page AS (
-    SELECT page_message.owner_id, page_message.local_id, page_message.peer_id, page_message.from_id, page_message.date, page_message.message, page_message.out, page_message.edit_date, page_message.deleted, page_message.random_id, page_message.peer_local_id, page_message.peer_type, page_message.fanout_id, page_message.action_type, page_message.action_user_id, page_message.file_id, page_message.reply_to_msg_id, page_message.fwd_from_id, page_message.fwd_date, page_message.fwd_channel_id, page_message.fwd_channel_post, page_message.message_tsv, page_message.reply_to_trusted, page_message.grouped_id, page_message.fwd_post_author, page_message.ttl_period, page_message.expires_at, page_message.entities, page_message.sticker_document_id
+    SELECT page_message.owner_id, page_message.local_id, page_message.peer_id, page_message.from_id, page_message.date, page_message.message, page_message.out, page_message.edit_date, page_message.deleted, page_message.random_id, page_message.peer_local_id, page_message.peer_type, page_message.fanout_id, page_message.action_type, page_message.action_user_id, page_message.file_id, page_message.reply_to_msg_id, page_message.fwd_from_id, page_message.fwd_date, page_message.fwd_channel_id, page_message.fwd_channel_post, page_message.message_tsv, page_message.reply_to_trusted, page_message.grouped_id, page_message.fwd_post_author, page_message.ttl_period, page_message.expires_at, page_message.entities, page_message.sticker_document_id, page_message.quote_text, page_message.quote_entities, page_message.quote_offset
     FROM messages AS page_message
     WHERE page_message.owner_id = $2
       AND page_message.peer_type = $3
@@ -951,13 +969,13 @@ latest_page AS (
     ORDER BY page_message.date DESC, page_message.local_id DESC
     LIMIT $1::int
 )
-SELECT page_message.owner_id, page_message.local_id, page_message.peer_id, page_message.from_id, page_message.date, page_message.message, page_message.out, page_message.edit_date, page_message.deleted, page_message.random_id, page_message.peer_local_id, page_message.peer_type, page_message.fanout_id, page_message.action_type, page_message.action_user_id, page_message.file_id, page_message.reply_to_msg_id, page_message.fwd_from_id, page_message.fwd_date, page_message.fwd_channel_id, page_message.fwd_channel_post, page_message.message_tsv, page_message.reply_to_trusted, page_message.grouped_id, page_message.fwd_post_author, page_message.ttl_period, page_message.expires_at, page_message.entities, page_message.sticker_document_id
+SELECT page_message.owner_id, page_message.local_id, page_message.peer_id, page_message.from_id, page_message.date, page_message.message, page_message.out, page_message.edit_date, page_message.deleted, page_message.random_id, page_message.peer_local_id, page_message.peer_type, page_message.fanout_id, page_message.action_type, page_message.action_user_id, page_message.file_id, page_message.reply_to_msg_id, page_message.fwd_from_id, page_message.fwd_date, page_message.fwd_channel_id, page_message.fwd_channel_post, page_message.message_tsv, page_message.reply_to_trusted, page_message.grouped_id, page_message.fwd_post_author, page_message.ttl_period, page_message.expires_at, page_message.entities, page_message.sticker_document_id, page_message.quote_text, page_message.quote_entities, page_message.quote_offset
 FROM (
-    SELECT owner_id, local_id, peer_id, from_id, date, message, out, edit_date, deleted, random_id, peer_local_id, peer_type, fanout_id, action_type, action_user_id, file_id, reply_to_msg_id, fwd_from_id, fwd_date, fwd_channel_id, fwd_channel_post, message_tsv, reply_to_trusted, grouped_id, fwd_post_author, ttl_period, expires_at, entities, sticker_document_id FROM shifted_page
+    SELECT owner_id, local_id, peer_id, from_id, date, message, out, edit_date, deleted, random_id, peer_local_id, peer_type, fanout_id, action_type, action_user_id, file_id, reply_to_msg_id, fwd_from_id, fwd_date, fwd_channel_id, fwd_channel_post, message_tsv, reply_to_trusted, grouped_id, fwd_post_author, ttl_period, expires_at, entities, sticker_document_id, quote_text, quote_entities, quote_offset FROM shifted_page
     UNION ALL
-    SELECT owner_id, local_id, peer_id, from_id, date, message, out, edit_date, deleted, random_id, peer_local_id, peer_type, fanout_id, action_type, action_user_id, file_id, reply_to_msg_id, fwd_from_id, fwd_date, fwd_channel_id, fwd_channel_post, message_tsv, reply_to_trusted, grouped_id, fwd_post_author, ttl_period, expires_at, entities, sticker_document_id FROM older_page
+    SELECT owner_id, local_id, peer_id, from_id, date, message, out, edit_date, deleted, random_id, peer_local_id, peer_type, fanout_id, action_type, action_user_id, file_id, reply_to_msg_id, fwd_from_id, fwd_date, fwd_channel_id, fwd_channel_post, message_tsv, reply_to_trusted, grouped_id, fwd_post_author, ttl_period, expires_at, entities, sticker_document_id, quote_text, quote_entities, quote_offset FROM older_page
     UNION ALL
-    SELECT owner_id, local_id, peer_id, from_id, date, message, out, edit_date, deleted, random_id, peer_local_id, peer_type, fanout_id, action_type, action_user_id, file_id, reply_to_msg_id, fwd_from_id, fwd_date, fwd_channel_id, fwd_channel_post, message_tsv, reply_to_trusted, grouped_id, fwd_post_author, ttl_period, expires_at, entities, sticker_document_id FROM latest_page
+    SELECT owner_id, local_id, peer_id, from_id, date, message, out, edit_date, deleted, random_id, peer_local_id, peer_type, fanout_id, action_type, action_user_id, file_id, reply_to_msg_id, fwd_from_id, fwd_date, fwd_channel_id, fwd_channel_post, message_tsv, reply_to_trusted, grouped_id, fwd_post_author, ttl_period, expires_at, entities, sticker_document_id, quote_text, quote_entities, quote_offset FROM latest_page
 ) AS page_message
 ORDER BY page_message.date DESC, page_message.local_id DESC
 LIMIT $1::int
@@ -1002,6 +1020,9 @@ type HistoryPageByDateAroundRow struct {
 	ExpiresAt         pgtype.Timestamptz
 	Entities          []byte
 	StickerDocumentID *int64
+	QuoteText         *string
+	QuoteEntities     []byte
+	QuoteOffset       *int32
 }
 
 // HistoryPageByDateAround shifts negative add_offset across the date anchor
@@ -1054,6 +1075,9 @@ func (q *Queries) HistoryPageByDateAround(ctx context.Context, arg HistoryPageBy
 			&i.ExpiresAt,
 			&i.Entities,
 			&i.StickerDocumentID,
+			&i.QuoteText,
+			&i.QuoteEntities,
+			&i.QuoteOffset,
 		); err != nil {
 			return nil, err
 		}
@@ -1069,9 +1093,11 @@ const insertMessage = `-- name: InsertMessage :exec
 INSERT INTO messages (owner_id, local_id, peer_type, peer_id, from_id, message, out, random_id, peer_local_id,
                       fanout_id, action_type, action_user_id, file_id, sticker_document_id, reply_to_msg_id,
                       fwd_from_id, fwd_date, fwd_channel_id, fwd_channel_post,
-                      fwd_post_author, reply_to_trusted, ttl_period, entities, grouped_id)
+                      fwd_post_author, reply_to_trusted, ttl_period, entities, grouped_id,
+                      quote_text, quote_entities, quote_offset)
 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22,
-        NULLIF($23::text, '')::jsonb, $24::bigint)
+        NULLIF($23::text, '')::jsonb, $24::bigint,
+        $25::text, NULLIF($26::text, '')::jsonb, $27::int)
 `
 
 type InsertMessageParams struct {
@@ -1099,6 +1125,9 @@ type InsertMessageParams struct {
 	TtlPeriod         int32
 	Entities          string
 	GroupedID         *int64
+	QuoteText         *string
+	QuoteEntities     string
+	QuoteOffset       *int32
 }
 
 func (q *Queries) InsertMessage(ctx context.Context, arg InsertMessageParams) error {
@@ -1127,6 +1156,9 @@ func (q *Queries) InsertMessage(ctx context.Context, arg InsertMessageParams) er
 		arg.TtlPeriod,
 		arg.Entities,
 		arg.GroupedID,
+		arg.QuoteText,
+		arg.QuoteEntities,
+		arg.QuoteOffset,
 	)
 	return err
 }
@@ -1250,7 +1282,7 @@ func (q *Queries) MarkMessageSearchDialogReady(ctx context.Context, arg MarkMess
 }
 
 const messageByOwnerLocal = `-- name: MessageByOwnerLocal :one
-SELECT owner_id, local_id, peer_id, from_id, date, message, out, edit_date, deleted, random_id, peer_local_id, peer_type, fanout_id, action_type, action_user_id, file_id, reply_to_msg_id, fwd_from_id, fwd_date, fwd_channel_id, fwd_channel_post, message_tsv, reply_to_trusted, grouped_id, fwd_post_author, ttl_period, expires_at, entities, sticker_document_id FROM messages WHERE owner_id = $1 AND local_id = $2
+SELECT owner_id, local_id, peer_id, from_id, date, message, out, edit_date, deleted, random_id, peer_local_id, peer_type, fanout_id, action_type, action_user_id, file_id, reply_to_msg_id, fwd_from_id, fwd_date, fwd_channel_id, fwd_channel_post, message_tsv, reply_to_trusted, grouped_id, fwd_post_author, ttl_period, expires_at, entities, sticker_document_id, quote_text, quote_entities, quote_offset FROM messages WHERE owner_id = $1 AND local_id = $2
   AND (expires_at IS NULL OR expires_at > statement_timestamp())
 `
 
@@ -1292,12 +1324,15 @@ func (q *Queries) MessageByOwnerLocal(ctx context.Context, arg MessageByOwnerLoc
 		&i.ExpiresAt,
 		&i.Entities,
 		&i.StickerDocumentID,
+		&i.QuoteText,
+		&i.QuoteEntities,
+		&i.QuoteOffset,
 	)
 	return i, err
 }
 
 const messageByRandomID = `-- name: MessageByRandomID :one
-SELECT owner_id, local_id, peer_id, from_id, date, message, out, edit_date, deleted, random_id, peer_local_id, peer_type, fanout_id, action_type, action_user_id, file_id, reply_to_msg_id, fwd_from_id, fwd_date, fwd_channel_id, fwd_channel_post, message_tsv, reply_to_trusted, grouped_id, fwd_post_author, ttl_period, expires_at, entities, sticker_document_id FROM messages
+SELECT owner_id, local_id, peer_id, from_id, date, message, out, edit_date, deleted, random_id, peer_local_id, peer_type, fanout_id, action_type, action_user_id, file_id, reply_to_msg_id, fwd_from_id, fwd_date, fwd_channel_id, fwd_channel_post, message_tsv, reply_to_trusted, grouped_id, fwd_post_author, ttl_period, expires_at, entities, sticker_document_id, quote_text, quote_entities, quote_offset FROM messages
 WHERE owner_id = $1 AND random_id = $2 AND random_id <> 0
   AND (expires_at IS NULL OR expires_at > statement_timestamp())
 `
@@ -1340,6 +1375,9 @@ func (q *Queries) MessageByRandomID(ctx context.Context, arg MessageByRandomIDPa
 		&i.ExpiresAt,
 		&i.Entities,
 		&i.StickerDocumentID,
+		&i.QuoteText,
+		&i.QuoteEntities,
+		&i.QuoteOffset,
 	)
 	return i, err
 }
@@ -1430,7 +1468,7 @@ func (q *Queries) MessageSearchUnreadyDialogs(ctx context.Context, batchSize int
 }
 
 const messagesByFanout = `-- name: MessagesByFanout :many
-SELECT owner_id, local_id, peer_id, from_id, date, message, out, edit_date, deleted, random_id, peer_local_id, peer_type, fanout_id, action_type, action_user_id, file_id, reply_to_msg_id, fwd_from_id, fwd_date, fwd_channel_id, fwd_channel_post, message_tsv, reply_to_trusted, grouped_id, fwd_post_author, ttl_period, expires_at, entities, sticker_document_id FROM messages
+SELECT owner_id, local_id, peer_id, from_id, date, message, out, edit_date, deleted, random_id, peer_local_id, peer_type, fanout_id, action_type, action_user_id, file_id, reply_to_msg_id, fwd_from_id, fwd_date, fwd_channel_id, fwd_channel_post, message_tsv, reply_to_trusted, grouped_id, fwd_post_author, ttl_period, expires_at, entities, sticker_document_id, quote_text, quote_entities, quote_offset FROM messages
 WHERE fanout_id = $1 AND fanout_id <> 0
 ORDER BY owner_id
 `
@@ -1479,6 +1517,9 @@ func (q *Queries) MessagesByFanout(ctx context.Context, fanoutID int64) ([]Messa
 			&i.ExpiresAt,
 			&i.Entities,
 			&i.StickerDocumentID,
+			&i.QuoteText,
+			&i.QuoteEntities,
+			&i.QuoteOffset,
 		); err != nil {
 			return nil, err
 		}
@@ -1561,7 +1602,7 @@ WITH page AS (
     LIMIT $10::int
     OFFSET GREATEST(0::bigint, $9::bigint)
 )
-SELECT m.owner_id, m.local_id, m.peer_id, m.from_id, m.date, m.message, m.out, m.edit_date, m.deleted, m.random_id, m.peer_local_id, m.peer_type, m.fanout_id, m.action_type, m.action_user_id, m.file_id, m.reply_to_msg_id, m.fwd_from_id, m.fwd_date, m.fwd_channel_id, m.fwd_channel_post, m.message_tsv, m.reply_to_trusted, m.grouped_id, m.fwd_post_author, m.ttl_period, m.expires_at, m.entities, m.sticker_document_id
+SELECT m.owner_id, m.local_id, m.peer_id, m.from_id, m.date, m.message, m.out, m.edit_date, m.deleted, m.random_id, m.peer_local_id, m.peer_type, m.fanout_id, m.action_type, m.action_user_id, m.file_id, m.reply_to_msg_id, m.fwd_from_id, m.fwd_date, m.fwd_channel_id, m.fwd_channel_post, m.message_tsv, m.reply_to_trusted, m.grouped_id, m.fwd_post_author, m.ttl_period, m.expires_at, m.entities, m.sticker_document_id, m.quote_text, m.quote_entities, m.quote_offset
 FROM messages m
 JOIN page ON page.local_id = m.local_id
 WHERE m.owner_id = $1::bigint
@@ -1634,6 +1675,9 @@ func (q *Queries) SearchFilteredMessagesPage(ctx context.Context, arg SearchFilt
 			&i.ExpiresAt,
 			&i.Entities,
 			&i.StickerDocumentID,
+			&i.QuoteText,
+			&i.QuoteEntities,
+			&i.QuoteOffset,
 		); err != nil {
 			return nil, err
 		}
@@ -1710,7 +1754,7 @@ WITH matching AS MATERIALIZED (
     LIMIT $10::int
     OFFSET (SELECT skip FROM page_offset)
 )
-SELECT m.owner_id, m.local_id, m.peer_id, m.from_id, m.date, m.message, m.out, m.edit_date, m.deleted, m.random_id, m.peer_local_id, m.peer_type, m.fanout_id, m.action_type, m.action_user_id, m.file_id, m.reply_to_msg_id, m.fwd_from_id, m.fwd_date, m.fwd_channel_id, m.fwd_channel_post, m.message_tsv, m.reply_to_trusted, m.grouped_id, m.fwd_post_author, m.ttl_period, m.expires_at, m.entities, m.sticker_document_id
+SELECT m.owner_id, m.local_id, m.peer_id, m.from_id, m.date, m.message, m.out, m.edit_date, m.deleted, m.random_id, m.peer_local_id, m.peer_type, m.fanout_id, m.action_type, m.action_user_id, m.file_id, m.reply_to_msg_id, m.fwd_from_id, m.fwd_date, m.fwd_channel_id, m.fwd_channel_post, m.message_tsv, m.reply_to_trusted, m.grouped_id, m.fwd_post_author, m.ttl_period, m.expires_at, m.entities, m.sticker_document_id, m.quote_text, m.quote_entities, m.quote_offset
 FROM messages m
 JOIN page ON page.local_id = m.local_id
 WHERE m.owner_id = $1::bigint
@@ -1785,6 +1829,9 @@ func (q *Queries) SearchFilteredMessagesPageAround(ctx context.Context, arg Sear
 			&i.ExpiresAt,
 			&i.Entities,
 			&i.StickerDocumentID,
+			&i.QuoteText,
+			&i.QuoteEntities,
+			&i.QuoteOffset,
 		); err != nil {
 			return nil, err
 		}
@@ -1797,7 +1844,7 @@ func (q *Queries) SearchFilteredMessagesPageAround(ctx context.Context, arg Sear
 }
 
 const searchMessages = `-- name: SearchMessages :many
-SELECT owner_id, local_id, peer_id, from_id, date, message, out, edit_date, deleted, random_id, peer_local_id, peer_type, fanout_id, action_type, action_user_id, file_id, reply_to_msg_id, fwd_from_id, fwd_date, fwd_channel_id, fwd_channel_post, message_tsv, reply_to_trusted, grouped_id, fwd_post_author, ttl_period, expires_at, entities, sticker_document_id FROM messages
+SELECT owner_id, local_id, peer_id, from_id, date, message, out, edit_date, deleted, random_id, peer_local_id, peer_type, fanout_id, action_type, action_user_id, file_id, reply_to_msg_id, fwd_from_id, fwd_date, fwd_channel_id, fwd_channel_post, message_tsv, reply_to_trusted, grouped_id, fwd_post_author, ttl_period, expires_at, entities, sticker_document_id, quote_text, quote_entities, quote_offset FROM messages
 WHERE owner_id = $1
   AND peer_type = $2
   AND peer_id = $3
@@ -1864,6 +1911,9 @@ func (q *Queries) SearchMessages(ctx context.Context, arg SearchMessagesParams) 
 			&i.ExpiresAt,
 			&i.Entities,
 			&i.StickerDocumentID,
+			&i.QuoteText,
+			&i.QuoteEntities,
+			&i.QuoteOffset,
 		); err != nil {
 			return nil, err
 		}
@@ -1896,10 +1946,10 @@ selected_query AS MATERIALIZED (
     ORDER BY COALESCE(counts.posting_count, 0), ql.lexeme
     LIMIT 1
 )
-SELECT m.owner_id, m.local_id, m.peer_id, m.from_id, m.date, m.message, m.out, m.edit_date, m.deleted, m.random_id, m.peer_local_id, m.peer_type, m.fanout_id, m.action_type, m.action_user_id, m.file_id, m.reply_to_msg_id, m.fwd_from_id, m.fwd_date, m.fwd_channel_id, m.fwd_channel_post, m.message_tsv, m.reply_to_trusted, m.grouped_id, m.fwd_post_author, m.ttl_period, m.expires_at, m.entities, m.sticker_document_id
+SELECT m.owner_id, m.local_id, m.peer_id, m.from_id, m.date, m.message, m.out, m.edit_date, m.deleted, m.random_id, m.peer_local_id, m.peer_type, m.fanout_id, m.action_type, m.action_user_id, m.file_id, m.reply_to_msg_id, m.fwd_from_id, m.fwd_date, m.fwd_channel_id, m.fwd_channel_post, m.message_tsv, m.reply_to_trusted, m.grouped_id, m.fwd_post_author, m.ttl_period, m.expires_at, m.entities, m.sticker_document_id, m.quote_text, m.quote_entities, m.quote_offset
 FROM selected_query AS q
 CROSS JOIN LATERAL (
-    SELECT m.owner_id, m.local_id, m.peer_id, m.from_id, m.date, m.message, m.out, m.edit_date, m.deleted, m.random_id, m.peer_local_id, m.peer_type, m.fanout_id, m.action_type, m.action_user_id, m.file_id, m.reply_to_msg_id, m.fwd_from_id, m.fwd_date, m.fwd_channel_id, m.fwd_channel_post, m.message_tsv, m.reply_to_trusted, m.grouped_id, m.fwd_post_author, m.ttl_period, m.expires_at, m.entities, m.sticker_document_id
+    SELECT m.owner_id, m.local_id, m.peer_id, m.from_id, m.date, m.message, m.out, m.edit_date, m.deleted, m.random_id, m.peer_local_id, m.peer_type, m.fanout_id, m.action_type, m.action_user_id, m.file_id, m.reply_to_msg_id, m.fwd_from_id, m.fwd_date, m.fwd_channel_id, m.fwd_channel_post, m.message_tsv, m.reply_to_trusted, m.grouped_id, m.fwd_post_author, m.ttl_period, m.expires_at, m.entities, m.sticker_document_id, m.quote_text, m.quote_entities, m.quote_offset
     FROM message_search_postings AS p
     JOIN messages AS m
       ON m.owner_id = p.owner_id
@@ -1978,6 +2028,9 @@ func (q *Queries) SearchMessagesByPostings(ctx context.Context, arg SearchMessag
 			&i.ExpiresAt,
 			&i.Entities,
 			&i.StickerDocumentID,
+			&i.QuoteText,
+			&i.QuoteEntities,
+			&i.QuoteOffset,
 		); err != nil {
 			return nil, err
 		}
@@ -2028,7 +2081,7 @@ func (q *Queries) SearchResultsCalendarCount(ctx context.Context, arg SearchResu
 }
 
 const searchResultsCalendarPage = `-- name: SearchResultsCalendarPage :many
-SELECT m.owner_id, m.local_id, m.peer_id, m.from_id, m.date, m.message, m.out, m.edit_date, m.deleted, m.random_id, m.peer_local_id, m.peer_type, m.fanout_id, m.action_type, m.action_user_id, m.file_id, m.reply_to_msg_id, m.fwd_from_id, m.fwd_date, m.fwd_channel_id, m.fwd_channel_post, m.message_tsv, m.reply_to_trusted, m.grouped_id, m.fwd_post_author, m.ttl_period, m.expires_at, m.entities, m.sticker_document_id
+SELECT m.owner_id, m.local_id, m.peer_id, m.from_id, m.date, m.message, m.out, m.edit_date, m.deleted, m.random_id, m.peer_local_id, m.peer_type, m.fanout_id, m.action_type, m.action_user_id, m.file_id, m.reply_to_msg_id, m.fwd_from_id, m.fwd_date, m.fwd_channel_id, m.fwd_channel_post, m.message_tsv, m.reply_to_trusted, m.grouped_id, m.fwd_post_author, m.ttl_period, m.expires_at, m.entities, m.sticker_document_id, m.quote_text, m.quote_entities, m.quote_offset
 FROM messages AS m
 WHERE m.owner_id = $1::bigint
   AND m.peer_type = $2::smallint
@@ -2107,6 +2160,9 @@ func (q *Queries) SearchResultsCalendarPage(ctx context.Context, arg SearchResul
 			&i.ExpiresAt,
 			&i.Entities,
 			&i.StickerDocumentID,
+			&i.QuoteText,
+			&i.QuoteEntities,
+			&i.QuoteOffset,
 		); err != nil {
 			return nil, err
 		}
