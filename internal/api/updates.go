@@ -475,7 +475,8 @@ func chatToTL(c store.Chat, participantsCount int, selfID int64, photo tg.ChatPh
 // no longer entitled to its live metadata.
 //
 // The member view includes a username only for a public channel. Participant
-// counts and admin rights are rendered by their dedicated RPCs.
+// counts are rendered by their dedicated RPCs, as are admin rights, except that
+// a broadcast's admin is told here that they may edit posts.
 // store.Channel.Version has no wire counterpart either: unlike tg.Chat, the
 // current tg.Channel schema carries no version field.
 //

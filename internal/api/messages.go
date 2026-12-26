@@ -1265,6 +1265,11 @@ func (h *handlers) handleEditMessageAfterReplyOnConn(c *mtproto.Conn, r *mtproto
 		if editsAnotherIDSpace(&req) {
 			return nil, nil, nil, errInputRequestInvalid
 		}
+		// Rich text is not stored; ignoring it would report a change that never
+		// happened.
+		if _, rich := req.GetRichMessage(); rich {
+			return nil, nil, nil, errInputRequestInvalid
+		}
 		pollMedia, isPoll := req.Media.(*tg.InputMediaPoll)
 		if !isPoll {
 			res, err := h.editChannelMessage(r, peerID, &req)

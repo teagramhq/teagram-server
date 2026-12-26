@@ -33,11 +33,7 @@ func (h *handlers) editChannelMessage(r *mtproto.Request, channelID int64, req *
 	if req.Media != nil {
 		return nil, errMessageIDInvalid
 	}
-	// Rich text is not stored, and an absent message is not an empty one:
-	// writing either would erase the post's text.
-	if _, rich := req.GetRichMessage(); rich {
-		return nil, errInputRequestInvalid
-	}
+	// An absent message is not an empty one: writing it would erase the text.
 	text, sent := req.GetMessage()
 	if !sent || !validText(text) {
 		return nil, errMessageEmpty
@@ -69,6 +65,9 @@ func (h *handlers) editChannelMessage(r *mtproto.Request, channelID int64, req *
 	case err != nil:
 		h.log.Error("edit channel message", "user_id", r.UserID, "channel_id", channelID, "err", err)
 		return nil, errInternal
+	}
+	if h.channelEditAfterCommitHook != nil {
+		h.channelEditAfterCommitHook()
 	}
 	h.notifyChannelPost(r.Ctx, channelID)
 

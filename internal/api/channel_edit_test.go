@@ -752,7 +752,6 @@ func TestEditChannelPostKeepsTextWhenNoneIsSent(t *testing.T) {
 		t.Fatalf("format post: %v", err)
 	}
 	stored := f.stored(t, post.LocalID)
-	before := f.state(t)
 
 	bare := func() *tg.MessagesEditMessageRequest {
 		return &tg.MessagesEditMessageRequest{Peer: api.InputPeerChannel(f.creator.ID, f.channel.ID), ID: int(post.LocalID)}
@@ -761,6 +760,20 @@ func TestEditChannelPostKeepsTextWhenNoneIsSent(t *testing.T) {
 	rich.SetRichMessage(&tg.InputRichMessageHTML{HTML: "<b>new</b>"})
 	richWithText := f.request(f.creator.ID, post.LocalID, "new text")
 	richWithText.SetRichMessage(&tg.InputRichMessageHTML{HTML: "<b>new</b>"})
+	// Closing a poll takes a path of its own, which must refuse rich text too.
+	sent, err := api.SendMediaForTest(f.s, f.creator.ID, newBlobs(t), api.TestMaxUserStorageBytes, &tg.MessagesSendMediaRequest{
+		Peer: api.InputPeerChannel(f.creator.ID, f.channel.ID), Media: fixedPollMedia("Still open?", "A", "B"), RandomID: 5649023,
+	})
+	if err != nil {
+		t.Fatalf("send poll: %v", err)
+	}
+	closed := fixedPollMedia("ignored", "a", "b")
+	closed.Poll.SetClosed(true)
+	richClose := &tg.MessagesEditMessageRequest{
+		Peer: api.InputPeerChannel(f.creator.ID, f.channel.ID), ID: channelMessageFromSendResult(t, sent).ID, Media: closed,
+	}
+	richClose.SetRichMessage(&tg.InputRichMessageHTML{HTML: "<b>new</b>"})
+	before := f.state(t)
 	entitiesOnly := bare()
 	entitiesOnly.SetEntities([]tg.MessageEntityClass{&tg.MessageEntityItalic{Length: 4}})
 	for _, tc := range []struct {
@@ -769,6 +782,7 @@ func TestEditChannelPostKeepsTextWhenNoneIsSent(t *testing.T) {
 	}{
 		{"rich message", "INPUT_REQUEST_INVALID", rich},
 		{"rich message with text", "INPUT_REQUEST_INVALID", richWithText},
+		{"rich message with a poll close", "INPUT_REQUEST_INVALID", richClose},
 		{"no fields", "MESSAGE_EMPTY", bare()},
 		{"entities without text", "MESSAGE_EMPTY", entitiesOnly},
 	} {
@@ -892,32 +906,34 @@ func TestEditChannelPostDifferenceCarriesItsSnapshot(t *testing.T) {
 	}
 }
 
-// Each of several racing edits is answered with its own text at its own pts.
+// The reply renders what its own edit wrote, even when another edit commits
+// before the reply is built.
 func TestEditChannelPostRepliesWithItsOwnEdit(t *testing.T) {
 	t.Parallel()
 	f := newChannelEditFixture(t, false, "channel_edit_replies")
 	post := f.post(t, f.creator.ID, "original", 5649020)
+	before := f.state(t)
 
-	var wg sync.WaitGroup
-	for i := range 12 {
-		wg.Go(func() {
-			text := "edit " + strings.Repeat("x", i+1)
-			result, err := f.edit(f.creator.ID, post.LocalID, text)
-			if err != nil {
-				t.Errorf("edit %d: %v", i, err)
-				return
-			}
-			edit, ok := result.Updates[0].(*tg.UpdateEditChannelMessage)
-			if !ok {
-				t.Errorf("edit %d update = %T", i, result.Updates[0])
-				return
-			}
-			if message, ok := edit.Message.(*tg.Message); !ok || message.Message != text {
-				t.Errorf("edit %d reply at pts %d = %#v, want %q", i, edit.Pts, edit.Message, text)
+	enc, err := api.EditMessageForTestWithAfterCommitHook(f.s, f.creator.ID,
+		f.request(f.creator.ID, post.LocalID, "first edit"), func() {
+			if _, err := f.edit(f.admin.ID, post.LocalID, "second edit"); err != nil {
+				t.Errorf("second edit: %v", err)
 			}
 		})
+	if err != nil {
+		t.Fatalf("first edit: %v", err)
 	}
-	wg.Wait()
+	reply, ok := enc.(*tg.Updates)
+	if !ok {
+		t.Fatalf("reply = %T", enc)
+	}
+	edit, message := editedChannelMessage(t, reply.Updates)
+	if edit.Pts != before+1 || message.Message != "first edit" {
+		t.Fatalf("reply = pts %d %q, want pts %d with the first edit", edit.Pts, message.Message, before+1)
+	}
+	if got := f.state(t); got != before+2 {
+		t.Fatalf("channel pts = %d, want %d with the second edit", got, before+2)
+	}
 }
 
 // The same spans in another order are the same formatting.

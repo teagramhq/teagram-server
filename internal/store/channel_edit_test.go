@@ -3,6 +3,7 @@ package store_test
 import (
 	"context"
 	"errors"
+	"slices"
 	"strings"
 	"testing"
 
@@ -118,6 +119,60 @@ func TestEditChannelMessageReplacesTextInOneStep(t *testing.T) {
 		if len(posts) != want || len(hits) != want {
 			t.Fatalf("search %q = %d in channel, %d global, want %d", query, len(posts), len(hits), want)
 		}
+	}
+}
+
+// A repeated span, a link target and a mentioned user are all formatting.
+func TestEditChannelMessageAppliesSameSpanFormattingChanges(t *testing.T) {
+	t.Parallel()
+	span := func(kind store.PollDescriptionEntityType) store.PollDescriptionEntity {
+		return store.PollDescriptionEntity{Type: kind, Length: 4}
+	}
+	link := func(url string) store.PollDescriptionEntity {
+		return store.PollDescriptionEntity{Type: store.PollDescriptionEntityTextURL, Length: 4, Text: url}
+	}
+	mention := func(userID int64) store.PollDescriptionEntity {
+		return store.PollDescriptionEntity{Type: store.PollDescriptionEntityMentionName, Length: 4, Argument: userID}
+	}
+	bold, italic := span(store.PollDescriptionEntityBold), span(store.PollDescriptionEntityItalic)
+	for _, tc := range []struct {
+		name     string
+		from, to []store.PollDescriptionEntity
+	}{
+		{
+			"duplicates",
+			[]store.PollDescriptionEntity{bold, bold, italic},
+			[]store.PollDescriptionEntity{bold, italic, italic},
+		},
+		{
+			"text",
+			[]store.PollDescriptionEntity{link("https://example.com/old")},
+			[]store.PollDescriptionEntity{link("https://example.com/new")},
+		},
+		{
+			"argument",
+			[]store.PollDescriptionEntity{mention(1)},
+			[]store.PollDescriptionEntity{mention(2)},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ctx := context.Background()
+			f := newChannelEditStore(t, false)
+			localID := f.post(t, f.creator.ID, "original", 1)
+			if _, err := f.s.EditChannelMessage(ctx, f.channel.ID, f.creator.ID, localID, "original", tc.from, 1024); err != nil {
+				t.Fatalf("format: %v", err)
+			}
+			_, pts := f.read(t, localID)
+
+			if _, err := f.s.EditChannelMessage(ctx, f.channel.ID, f.creator.ID, localID, "original", tc.to, 1024); err != nil {
+				t.Fatalf("reformat: %v", err)
+			}
+			after, afterPts := f.read(t, localID)
+			if got := store.DecodeMessageEntities([]byte(after.Entities)); !slices.Equal(got, tc.to) || afterPts != pts+1 {
+				t.Fatalf("entities = %#v pts %d, want %#v pts %d", got, afterPts, tc.to, pts+1)
+			}
+		})
 	}
 }
 

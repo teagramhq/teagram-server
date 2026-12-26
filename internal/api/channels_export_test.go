@@ -207,6 +207,23 @@ func GetChannelDifferenceForTestWithAfterSnapshotHook(
 	return h.handleGetChannelDifference(&mtproto.Request{Ctx: context.Background(), UserID: userID, Buf: &buf})
 }
 
+// EditMessageForTestWithAfterCommitHook pauses a channel edit after it commits
+// and before its reply is built.
+func EditMessageForTestWithAfterCommitHook(
+	s *store.Store,
+	userID int64,
+	req *tg.MessagesEditMessageRequest,
+	hook func(),
+) (bin.Encoder, error) {
+	var buf bin.Buffer
+	if err := req.Encode(&buf); err != nil {
+		return nil, err
+	}
+	h := testHandlers(s)
+	h.channelEditAfterCommitHook = hook
+	return h.handleEditMessage(&mtproto.Request{Ctx: context.Background(), UserID: userID, Buf: &buf})
+}
+
 // BuildChannelUpdatesForTest renders the next channel update batch the live
 // push path builds for a member.
 func BuildChannelUpdatesForTest(s *store.Store, userID, channelID int64, fromPts, limit int) (bin.Encoder, error) {
