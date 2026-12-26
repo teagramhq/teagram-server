@@ -2,6 +2,7 @@ package api_test
 
 import (
 	"context"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -446,6 +447,85 @@ SELECT $1, id, 0, 0 FROM new_users`, group.ID)
 			}
 			if rpc.ErrorMessage != want {
 				t.Errorf("error = %s, want %s", rpc.ErrorMessage, want)
+			}
+		})
+	}
+}
+
+// Clients list subscribers and administrator candidates with an empty search, so
+// it must answer exactly as the recent filter does, refusals included.
+func TestGetParticipantsEmptySearchMatchesRecent(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name      string
+		megagroup bool
+	}{
+		{name: "channel"},
+		{name: "supergroup", megagroup: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			s, _ := openStoreDSN(t)
+			creator := mustUser(t, s, "+15551982501")
+			subscriber := mustUser(t, s, "+15551982502")
+			banned := mustUser(t, s, "+15551982503")
+			outsider := mustUser(t, s, "+15551982504")
+			channel := createChannel(t, s, creator.ID, &tg.ChannelsCreateChannelRequest{
+				Broadcast: !tc.megagroup, Megagroup: tc.megagroup, Title: "Empty search",
+			})
+			if _, err := api.InviteToChannelForTest(s, creator.ID, &tg.ChannelsInviteToChannelRequest{
+				Channel: api.InputChannel(creator.ID, channel.ID),
+				Users: []tg.InputUserClass{
+					api.InputUser(creator.ID, subscriber.ID),
+					api.InputUser(creator.ID, banned.ID),
+				},
+			}); err != nil {
+				t.Fatalf("invite participants: %v", err)
+			}
+			if err := s.SetChannelBan(ctx, channel.ID, creator.ID, banned.ID, nil, true); err != nil {
+				t.Fatalf("ban participant: %v", err)
+			}
+			h := fullChannelDispatcher(s)
+			list := func(viewerID int64, filter tg.ChannelParticipantsFilterClass, offset, limit int) (*tg.ChannelsChannelParticipants, *mt.RPCError) {
+				return getParticipantsViaDispatcher(t, h, viewerID, false, api.InputChannel(viewerID, channel.ID), filter, offset, limit)
+			}
+
+			for _, page := range []struct{ offset, limit int }{{0, 20}, {0, 1}, {1, 1}, {2, 20}} {
+				recent, rpc := list(creator.ID, &tg.ChannelParticipantsRecent{}, page.offset, page.limit)
+				if rpc != nil {
+					t.Fatalf("recent offset %d limit %d: %d %s", page.offset, page.limit, rpc.ErrorCode, rpc.ErrorMessage)
+				}
+				search, rpc := list(creator.ID, &tg.ChannelParticipantsSearch{}, page.offset, page.limit)
+				if rpc != nil {
+					t.Fatalf("empty search offset %d limit %d: %d %s", page.offset, page.limit, rpc.ErrorCode, rpc.ErrorMessage)
+				}
+				if search.Count != recent.Count || !reflect.DeepEqual(search.Participants, recent.Participants) {
+					t.Errorf("offset %d limit %d: empty search = %d %v, recent = %d %v",
+						page.offset, page.limit, search.Count, search.Participants, recent.Count, recent.Participants)
+				}
+			}
+			all, rpc := list(creator.ID, &tg.ChannelParticipantsSearch{}, 0, 20)
+			if rpc != nil {
+				t.Fatalf("empty search: %d %s", rpc.ErrorCode, rpc.ErrorMessage)
+			}
+			if len(all.Participants) != 2 ||
+				participantID(all.Participants[0]) != creator.ID || participantID(all.Participants[1]) != subscriber.ID {
+				t.Errorf("empty search rows = %v, want creator %d and subscriber %d", all.Participants, creator.ID, subscriber.ID)
+			}
+
+			refused := []int64{banned.ID, outsider.ID}
+			if !tc.megagroup {
+				refused = append(refused, subscriber.ID)
+			}
+			for _, viewerID := range refused {
+				for _, filter := range []tg.ChannelParticipantsFilterClass{
+					&tg.ChannelParticipantsRecent{}, &tg.ChannelParticipantsSearch{},
+				} {
+					if _, rpc := list(viewerID, filter, 0, 20); rpc == nil || rpc.ErrorMessage != "PEER_ID_INVALID" {
+						t.Errorf("viewer %d %T error = %v, want PEER_ID_INVALID", viewerID, filter, rpc)
+					}
+				}
 			}
 		})
 	}
