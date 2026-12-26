@@ -1308,6 +1308,51 @@ func TestForwardChannelServiceMessageIntoGeneralReadsNoBlob(t *testing.T) {
 	}
 }
 
+// A photo the source group's hidden history keeps from the caller is refused
+// before General reads it.
+func TestForwardHiddenPhotoIntoGeneralReadsNoBlob(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	s := openStore(t)
+	general := createGeneralChat(t, s)
+	author := mustUser(t, s, "+15555662027")
+	member := mustUser(t, s, "+15555662028")
+	if _, _, err := s.JoinChannelByUsername(ctx, general.ID, member.ID); err != nil {
+		t.Fatalf("join General: %v", err)
+	}
+	source, err := s.CreateChannel(ctx, author.ID, "hidden photo source", "", true)
+	if err != nil {
+		t.Fatalf("create source: %v", err)
+	}
+	if _, _, _, err = s.SetChannelPreHistoryHidden(ctx, source.ID, author.ID, true); err != nil {
+		t.Fatalf("hide earlier history: %v", err)
+	}
+	// The photo has no bytes in the blob store, so any read of it fails.
+	photo := photoWithoutDigest(t, s, author.ID, 10)
+	post, _, _, err := s.PostChannelMessage(ctx, source.ID, author.ID, "", 1, &photo.ID, 0)
+	if err != nil {
+		t.Fatalf("post photo: %v", err)
+	}
+	joinByInvite(t, s, source, member.ID)
+	before, err := s.ChannelState(ctx, general.ID)
+	if err != nil {
+		t.Fatalf("General pts: %v", err)
+	}
+
+	blobs := &readCountingBlobs{Store: newBlobs(t)}
+	_, err = api.ForwardMessagesForTestWithDemoGeneralChat(s, member.ID, &tg.MessagesForwardMessagesRequest{
+		FromPeer: api.InputPeerChannel(member.ID, source.ID), ToPeer: api.InputPeerChannel(member.ID, general.ID),
+		ID: []int{int(post.LocalID)}, RandomID: []int64{8101},
+	}, blobs)
+	rpcError(t, err, "MESSAGE_ID_INVALID")
+	if got := blobs.reads.Load(); got != 0 {
+		t.Errorf("blob reads = %d, want 0", got)
+	}
+	if after, err := s.ChannelState(ctx, general.ID); err != nil || after != before {
+		t.Fatalf("refused forward moved pts %d to %d: %v", before, after, err)
+	}
+}
+
 // A photo stored without a digest is read once; the repeats General refuses as
 // duplicates read nothing.
 func TestForwardIntoDemoGeneralChatHashesAPhotoOnce(t *testing.T) {

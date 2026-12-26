@@ -371,7 +371,11 @@ func runSinglePostSurvivesBatch(t *testing.T, first string) {
 			calls++
 			if calls == 1 {
 				close(blocked)
-				<-release
+				// stop cancels ctx, so a failed test does not hang in cleanup.
+				select {
+				case <-release:
+				case <-ctx.Done():
+				}
 				return
 			}
 			u.deliverChannelPost(ctx, channelID, []int64{subscriber.ID}, func(int64) []pushConn { return []pushConn{conn} })

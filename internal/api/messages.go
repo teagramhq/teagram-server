@@ -1777,7 +1777,7 @@ func (h *handlers) forwardSources(r *mtproto.Request, req *tg.MessagesForwardMes
 		if _, err = h.requireChannelMember(r.Ctx, srcPeerID, r.UserID); err != nil {
 			return 0, nil, err
 		}
-		chMsgs, err := h.store.ChannelMessages(r.Ctx, srcPeerID, localIDs)
+		chMsgs, err := h.store.ChannelMessagesForMember(r.Ctx, srcPeerID, r.UserID, localIDs)
 		if err != nil {
 			h.log.Error("forward channel messages", "user_id", r.UserID, "err", err)
 			return 0, nil, errInternal
@@ -1786,7 +1786,7 @@ func (h *handlers) forwardSources(r *mtproto.Request, req *tg.MessagesForwardMes
 			m, ok := chMsgs[id]
 			// A service message has no content to carry. It is refused here, before
 			// General reads the batch's photos.
-			if !ok || m.Deleted || m.Action != store.ChannelMessageActionNone {
+			if !ok || m.Action != store.ChannelMessageActionNone {
 				return 0, nil, errMessageIDInvalid
 			}
 			fileID := int64(0)
