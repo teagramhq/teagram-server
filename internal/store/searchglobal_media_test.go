@@ -332,6 +332,13 @@ func TestSearchGlobalMediaHidesWhatTheCallerCanNoLongerRead(t *testing.T) {
 			exec(t, w, `UPDATE channel_messages SET expires_at = $2 WHERE channel_id = $1`, w.channel.ID, past)
 			return store.PeerTypeChannel
 		}},
+		// Own copies of a deleted account are kept from it by session revocation
+		// and erasure; the shared posts are gated by the search itself.
+		{name: "account deleted", lose: func(t *testing.T, w *mediaWorld) store.PeerType {
+			t.Helper()
+			exec(t, w, `UPDATE users SET deleted_at = $2 WHERE id = $1`, w.caller.ID, past)
+			return store.PeerTypeChannel
+		}},
 		{name: "removed from the group", lose: func(t *testing.T, w *mediaWorld) store.PeerType {
 			t.Helper()
 			if _, _, _, err := w.s.RemoveChatUser(context.Background(), w.chat.ID, w.caller.ID, w.other.ID); err != nil {
@@ -381,6 +388,12 @@ func TestSearchGlobalMediaHidesWhatTheCallerCanNoLongerRead(t *testing.T) {
 			}
 			if len(first) != 12 {
 				t.Fatalf("first page = %d hits, want the 12 of the other chats", len(first))
+			}
+			// The page query itself leaves the lost rows out: were it to pick them
+			// and leave the body read to drop them, this page would come up short.
+			full, err := w.s.SearchGlobalMedia(ctx, w.caller.ID, store.MediaSearchFilterDocument, "", nil, 12)
+			if err != nil || len(full) != 12 {
+				t.Fatalf("page of 12 = %d hits, err %v, want it full", len(full), err)
 			}
 		})
 	}
