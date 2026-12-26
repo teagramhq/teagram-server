@@ -149,3 +149,194 @@ func TestForwardIntoChannelPushesEveryPost(t *testing.T) {
 	case <-time.After(200 * time.Millisecond):
 	}
 }
+
+// forwardPushFixture is a channel of admin with one connected subscriber.
+func forwardPushFixture(t *testing.T) (s *store.Store, dsn string, admin, subscriber store.User, channel store.Channel) {
+	t.Helper()
+	ctx := context.Background()
+	dsn = pgtest.DSN(t)
+	s, err := store.Open(ctx, dsn, pgtest.EncKey(), store.WithoutBlobStore())
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := s.Close(); err != nil {
+			t.Errorf("close store: %v", err)
+		}
+	})
+	if admin, err = s.CreateUser(ctx, "+15555662041"); err != nil {
+		t.Fatalf("create admin: %v", err)
+	}
+	if subscriber, err = s.CreateUser(ctx, "+15555662042"); err != nil {
+		t.Fatalf("create subscriber: %v", err)
+	}
+	if channel, err = s.CreateChannel(ctx, admin.ID, "Forward push", "", false); err != nil {
+		t.Fatalf("create channel: %v", err)
+	}
+	hash, err := s.CreateChannelInvite(ctx, channel.ID, admin.ID)
+	if err != nil {
+		t.Fatalf("create invite: %v", err)
+	}
+	if _, _, err = s.JoinChannelByInvite(ctx, hash, subscriber.ID); err != nil {
+		t.Fatalf("join channel: %v", err)
+	}
+	return s, dsn, admin, subscriber, channel
+}
+
+func pushedPostPts(batches []*tg.Updates) []int {
+	var pts []int
+	for _, batch := range batches {
+		for _, update := range batch.Updates {
+			if up, ok := update.(*tg.UpdateNewChannelMessage); ok {
+				pts = append(pts, up.Pts)
+			}
+		}
+	}
+	return pts
+}
+
+// A batch's notification that replaces a pending single forward still delivers
+// that forward's post.
+func TestForwardIntoChannelSingleSurvivesCoalescingWithBatch(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	s, dsn, admin, subscriber, channel := forwardPushFixture(t)
+	other, err := s.CreateUser(ctx, "+15555662043")
+	if err != nil {
+		t.Fatalf("create other: %v", err)
+	}
+	for i := range 3 {
+		if _, _, _, _, err = s.SendMessage(ctx, other.ID, admin.ID, "text", int64(i+1), 0, 0); err != nil {
+			t.Fatalf("send text: %v", err)
+		}
+	}
+	history, err := s.History(ctx, admin.ID, store.PeerTypeUser, other.ID, 0, 10)
+	if err != nil || len(history) != 3 {
+		t.Fatalf("history = %d messages, %v", len(history), err)
+	}
+	ids := make([]int, 0, len(history))
+	for _, m := range history {
+		ids = append(ids, int(m.LocalID))
+	}
+	slices.Sort(ids)
+
+	log := slog.New(slog.DiscardHandler)
+	h := testHandlers(s)
+	u := &Updater{h: h, log: log}
+	conn := &fakePushConn{}
+	blocked, release := make(chan struct{}), make(chan struct{})
+	scheduled, delivered := make(chan struct{}, 1), make(chan struct{}, 8)
+	calls := 0 // one channel's callbacks never run concurrently
+	_, stop, err := store.StartListener(ctx, dsn,
+		func(context.Context, int64) {},
+		func(context.Context, int64, int64) {},
+		func(context.Context, int64, int64) { scheduled <- struct{}{} },
+		func(ctx context.Context, channelID int64) {
+			calls++
+			if calls == 1 {
+				close(blocked)
+				<-release
+				return
+			}
+			u.deliverChannelPost(ctx, channelID, []int64{subscriber.ID}, func(int64) []pushConn { return []pushConn{conn} })
+			delivered <- struct{}{}
+		},
+		func(context.Context, int64, int64) {},
+		func(context.Context, int64, bool) {},
+		func(context.Context, int64, int) {},
+		func(context.Context, int64, int64, int64) {},
+		func(context.Context, store.PeerType, int64, int32) {},
+		log,
+	)
+	if err != nil {
+		t.Fatalf("start listener: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := stop(); err != nil {
+			t.Errorf("stop listener: %v", err)
+		}
+	})
+	wait := func(ch <-chan struct{}, what string) {
+		t.Helper()
+		select {
+		case <-ch:
+		case <-time.After(10 * time.Second):
+			t.Fatal("no " + what)
+		}
+	}
+
+	// Hold the channel's delivery so both forwards' notifications queue.
+	if err = s.Notify(ctx, store.ChannelPost, store.ChannelPostPayload(channel.ID)); err != nil {
+		t.Fatalf("notify: %v", err)
+	}
+	wait(blocked, "first delivery")
+	before, err := s.ChannelState(ctx, channel.ID)
+	if err != nil {
+		t.Fatalf("channel pts: %v", err)
+	}
+	for i, part := range [][]int{ids[:1], ids[1:]} {
+		req := &tg.MessagesForwardMessagesRequest{
+			FromPeer: InputPeerUser(admin.ID, other.ID), ID: part, ToPeer: InputPeerChannel(admin.ID, channel.ID),
+		}
+		for j := range part {
+			req.RandomID = append(req.RandomID, int64(100*(i+1)+j))
+		}
+		var buf bin.Buffer
+		if err = req.Encode(&buf); err != nil {
+			t.Fatalf("encode: %v", err)
+		}
+		if _, err = h.handleForwardMessages(&mtproto.Request{Ctx: ctx, UserID: admin.ID, Buf: &buf}); err != nil {
+			t.Fatalf("forward: %v", err)
+		}
+	}
+	// Notifications arrive in order, so both posts are queued once this one is.
+	if err = s.Notify(ctx, store.ChannelEvict, store.EvictPayload(admin.ID, 1)); err != nil {
+		t.Fatalf("notify: %v", err)
+	}
+	wait(scheduled, "eviction notification")
+	close(release)
+	wait(delivered, "channel post delivery")
+
+	if got, want := pushedPostPts(conn.got), []int{before + 1, before + 2, before + 3}; !slices.Equal(got, want) {
+		t.Fatalf("pushed pts %v, want %v", got, want)
+	}
+}
+
+// A coalesced batch longer than one window is delivered to its end.
+func TestDeliverChannelPostContinuesPastOneWindow(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	s, _, admin, subscriber, channel := forwardPushFixture(t)
+	before, err := s.ChannelState(ctx, channel.ID)
+	if err != nil {
+		t.Fatalf("channel pts: %v", err)
+	}
+	const posts = maxDiffEvents + 1
+	for sent := 0; sent < posts; {
+		n := min(100, posts-sent)
+		sources := make([]store.ForwardSource, n)
+		randomIDs := make([]int64, n)
+		for i := range sources {
+			sources[i] = store.ForwardSource{FromID: admin.ID, Date: time.Now(), Text: "post", SourceID: int64(i + 1)}
+			randomIDs[i] = int64(sent + i + 1)
+		}
+		if _, err = s.ForwardChannelMessages(ctx, channel.ID, admin.ID, sources, randomIDs, store.ChannelForwardOptions{}); err != nil {
+			t.Fatalf("forward: %v", err)
+		}
+		sent += n
+	}
+
+	u := &Updater{h: testHandlers(s), log: slog.New(slog.DiscardHandler)}
+	conn := &fakePushConn{}
+	u.deliverChannelPost(store.WithChannelPostBatch(ctx, before), channel.ID, []int64{subscriber.ID},
+		func(int64) []pushConn { return []pushConn{conn} })
+
+	got := pushedPostPts(conn.got)
+	want := make([]int, posts)
+	for i := range want {
+		want[i] = before + i + 1
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("pushed %d posts in %d batches, want %d in order", len(got), len(conn.got), posts)
+	}
+}

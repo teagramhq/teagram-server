@@ -109,20 +109,31 @@ func lockChannelForForward(ctx context.Context, qtx Querier, channelID, userID i
 func heldChannelForwards(
 	ctx context.Context, qtx Querier, channelID, userID int64, randomIDs []int64,
 ) (map[int64]ChannelForwardedPost, error) {
-	expired, err := qtx.ExpiredChannelMessageRandomIDs(ctx, db.ExpiredChannelMessageRandomIDsParams{
-		ChannelID: channelID, RandomIds: randomIDs,
-	})
+	rows, expired, err := albumDedupRows(ctx, len(randomIDs),
+		func(ctx context.Context) ([]int64, error) {
+			expired, err := qtx.ExpiredChannelMessageRandomIDs(ctx, db.ExpiredChannelMessageRandomIDsParams{
+				ChannelID: channelID, RandomIds: randomIDs,
+			})
+			if err != nil {
+				return nil, fmt.Errorf("channel forward expired random_id lookup: %w", err)
+			}
+			return expired, nil
+		},
+		func(ctx context.Context) ([]db.ChannelMessagesByRandomIDsRow, error) {
+			rows, err := qtx.ChannelMessagesByRandomIDs(ctx, db.ChannelMessagesByRandomIDsParams{
+				ChannelID: channelID, RandomIds: randomIDs,
+			})
+			if err != nil {
+				return nil, fmt.Errorf("channel forward random_id lookup: %w", err)
+			}
+			return rows, nil
+		},
+	)
 	if err != nil {
-		return nil, fmt.Errorf("channel forward expired random_id lookup: %w", err)
+		return nil, err
 	}
-	if len(expired) > 0 {
+	if expired {
 		return nil, ErrRandomIDDuplicate
-	}
-	rows, err := qtx.ChannelMessagesByRandomIDs(ctx, db.ChannelMessagesByRandomIDsParams{
-		ChannelID: channelID, RandomIds: randomIDs,
-	})
-	if err != nil {
-		return nil, fmt.Errorf("channel forward random_id lookup: %w", err)
 	}
 	held := make(map[int64]ChannelForwardedPost, len(rows))
 	if len(rows) == 0 {

@@ -1545,12 +1545,14 @@ func lockLiveUserStickerDocuments(ctx context.Context, qtx Querier, documentIDs 
 	for _, row := range rows {
 		setIDs = append(setIDs, row.SetID)
 	}
-	for _, setID := range ascendingUnique(setIDs) {
-		if _, err = qtx.LockLiveUserStickerSet(ctx, setID); errors.Is(err, pgx.ErrNoRows) {
-			return ErrMediaInvalid
-		} else if err != nil {
-			return fmt.Errorf("lock live user sticker set: %w", err)
-		}
+	setIDs = ascendingUnique(setIDs)
+	// One statement locks them in ascending id order, leaving out any not live.
+	locked, err := qtx.LockLiveUserStickerSetReportTargets(ctx, setIDs)
+	if err != nil {
+		return fmt.Errorf("lock live user sticker sets: %w", err)
+	}
+	if len(locked) != len(setIDs) {
+		return ErrMediaInvalid
 	}
 	// A remover can acquire the set row before this transaction and commit while
 	// this send waits on FOR SHARE. Re-resolve after all locks so a removed item

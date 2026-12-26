@@ -295,3 +295,146 @@ func TestForwardChannelMessagesRightsRetryAndBatch(t *testing.T) {
 	}
 	assertState(before + 3)
 }
+
+// beforeQueryTracer runs a hook once, ahead of the first statement naming query.
+type beforeQueryTracer struct {
+	query string
+	hook  atomic.Pointer[func()]
+}
+
+func (b *beforeQueryTracer) TraceQueryStart(ctx context.Context, _ *pgx.Conn, data pgx.TraceQueryStartData) context.Context {
+	if strings.Contains(data.SQL, "name: "+b.query+" ") {
+		if hook := b.hook.Swap(nil); hook != nil {
+			(*hook)()
+		}
+	}
+	return ctx
+}
+
+func (*beforeQueryTracer) TraceQueryEnd(context.Context, *pgx.Conn, pgx.TraceQueryEndData) {}
+
+// A post that expires between the two random_id lookups of a mixed retry still
+// holds its random_id.
+func TestForwardChannelMessagesPostExpiringDuringRetryLookup(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	dsn := pgtest.DSN(t)
+	if strings.HasPrefix(dsn, "sqlite:") {
+		t.Skip("the race is set up through the PostgreSQL query tracer")
+	}
+	tracer := &beforeQueryTracer{query: "ChannelMessagesByRandomIDs"}
+	s, err := store.Open(ctx, dsn, pgtest.EncKey(), store.WithoutBlobStore(), store.WithQueryTracer(tracer))
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := s.Close(); err != nil {
+			t.Errorf("close: %v", err)
+		}
+	})
+	owner := mustUser(t, s, "+15559320031")
+	channel, err := s.CreateChannel(ctx, owner.ID, "expiry", "", false)
+	if err != nil {
+		t.Fatalf("create channel: %v", err)
+	}
+	sources := []store.ForwardSource{
+		{FromID: owner.ID, Date: time.Now(), Text: "held", SourceID: 1},
+		{FromID: owner.ID, Date: time.Now(), Text: "new", SourceID: 2},
+	}
+	if _, err = s.ForwardChannelMessages(ctx, channel.ID, owner.ID, sources[:1], []int64{1}, store.ChannelForwardOptions{}); err != nil {
+		t.Fatalf("forward: %v", err)
+	}
+	before, err := s.ChannelState(ctx, channel.ID)
+	if err != nil {
+		t.Fatalf("channel pts: %v", err)
+	}
+
+	// The post has to be live at the expired lookup and expired at the live one.
+	// Setting that now keeps the hook from writing under the forward's locks.
+	tag, err := store.StoreDBTXForTest(s).Exec(ctx, `UPDATE channel_messages
+		SET expires_at = statement_timestamp() + interval '3 seconds' WHERE channel_id = $1 AND random_id = 1`, channel.ID)
+	if err != nil || tag.RowsAffected() != 1 {
+		t.Fatalf("set post expiry = %v, %v", tag, err)
+	}
+	expired := false
+	expire := func() {
+		if _, err := store.StoreDBTXForTest(s).Exec(ctx, `SELECT pg_sleep_until(expires_at) FROM channel_messages
+			WHERE channel_id = $1 AND random_id = 1`, channel.ID); err != nil {
+			t.Errorf("wait for post expiry: %v", err)
+			return
+		}
+		expired = true
+	}
+	tracer.hook.Store(&expire)
+	_, err = s.ForwardChannelMessages(ctx, channel.ID, owner.ID, sources, []int64{1, 2}, store.ChannelForwardOptions{})
+	if !expired {
+		t.Fatal("the post did not expire between the lookups")
+	}
+	if !errors.Is(err, store.ErrRandomIDDuplicate) {
+		t.Fatalf("mixed retry = %v, want ErrRandomIDDuplicate", err)
+	}
+	after, err := s.ChannelState(ctx, channel.ID)
+	if err != nil || after != before {
+		t.Fatalf("channel pts = %d, %v, want %d", after, err, before)
+	}
+}
+
+// The destination's lock is held while the sticker sets are locked, so that
+// does not take a statement per set.
+func TestForwardChannelMessagesStatementsDoNotGrowWithStickerSets(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	counter := &forwardStatementCounter{}
+	dsn := pgtest.DSN(t)
+	s, err := store.Open(ctx, dsn, pgtest.EncKey(), store.WithBlobStore(testBlobs(t)), store.WithQueryTracer(counter))
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := s.Close(); err != nil {
+			t.Errorf("close: %v", err)
+		}
+	})
+	owner := mustUser(t, s, "+15559320032")
+	channel, err := s.CreateChannel(ctx, owner.ID, "sets", "", false)
+	if err != nil {
+		t.Fatalf("create channel: %v", err)
+	}
+
+	made := 0
+	creator := owner
+	statements := func(sets int) int64 {
+		t.Helper()
+		sources := make([]store.ForwardSource, sets)
+		randomIDs := make([]int64, sets)
+		for i := range sources {
+			// An account may create only so many sets.
+			if made%store.MaxUserStickerSetsPerAccount == 0 {
+				creator = mustUser(t, s, fmt.Sprintf("+1555933%04d", made))
+			}
+			made++
+			data := []byte("hello world")
+			file := stickerSetFileWithBytes(t, s, creator, data)
+			if _, err := createOneFileStickerSet(ctx, s, creator, file, "Set", fmt.Sprintf("forward_cost_%d", made), data); err != nil {
+				t.Fatalf("create sticker set: %v", err)
+			}
+			sources[i] = store.ForwardSource{FromID: owner.ID, Date: time.Now(), StickerDocumentID: file.ID, SourceID: int64(i + 1)}
+			randomIDs[i] = int64(made)
+		}
+		counter.statements.Store(0)
+		posts, err := s.ForwardChannelMessages(ctx, channel.ID, owner.ID, sources, randomIDs, store.ChannelForwardOptions{})
+		count := counter.statements.Load()
+		if err != nil || len(posts) != sets {
+			t.Fatalf("forward from %d sets = %d posts, %v", sets, len(posts), err)
+		}
+		return count
+	}
+
+	one, hundred := statements(1), statements(100)
+	if one != hundred {
+		t.Fatalf("statements = %d for one sticker set, %d for 100", one, hundred)
+	}
+	if !strings.HasPrefix(dsn, "sqlite:") && one == 0 {
+		t.Fatal("the tracer saw no statements")
+	}
+}

@@ -1147,3 +1147,65 @@ func TestForwardIntoDemoGeneralChatRefusesRepeatedPhotoWithoutDigest(t *testing.
 		t.Fatalf("another photo: %v", err)
 	}
 }
+
+// Reading the sources of a forward from a chat takes the same statements for
+// one message as for sixty.
+func TestForwardIntoChannelSourceReadsDoNotGrowWithMessages(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	counter := &statementCounter{}
+	s, dsn := openStoreDSNWithOptions(t, store.WithQueryTracer(counter))
+	c := newForwardCast(t, s, false)
+	chat, err := s.CreateChat(ctx, c.owner.ID, "source", []int64{c.member.ID})
+	if err != nil {
+		t.Fatalf("create chat: %v", err)
+	}
+	for i := range 60 {
+		if _, _, _, _, err = s.SendMessage(ctx, c.member.ID, c.owner.ID, "private", int64(i+1), 0, 0); err != nil {
+			t.Fatalf("send private: %v", err)
+		}
+		if _, _, _, err = s.SendChatMessage(ctx, store.FanOut{
+			FromID: c.member.ID, ChatID: chat.ID, Text: "group", RandomID: int64(1000 + i),
+		}); err != nil {
+			t.Fatalf("send group: %v", err)
+		}
+	}
+
+	for name, from := range map[string]tg.InputPeerClass{
+		"private": api.InputPeerUser(c.owner.ID, c.member.ID),
+		"group":   &tg.InputPeerChat{ChatID: chat.ID},
+	} {
+		var ids []int
+		for _, message := range oldestFirstHistory(t, s, c.owner.ID, from) {
+			ids = append(ids, message.ID)
+		}
+		if name == "group" {
+			// The oldest is the service message of the group's creation.
+			ids = ids[len(ids)-60:]
+		}
+		if len(ids) != 60 {
+			t.Fatalf("%s history = %d messages", name, len(ids))
+		}
+		statements := func(n int) int64 {
+			t.Helper()
+			req := c.request(c.owner.ID, from, ids[:n]...)
+			counter.statements.Store(0)
+			updates, err := c.forward(c.owner.ID, req)
+			count := counter.statements.Load()
+			if err != nil {
+				t.Fatalf("%s: forward %d: %v", name, n, err)
+			}
+			if got := len(posted(t, updates, c.pts(t)-n)); got != n {
+				t.Fatalf("%s: forward %d posted %d", name, n, got)
+			}
+			return count
+		}
+		one, sixty := statements(1), statements(60)
+		if one != sixty {
+			t.Errorf("%s: statements = %d for one message, %d for 60", name, one, sixty)
+		}
+		if !strings.HasPrefix(dsn, "sqlite:") && one == 0 {
+			t.Fatal("the tracer saw no statements")
+		}
+	}
+}

@@ -1796,12 +1796,22 @@ func (h *handlers) forwardSources(r *mtproto.Request, req *tg.MessagesForwardMes
 
 	// User or chat source: resolve each message from the messages table and
 	// validate ownership of each.
+	msgs, err := h.store.MessagesByOwnerLocalIDs(r.Ctx, r.UserID, localIDs)
+	if err != nil {
+		h.log.Error("forward lookup sources", "user_id", r.UserID, "err", err)
+		return 0, nil, errInternal
+	}
+	pollIDs, err := h.store.PollMessageCopiesByOwnerLocalIDs(r.Ctx, r.UserID, localIDs)
+	if err != nil {
+		h.log.Error("check forwarded poll sources", "user_id", r.UserID, "err", err)
+		return 0, nil, errInternal
+	}
+	polls := make(map[int64]bool, len(pollIDs))
+	for _, id := range pollIDs {
+		polls[id] = true
+	}
 	for _, id := range localIDs {
-		m, ok, err := h.store.MessageByOwnerLocal(r.Ctx, r.UserID, id)
-		if err != nil {
-			h.log.Error("forward lookup source", "user_id", r.UserID, "err", err)
-			return 0, nil, errInternal
-		}
+		m, ok := msgs[id]
 		if !ok || m.Deleted {
 			return 0, nil, errPeerIDInvalid
 		}
@@ -1813,14 +1823,7 @@ func (h *handlers) forwardSources(r *mtproto.Request, req *tg.MessagesForwardMes
 		if m.Action != store.ChatActionNone {
 			return 0, nil, errMessageIDInvalid
 		}
-		isPoll, pollErr := h.store.HasPollMessageCopy(r.Ctx, r.UserID, store.PollMessageRef{
-			PeerType: m.PeerType, PeerID: m.PeerID, LocalID: m.LocalID,
-		})
-		if pollErr != nil {
-			h.log.Error("check forwarded poll source", "user_id", r.UserID, "local_id", m.LocalID, "err", pollErr)
-			return 0, nil, errInternal
-		}
-		if isPoll {
+		if polls[id] {
 			return 0, nil, errMessageIDInvalid
 		}
 		stickerDocumentID := int64(0)

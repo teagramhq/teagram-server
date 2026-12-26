@@ -59,20 +59,15 @@ func (h *handlers) forwardToChannel(
 }
 
 // notifyChannelForward sends one notification for the posts a forward stored.
-// Their pts are consecutive and ascend with their place in the batch.
+// Their pts are consecutive and ascend with their place in the batch. It names
+// where they start even for one post, so a later batch's notification that
+// replaces it still covers that post.
 func (h *handlers) notifyChannelForward(ctx context.Context, channelID int64, posts []store.ChannelForwardedPost) {
-	var stored []int
 	for _, post := range posts {
 		if !post.Duplicate {
-			stored = append(stored, post.Pts)
+			h.notifyChannel(ctx, channelID, store.ChannelPostBatchPayload(channelID, post.Pts-1))
+			return
 		}
-	}
-	switch len(stored) {
-	case 0:
-	case 1:
-		h.notifyChannelPost(ctx, channelID)
-	default:
-		h.notifyChannel(ctx, channelID, store.ChannelPostBatchPayload(channelID, stored[0]-1))
 	}
 }
 

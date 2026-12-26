@@ -1514,8 +1514,10 @@ func (u *Updater) deliverChannelPost(ctx context.Context, channelID int64, userI
 }
 
 // deliverChannel is the testable core of DeliverChannelPost. For each
-// non-banned member that has live conns it calls build once (with the member's
-// JoinPts as the floor hint) and pushes the resulting updates to each conn.
+// non-banned member that has live conns it calls build with the member's
+// JoinPts as the floor hint and pushes the resulting updates to each conn. A
+// truncated window is pushed before the next one is built from where it ended,
+// so no post waits for a later notification and windows arrive in order.
 //
 // The callback runs on one bounded listener worker; all pushes for this channel
 // event are inline. The number of members with live conns on this replica is
@@ -1537,34 +1539,40 @@ func (u *Updater) deliverChannel(
 		if len(conns) == 0 {
 			continue
 		}
-		b, err := build(m.UserID, m.JoinPts)
-		if err != nil {
-			u.log.Error("deliver channel build", "user_id", m.UserID, "err", err)
-			continue
-		}
-		if len(b.ups) == 0 {
-			continue
-		}
-		env := &tg.Updates{
-			Updates: b.ups,
-			Users:   b.users,
-			Chats:   b.chats,
-			Date:    int(now.Unix()),
-			Seq:     0,
-		}
 		memberID := m.UserID
-		for _, c := range conns {
-			// Pass pts=0: this is a channel update; the conn's lastPushedPts
-			// tracks the per-account stream and must not be corrupted by a
-			// channel pts value.
-			pushes = append(pushes, transientPush{
-				owner: memberID,
-				conn:  c,
-				enc:   env,
-				onError: func(err error) {
-					u.log.Info("deliver channel push", "user_id", memberID, "err", err)
-				},
-			})
+		for fromPts, more := m.JoinPts, true; more; {
+			b, err := build(memberID, fromPts)
+			if err != nil {
+				u.log.Error("deliver channel build", "user_id", memberID, "err", err)
+				break
+			}
+			fromPts, more = b.currentPts, b.more
+			if len(b.ups) > 0 {
+				env := &tg.Updates{
+					Updates: b.ups,
+					Users:   b.users,
+					Chats:   b.chats,
+					Date:    int(now.Unix()),
+					Seq:     0,
+				}
+				for _, c := range conns {
+					// Pass pts=0: this is a channel update; the conn's lastPushedPts
+					// tracks the per-account stream and must not be corrupted by a
+					// channel pts value.
+					pushes = append(pushes, transientPush{
+						owner: memberID,
+						conn:  c,
+						enc:   env,
+						onError: func(err error) {
+							u.log.Info("deliver channel push", "user_id", memberID, "err", err)
+						},
+					})
+				}
+			}
+			if more {
+				u.pushTransientFanout(ctx, pushes)
+				pushes = nil
+			}
 		}
 	}
 	u.pushTransientFanout(ctx, pushes)
