@@ -139,6 +139,7 @@ func (h *handlers) channelEditLimits(r *mtproto.Request, channelID int64, text s
 		return limits, nil, nil
 	}
 	limits.Text, limits.Caption = demoGeneralChatMessageMax, demoGeneralChatMessageMax
+	limits.DemoGeneralSticker = true
 	return limits, h.demoGeneralChatDuplicateCharges(r, []string{text}, nil), nil
 }
 

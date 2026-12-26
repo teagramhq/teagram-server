@@ -2,6 +2,7 @@ package store
 
 import (
 	"encoding/json"
+	"strings"
 	"unicode/utf8"
 )
 
@@ -158,7 +159,8 @@ func validStoredEntity(entity PollDescriptionEntity, maxOffset, maxTextBytes int
 	if entity.Offset < 0 || entity.Length <= 0 || entity.Offset > maxOffset || entity.Length > maxOffset-entity.Offset {
 		return false
 	}
-	if len(entity.Text) > maxTextBytes || !utf8.ValidString(entity.Text) {
+	// PostgreSQL's JSONB holds no NUL.
+	if len(entity.Text) > maxTextBytes || !utf8.ValidString(entity.Text) || strings.ContainsRune(entity.Text, 0) {
 		return false
 	}
 	switch entity.Type {

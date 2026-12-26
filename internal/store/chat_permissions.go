@@ -67,6 +67,25 @@ func checkMessageRestriction(rights []string, exempt, media bool, mediaRights []
 	return nil
 }
 
+// megagroupMessageRestriction picks the check a supergroup message is held to.
+// Demo General admits a sticker under its send_docs default ban when the caller
+// allows it and q still finds the reserved demo handle on the channel.
+func megagroupMessageRestriction(
+	ctx context.Context, q Querier, channelID int64, rights, mediaRights []string, allowDemoGeneralSticker bool,
+) (func(rights []string, exempt, media bool, mediaRights []string) error, error) {
+	if !allowDemoGeneralSticker || !hasChatRight(rights, "send_docs") || !hasChatRight(mediaRights, "send_stickers") {
+		return checkDefaultMessageRestriction, nil
+	}
+	isGeneral, err := isDemoGeneralChatChannel(ctx, q, channelID)
+	if err != nil {
+		return nil, err
+	}
+	if isGeneral {
+		return checkDemoGeneralChatStickerRestriction, nil
+	}
+	return checkDefaultMessageRestriction, nil
+}
+
 // storedMediaRights names the subtype rights of the media a stored message
 // carries, nil for a text message. A zero fileID means no file.
 func storedMediaRights(ctx context.Context, qtx Querier, fileID int64, stickerDocumentID *int64) ([]string, error) {

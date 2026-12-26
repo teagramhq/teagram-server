@@ -18,6 +18,7 @@ import (
 
 	"github.com/teagramhq/teagram-server/internal/api"
 	"github.com/teagramhq/teagram-server/internal/config"
+	"github.com/teagramhq/teagram-server/internal/demo"
 	"github.com/teagramhq/teagram-server/internal/pgtest"
 	"github.com/teagramhq/teagram-server/internal/store"
 )
@@ -553,6 +554,95 @@ func TestEditChannelPostAppliesPrivateEditTextRules(t *testing.T) {
 		if _, err := f.edit(f.creator.ID, localID, longest); err != nil {
 			t.Fatalf("edit at the limit: %v", err)
 		}
+	}
+}
+
+// Formatting the database cannot hold is refused before anything is written.
+func TestEditChannelPostRefusesEntityTextItCannotStore(t *testing.T) {
+	t.Parallel()
+	f := newChannelEditFixture(t, false, "channel_edit_entity_text")
+	post := f.post(t, f.creator.ID, "original", 5649050)
+	pts := f.state(t)
+
+	// The longest link target whose formatting fits alone, so that marking the
+	// plain URL next to it goes over the limit.
+	link := store.PollDescriptionEntity{Type: store.PollDescriptionEntityTextURL, Length: 4, Text: "a"}
+	encoded, err := store.EncodeMessageEntities([]store.PollDescriptionEntity{link})
+	if err != nil {
+		t.Fatalf("encode link: %v", err)
+	}
+	longest := strings.Repeat("a", 1<<20-len(encoded)+1)
+
+	for _, tc := range []struct {
+		name, text string
+		entity     tg.MessageEntityClass
+	}{
+		{name: "NUL in link target", text: "link", entity: &tg.MessageEntityTextURL{Length: 4, URL: "https://example.com/\x00"}},
+		{name: "NUL in code language", text: "code", entity: &tg.MessageEntityPre{Length: 4, Language: "go\x00"}},
+		{name: "detected URL past the size limit", text: "link https://example.com", entity: &tg.MessageEntityTextURL{Length: 4, URL: longest}},
+	} {
+		_, err = f.edit(f.creator.ID, post.LocalID, tc.text, tc.entity)
+		if !tgerr.Is(err, "INPUT_REQUEST_INVALID") {
+			t.Fatalf("%s = %v, want INPUT_REQUEST_INVALID", tc.name, err)
+		}
+		after := f.stored(t, post.LocalID)
+		if after.Message != "original" || after.EditDate != nil || f.state(t) != pts {
+			t.Fatalf("%s changed the post: %q edited %v pts %d, want pts %d", tc.name, after.Message, after.EditDate, f.state(t), pts)
+		}
+	}
+
+	if _, err = f.edit(f.creator.ID, post.LocalID, "link", &tg.MessageEntityTextURL{Length: 4, URL: longest}); err != nil {
+		t.Fatalf("edit with formatting at the size limit: %v", err)
+	}
+}
+
+// Demo General admits stickers under its document ban, for a caption edit as
+// for the send.
+func TestEditChannelPostDemoGeneralStickerCaption(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	s := openStoreWithApplicationName(t, pgtest.DSN(t), "channel_edit_general_sticker")
+	creator, err := s.CreateUser(ctx, "+15556490011")
+	if err != nil {
+		t.Fatalf("create creator: %v", err)
+	}
+	member, err := s.CreateUser(ctx, "+15556490012")
+	if err != nil {
+		t.Fatalf("create member: %v", err)
+	}
+	if err = s.ClaimUsername(ctx, creator.ID, demo.SeedOwnerUsername); err != nil {
+		t.Fatalf("claim demo seed owner username: %v", err)
+	}
+	channel, err := s.CreateChannel(ctx, creator.ID, "General", "", true)
+	if err != nil {
+		t.Fatalf("create General: %v", err)
+	}
+	if err = s.ClaimChannelUsername(ctx, channel.ID, demo.GeneralChatHandle); err != nil {
+		t.Fatalf("claim General handle: %v", err)
+	}
+	joinChannelByInvite(t, s, channel, member.ID)
+	f := channelEditFixture{s: s, creator: creator, member: member, channel: channel}
+	f.restrict(t, "send_docs")
+	post, _, _, err := s.PostDemoGeneralChannelStickerAsWithEntities(ctx, channel.ID, member.ID, "original", 5649051, -5649, 0, nil, store.QuoteRequest{})
+	if err != nil {
+		t.Fatalf("post sticker: %v", err)
+	}
+
+	_, err = f.edit(member.ID, post.LocalID, "changed")
+	rpcError(t, err, "CHAT_WRITE_FORBIDDEN")
+	if _, err = api.EditMessageForTestWithDemoGeneralChat(s, member.ID, f.request(member.ID, post.LocalID, "changed")); err != nil {
+		t.Fatalf("edit sticker caption under send_docs: %v", err)
+	}
+	if got := f.stored(t, post.LocalID).Message; got != "changed" {
+		t.Fatalf("caption = %q, want %q", got, "changed")
+	}
+
+	f.restrict(t, "send_docs", "send_stickers")
+	pts := f.state(t)
+	_, err = api.EditMessageForTestWithDemoGeneralChat(s, member.ID, f.request(member.ID, post.LocalID, "again"))
+	rpcError(t, err, "CHAT_WRITE_FORBIDDEN")
+	if got := f.stored(t, post.LocalID).Message; got != "changed" || f.state(t) != pts {
+		t.Fatalf("refused edit changed the post: %q pts %d, want pts %d", got, f.state(t), pts)
 	}
 }
 

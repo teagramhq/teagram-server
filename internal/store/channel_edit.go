@@ -23,10 +23,13 @@ var (
 	ErrCaptionTooLong = errors.New("media caption too long")
 )
 
-// ChannelEditLimits bounds the new text of one edit. Only the locked row tells
+// ChannelEditLimits is what one edit is held to. Only the locked row tells
 // which of the two lengths applies.
 type ChannelEditLimits struct {
 	Text, Caption int
+	// DemoGeneralSticker admits a sticker's caption under demo General's
+	// send_docs default ban, as its send is admitted.
+	DemoGeneralSticker bool
 }
 
 // ChannelEdit is one committed edit of a channel post.
@@ -124,7 +127,12 @@ func (s *Store) EditChannelMessage(
 		if err != nil {
 			return ChannelEdit{}, err
 		}
-		if err = checkDefaultMessageRestriction(channel.DefaultBannedRights, member.Role >= channelRoleAdmin, isMedia, mediaRights); err != nil {
+		restriction, err := megagroupMessageRestriction(ctx, qtx, channelID, channel.DefaultBannedRights, mediaRights,
+			limits.DemoGeneralSticker && post.StickerDocumentID != nil)
+		if err != nil {
+			return ChannelEdit{}, err
+		}
+		if err = restriction(channel.DefaultBannedRights, member.Role >= channelRoleAdmin, isMedia, mediaRights); err != nil {
 			return ChannelEdit{}, err
 		}
 	}

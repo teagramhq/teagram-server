@@ -32,14 +32,19 @@ func (h *handlers) encodeMessageEntitiesWithURLsUnchecked(viewerID int64, text s
 	return h.completeMessageEntities(viewerID, text, encoded)
 }
 
-// completeMessageEntities refuses the formatting the store would not take, such
-// as a link without a target, and marks the URLs in text.
+// completeMessageEntities marks the URLs in text and refuses the formatting the
+// store would not take, such as a link without a target.
 func (h *handlers) completeMessageEntities(viewerID int64, text string, entities []store.PollDescriptionEntity) ([]store.PollDescriptionEntity, error) {
-	if _, err := store.EncodeMessageEntities(entities); err != nil {
+	merged, err := addDetectedMessageURLs(text, entities)
+	if err != nil {
+		return nil, err
+	}
+	// Checked after marking: the added URLs count towards the size limit.
+	if _, err = store.EncodeMessageEntities(merged); err != nil {
 		h.log.Debug("refuse message entities", "user_id", viewerID, "err", err)
 		return nil, errInputRequestInvalid
 	}
-	return addDetectedMessageURLs(text, entities)
+	return merged, nil
 }
 
 func addDetectedMessageURLs(text string, entities []store.PollDescriptionEntity) ([]store.PollDescriptionEntity, error) {
