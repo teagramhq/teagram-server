@@ -787,12 +787,10 @@ const schemaCheckQuery = `
 	              WHERE attrelid = to_regclass('public.files')
 	                AND attname = 'document_attributes' AND attnum > 0
 	                AND NOT attisdropped),
-	       (SELECT count(*) = 4 FROM pg_catalog.pg_attribute
-	              WHERE (attrelid IN (to_regclass('public.messages'), to_regclass('public.channel_messages'))
-	                     AND attname = 'media_kinds'
-	                     OR attrelid = to_regclass('public.channel_state')
-	                     AND attname IN ('post_date_high', 'post_date_skew'))
-	                AND attnum > 0 AND NOT attisdropped),
+	       (to_regclass('public.channel_post_date_skews') IS NOT NULL
+	        AND (SELECT count(*) = 2 FROM pg_catalog.pg_attribute
+	              WHERE attrelid IN (to_regclass('public.messages'), to_regclass('public.channel_messages'))
+	                AND attname = 'media_kinds' AND attnum > 0 AND NOT attisdropped)),
 	       (SELECT count(*) = 23 FROM pg_catalog.pg_index
 	              WHERE indisvalid AND indexrelid = ANY (ARRAY[
 	                  to_regclass('public.messages_private_document_idx'),

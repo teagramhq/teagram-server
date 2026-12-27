@@ -113,7 +113,7 @@ func TestMessageMediaKindsMigrationFillsOlderMessages(t *testing.T) {
 	}
 
 	var skew int64
-	if err := conn.QueryRow(ctx, `SELECT post_date_skew FROM channel_state WHERE channel_id = $1`, channelID).Scan(&skew); err != nil {
+	if err := conn.QueryRow(ctx, `SELECT skew FROM channel_post_date_skews WHERE channel_id = $1`, channelID).Scan(&skew); err != nil {
 		t.Fatalf("read date skew: %v", err)
 	}
 	if skew != 40_000_000 {
@@ -125,7 +125,7 @@ func TestMessageMediaKindsMigrationFillsOlderMessages(t *testing.T) {
 		rows, err := conn.Query(ctx, `
 			SELECT xmin::text || ':' || ctid::text FROM messages
 			UNION ALL SELECT xmin::text || ':' || ctid::text FROM channel_messages
-			UNION ALL SELECT xmin::text || ':' || ctid::text FROM channel_state ORDER BY 1`)
+			UNION ALL SELECT xmin::text || ':' || ctid::text FROM channel_post_date_skews ORDER BY 1`)
 		if err != nil {
 			t.Fatalf("read row versions: %v", err)
 		}

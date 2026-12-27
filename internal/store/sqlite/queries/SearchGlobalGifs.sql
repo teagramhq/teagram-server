@@ -89,8 +89,9 @@ WITH lifetimes AS (
                 ELSE (
                     SELECT coalesce(
                         (
-                            SELECT above.date - state.post_date_skew
+                            SELECT above.date - coalesce(dated.skew, 0)
                             FROM channel_messages AS above
+                            LEFT JOIN channel_post_date_skews AS dated ON dated.channel_id = above.channel_id
                             WHERE above.channel_id = state.channel_id
                               AND above.local_id = member.available_min_id + 1
                         ),

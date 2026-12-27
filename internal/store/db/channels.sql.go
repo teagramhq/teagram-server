@@ -1248,7 +1248,7 @@ func (q *Queries) ChannelSlowModePostState(ctx context.Context, arg ChannelSlowM
 }
 
 const channelStateForUpdate = `-- name: ChannelStateForUpdate :one
-SELECT channel_id, pts, next_local_id, date, post_date_high, post_date_skew FROM channel_state WHERE channel_id = $1 FOR UPDATE
+SELECT channel_id, pts, next_local_id, date FROM channel_state WHERE channel_id = $1 FOR UPDATE
 `
 
 // ChannelStateForUpdate takes the channel_state row lock that serialises
@@ -1263,8 +1263,6 @@ func (q *Queries) ChannelStateForUpdate(ctx context.Context, channelID int64) (C
 		&i.Pts,
 		&i.NextLocalID,
 		&i.Date,
-		&i.PostDateHigh,
-		&i.PostDateSkew,
 	)
 	return i, err
 }

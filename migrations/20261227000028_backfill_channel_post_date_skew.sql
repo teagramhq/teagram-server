@@ -1,5 +1,5 @@
 -- Record the date skew of posts that exist already, one channel per committed
--- transaction. A channel is scanned without a lock; its row is then locked only
+-- transaction. A channel is scanned without a lock; its state is then locked only
 -- to add the posts committed during the scan. Running this again changes nothing.
 -- atlas:txmode none
 -- atlas:nolint blocking
@@ -40,12 +40,13 @@ BEGIN
                WHERE post.channel_id = last_channel AND post.local_id > scanned
           ) AS run;
 
-        UPDATE channel_state AS state
-           SET post_date_high = greatest(state.post_date_high, found_high),
-               post_date_skew = greatest(state.post_date_skew, found_skew)
-         WHERE state.channel_id = last_channel
-           AND (state.post_date_skew < found_skew
-                OR state.post_date_high IS DISTINCT FROM greatest(state.post_date_high, found_high));
+        INSERT INTO channel_post_date_skews AS tracked (channel_id, high, skew)
+        SELECT last_channel, found_high, found_skew
+         WHERE found_high IS NOT NULL
+        ON CONFLICT (channel_id) DO UPDATE
+           SET high = greatest(tracked.high, excluded.high),
+               skew = greatest(tracked.skew, excluded.skew)
+         WHERE tracked.high < excluded.high OR tracked.skew < excluded.skew;
         COMMIT;
 
         SELECT min(channel_id) INTO last_channel FROM channel_state WHERE channel_id > last_channel;

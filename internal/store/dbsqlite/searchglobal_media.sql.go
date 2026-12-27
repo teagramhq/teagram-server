@@ -102,8 +102,9 @@ WITH lifetimes AS (
                 ELSE (
                     SELECT coalesce(
                         (
-                            SELECT above.date - state.post_date_skew
+                            SELECT above.date - coalesce(dated.skew, 0)
                             FROM channel_messages AS above
+                            LEFT JOIN channel_post_date_skews AS dated ON dated.channel_id = above.channel_id
                             WHERE above.channel_id = state.channel_id
                               AND above.local_id = member.available_min_id + 1
                         ),
@@ -176,7 +177,7 @@ type SearchGlobalDocumentsRow struct {
 // tie_hi is an index bound, not only a tie break: without a cursor the caller
 // passes a date past every row. A channel range of a member whose history starts
 // late also stops at the date of the post after their floor, less the channel's
-// post_date_skew, so hidden history is not walked. A post's date is when its
+// channel_post_date_skews, so hidden history is not walked. A post's date is when its
 // transaction began and its id comes later, so dates run slightly out of id
 // order; the skew is the furthest a post has ever been dated behind an earlier
 // one, so no post above the floor is older than that bound, and only hidden
@@ -307,8 +308,9 @@ WITH lifetimes AS (
                 ELSE (
                     SELECT coalesce(
                         (
-                            SELECT above.date - state.post_date_skew
+                            SELECT above.date - coalesce(dated.skew, 0)
                             FROM channel_messages AS above
+                            LEFT JOIN channel_post_date_skews AS dated ON dated.channel_id = above.channel_id
                             WHERE above.channel_id = state.channel_id
                               AND above.local_id = member.available_min_id + 1
                         ),
@@ -489,8 +491,9 @@ WITH lifetimes AS (
                 ELSE (
                     SELECT coalesce(
                         (
-                            SELECT above.date - state.post_date_skew
+                            SELECT above.date - coalesce(dated.skew, 0)
                             FROM channel_messages AS above
+                            LEFT JOIN channel_post_date_skews AS dated ON dated.channel_id = above.channel_id
                             WHERE above.channel_id = state.channel_id
                               AND above.local_id = member.available_min_id + 1
                         ),
@@ -1077,8 +1080,9 @@ WITH lifetimes AS (
                 ELSE (
                     SELECT coalesce(
                         (
-                            SELECT above.date - state.post_date_skew
+                            SELECT above.date - coalesce(dated.skew, 0)
                             FROM channel_messages AS above
+                            LEFT JOIN channel_post_date_skews AS dated ON dated.channel_id = above.channel_id
                             WHERE above.channel_id = state.channel_id
                               AND above.local_id = member.available_min_id + 1
                         ),
@@ -1261,8 +1265,9 @@ WITH lifetimes AS (
                 ELSE (
                     SELECT coalesce(
                         (
-                            SELECT above.date - state.post_date_skew
+                            SELECT above.date - coalesce(dated.skew, 0)
                             FROM channel_messages AS above
+                            LEFT JOIN channel_post_date_skews AS dated ON dated.channel_id = above.channel_id
                             WHERE above.channel_id = state.channel_id
                               AND above.local_id = member.available_min_id + 1
                         ),
@@ -1377,8 +1382,9 @@ WITH lifetimes AS (
                 ELSE (
                     SELECT coalesce(
                         (
-                            SELECT above.date - state.post_date_skew
+                            SELECT above.date - coalesce(dated.skew, 0)
                             FROM channel_messages AS above
+                            LEFT JOIN channel_post_date_skews AS dated ON dated.channel_id = above.channel_id
                             WHERE above.channel_id = state.channel_id
                               AND above.local_id = member.available_min_id + 1
                         ),
@@ -1571,8 +1577,9 @@ WITH lifetimes AS (
                 ELSE (
                     SELECT coalesce(
                         (
-                            SELECT above.date - state.post_date_skew
+                            SELECT above.date - coalesce(dated.skew, 0)
                             FROM channel_messages AS above
+                            LEFT JOIN channel_post_date_skews AS dated ON dated.channel_id = above.channel_id
                             WHERE above.channel_id = state.channel_id
                               AND above.local_id = member.available_min_id + 1
                         ),

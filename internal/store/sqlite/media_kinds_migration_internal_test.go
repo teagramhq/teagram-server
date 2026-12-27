@@ -60,7 +60,7 @@ func TestMessageMediaKindsMigrationFillsOlderMessages(t *testing.T) {
 	}
 
 	var skew int64
-	if err := db.QueryRowContext(ctx, `SELECT post_date_skew FROM channel_state WHERE channel_id = 9`).Scan(&skew); err != nil {
+	if err := db.QueryRowContext(ctx, `SELECT skew FROM channel_post_date_skews WHERE channel_id = 9`).Scan(&skew); err != nil {
 		t.Fatalf("read date skew: %v", err)
 	}
 	if skew != 40_000_000 {

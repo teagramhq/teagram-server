@@ -2941,7 +2941,7 @@ func (q *Queries) ExpiredChannelPostsForDelete(ctx context.Context, arg ExpiredC
 }
 
 const getChannelState = `-- name: GetChannelState :one
-SELECT channel_id, pts, next_local_id, date, post_date_high, post_date_skew FROM channel_state WHERE channel_id = $1
+SELECT channel_id, pts, next_local_id, date FROM channel_state WHERE channel_id = $1
 `
 
 func (q *Queries) GetChannelState(ctx context.Context, channelID int64) (ChannelState, error) {
@@ -2952,8 +2952,6 @@ func (q *Queries) GetChannelState(ctx context.Context, channelID int64) (Channel
 		&i.Pts,
 		&i.NextLocalID,
 		&i.Date,
-		&i.PostDateHigh,
-		&i.PostDateSkew,
 	)
 	return i, err
 }
@@ -3094,7 +3092,7 @@ func (q *Queries) InsertChannelTitleChangeMessage(ctx context.Context, arg Inser
 }
 
 const lockChannelState = `-- name: LockChannelState :one
-SELECT channel_id, pts, next_local_id, date, post_date_high, post_date_skew FROM channel_state WHERE channel_id = $1 FOR UPDATE
+SELECT channel_id, pts, next_local_id, date FROM channel_state WHERE channel_id = $1 FOR UPDATE
 `
 
 // LockChannelState takes the channel_state row lock ahead of the dedup read, so
@@ -3108,8 +3106,6 @@ func (q *Queries) LockChannelState(ctx context.Context, channelID int64) (Channe
 		&i.Pts,
 		&i.NextLocalID,
 		&i.Date,
-		&i.PostDateHigh,
-		&i.PostDateSkew,
 	)
 	return i, err
 }

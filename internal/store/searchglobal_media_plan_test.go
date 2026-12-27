@@ -273,7 +273,7 @@ func TestSearchGlobalMediaPlansReadOnlyThePage(t *testing.T) {
 		       SELECT $1, 400000 + n, 1, $2, $2, 'live', false, (SELECT id FROM files WHERE file_name = 'live.ogg'),
 		              now() - make_interval(secs => n), 604800, now() - make_interval(secs => n - 604800)
 		       FROM generate_series(1, $3::int) AS n`, args: []any{caller.ID, peer.ID, liveVoices}},
-		{sql: `ANALYZE`},
+		{sql: `VACUUM ANALYZE`},
 	} {
 		if _, err := conn.Exec(ctx, seed.sql, seed.args...); err != nil {
 			t.Fatalf("seed %q: %v", seed.sql, err)
@@ -407,7 +407,7 @@ func assertMediaTextPlanOfALongChannel(t *testing.T, ctx context.Context, conn *
 		{sql: `INSERT INTO channel_state (channel_id, next_local_id) VALUES ($1, $2)`, args: []any{longChannel, newest}},
 		{sql: `INSERT INTO channel_participants (channel_id, user_id, available_min_id) VALUES ($1, $2, $3)`,
 			args: []any{longChannel, callerID, floor}},
-		{sql: `ANALYZE channel_participants, channel_state, channels`},
+		{sql: `VACUUM ANALYZE channel_participants, channel_state, channels`},
 	} {
 		if _, err := conn.Exec(ctx, seed.sql, seed.args...); err != nil {
 			t.Fatalf("seed %q: %v", seed.sql, err)
@@ -449,7 +449,7 @@ func assertMediaTextPlans(t *testing.T, ctx context.Context, conn *pgx.Conn, cal
 		       SELECT $1, n, $2, 'a quokka post', (SELECT id FROM files WHERE file_name = 'gone.txt'),
 		              now() - make_interval(secs => 2000 - n)
 		       FROM generate_series(1, $3::int) AS n`, args: []any{hiddenChannel, peerID, floor + 3}},
-		{sql: `ANALYZE`},
+		{sql: `VACUUM ANALYZE`},
 	} {
 		if _, err := conn.Exec(ctx, seed.sql, seed.args...); err != nil {
 			t.Fatalf("seed %q: %v", seed.sql, err)
@@ -601,7 +601,7 @@ func TestSearchGlobalMediaCostDoesNotGrowWithHiddenHistory(t *testing.T) {
 				args: []any{channelID, caller.ID, hidden}},
 			{sql: `INSERT INTO channel_messages (channel_id, local_id, from_id, message)
 			       SELECT $1, $3::int + n, $2, 'hello' FROM generate_series(1, 3) AS n`, args: []any{channelID, peer.ID, hidden}},
-			{sql: `ANALYZE`},
+			{sql: `VACUUM ANALYZE`},
 		} {
 			if _, err := conn.Exec(ctx, seed.sql, seed.args...); err != nil {
 				t.Fatalf("seed %q: %v", seed.sql, err)

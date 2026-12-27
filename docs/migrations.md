@@ -257,9 +257,9 @@ when the database is opened;
 they hold words of those messages in plain text inside the encrypted database,
 with the same retention and access boundaries as its other search postings.
 
-`20261227000027` adds two columns to `channel_state` and a trigger that records
+`20261227000027` adds `channel_post_date_skews` and a trigger that records in it
 how far behind an earlier post any post of a channel is dated, and
-`20261227000028` fills them for existing posts, one channel per committed
+`20261227000028` fills it for existing posts, one channel per committed
 transaction. It reads each channel's posts once.
 
 Browser acceptance binding evidence is an additive, unenrolled expansion.

@@ -8,8 +8,9 @@ WITH run AS (
     FROM run
     GROUP BY channel_id
 )
-UPDATE channel_state
-SET post_date_high = found.high, post_date_skew = found.skew
-FROM found
-WHERE channel_state.channel_id = found.channel_id
-    AND (channel_state.post_date_high IS NOT found.high OR channel_state.post_date_skew <> found.skew);
+INSERT INTO channel_post_date_skews (channel_id, high, skew)
+SELECT channel_id, high, skew FROM found WHERE true
+ON CONFLICT (channel_id) DO UPDATE
+SET high = max(channel_post_date_skews.high, excluded.high),
+    skew = max(channel_post_date_skews.skew, excluded.skew)
+WHERE channel_post_date_skews.high < excluded.high OR channel_post_date_skews.skew < excluded.skew;

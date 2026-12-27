@@ -1,18 +1,20 @@
 -- SQLite form of PostgreSQL migration 20261227000027: how far behind an earlier
 -- post any post of a channel has been dated, in microseconds.
 
-ALTER TABLE channel_state
-ADD COLUMN post_date_high INTEGER NULL
-CONSTRAINT channel_state_post_date_high_integer
-CHECK (post_date_high IS NULL OR typeof(post_date_high) = 'integer');
+CREATE TABLE channel_post_date_skews (
+    channel_id INTEGER PRIMARY KEY,
+    high INTEGER NOT NULL
+    CONSTRAINT channel_post_date_skews_high_integer
+    CHECK (typeof(high) = 'integer'),
+    skew INTEGER NOT NULL DEFAULT 0
+);
 
-ALTER TABLE channel_state ADD COLUMN post_date_skew INTEGER NOT NULL DEFAULT 0;
-
-CREATE TRIGGER channel_messages_date_skew_after_insert
+CREATE TRIGGER channel_messages_track_date_skew_after_insert
 AFTER INSERT ON channel_messages
 BEGIN
-    UPDATE channel_state
-    SET post_date_skew = max(post_date_skew, coalesce(post_date_high - NEW.date, 0)),
-        post_date_high = max(coalesce(post_date_high, NEW.date), NEW.date)
-    WHERE channel_id = NEW.channel_id;
+    INSERT OR IGNORE INTO channel_post_date_skews (channel_id, high) VALUES (NEW.channel_id, NEW.date);
+    UPDATE channel_post_date_skews
+    SET skew = max(skew, high - NEW.date),
+        high = max(high, NEW.date)
+    WHERE channel_id = NEW.channel_id AND (high < NEW.date OR high - NEW.date > skew);
 END;

@@ -185,6 +185,12 @@ type ChannelPollMessage struct {
 	CustomEmojiDocumentIds []string
 }
 
+type ChannelPostDateSkew struct {
+	ChannelID int64
+	High      pgtype.Timestamptz
+	Skew      int64
+}
+
 type ChannelPostMarker struct {
 	ChannelID  int64
 	UserID     int64
@@ -227,12 +233,10 @@ type ChannelReader struct {
 }
 
 type ChannelState struct {
-	ChannelID    int64
-	Pts          int64
-	NextLocalID  int64
-	Date         pgtype.Timestamptz
-	PostDateHigh pgtype.Timestamptz
-	PostDateSkew int64
+	ChannelID   int64
+	Pts         int64
+	NextLocalID int64
+	Date        pgtype.Timestamptz
 }
 
 type ChannelUsernameChange struct {
