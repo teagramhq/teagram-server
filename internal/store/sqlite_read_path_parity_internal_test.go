@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 
 	"github.com/teagramhq/teagram-server/internal/pgtest"
@@ -635,8 +636,14 @@ func TestSQLitePollReadQueriesMatchPostgres(t *testing.T) {
 		vote(31, users[4], tie.Add(time.Microsecond), high)
 		vote(31, users[5], tie.Add(time.Second))
 		// 57 bytes encode to exactly one full base64 line.
-		insertReadPathPoll(ctx, t, s, 33, owner, []byte(strings.Repeat("l", 57)))
-		vote(33, users[1], tie, []byte(strings.Repeat("l", 57)))
+		// 55 and 56 bytes reach 76 characters only through padding, which
+		// PostgreSQL does not follow with a newline.
+		short, padded := []byte(strings.Repeat("s", 55)), []byte(strings.Repeat("p", 56))
+		full := []byte(strings.Repeat("l", 57))
+		insertReadPathPoll(ctx, t, s, 33, owner, full, short, padded)
+		vote(33, users[1], tie, full)
+		vote(33, users[2], tie, short)
+		vote(33, users[3], tie, padded)
 		vote(32, users[0], tie, low)
 
 		out := map[string]result{}
@@ -940,4 +947,67 @@ func TestSQLiteSetAvailableReactionsMatchPostgres(t *testing.T) {
 		}
 		return out
 	})
+}
+
+// A ban that ends while a read transaction is open still applies inside it,
+// because PostgreSQL now() is the transaction's start.
+func TestSQLiteBanChecksUseTransactionTimeLikePostgres(t *testing.T) {
+	t.Parallel()
+	type result struct {
+		Drafts, Marks int
+		Entitled      bool
+	}
+	got := assertReadPathParity(t, func(ctx context.Context, t *testing.T, s *Store) map[string]result {
+		t.Helper()
+		users := readPathUsers(ctx, t, s, 2)
+		viewer, member := users[0], users[1]
+		const channelID = int64(950001)
+		insertReadPathChannel(ctx, t, s, channelID, member, true, viewer, member)
+		readPathExec(ctx, t, s,
+			`INSERT INTO cloud_drafts (owner_id, peer_type, peer_id, message, updated_at) VALUES ($1, $2, $3, $4, $5)`,
+			viewer, int16(PeerTypeChannel), channelID, "draft", readPathBase)
+		readPathExec(ctx, t, s,
+			`INSERT INTO user_dialog_unread_marks (owner_id, peer_type, peer_id, unread, changed_at) VALUES ($1, $2, $3, $4, $5)`,
+			viewer, int16(PeerTypeChannel), channelID, true, readPathBase)
+		cutoff := time.Now().Add(2 * time.Second)
+		banReadPathMember(ctx, t, s, channelID, viewer, cutoff)
+
+		read := func(q Querier) result {
+			types, ids := []int16{int16(PeerTypeChannel)}, []int64{channelID}
+			drafts, err := q.CloudDraftsForPeers(ctx, db.CloudDraftsForPeersParams{OwnerID: viewer, PeerTypes: types, PeerIds: ids})
+			if err != nil {
+				t.Fatalf("drafts: %v", err)
+			}
+			marks, err := q.DialogUnreadMarksForPeers(ctx, db.DialogUnreadMarksForPeersParams{OwnerID: viewer, PeerTypes: types, PeerIds: ids})
+			if err != nil {
+				t.Fatalf("marks: %v", err)
+			}
+			rows, err := q.ChannelHistoryUsersForViewer(ctx, db.ChannelHistoryUsersForViewerParams{ViewerID: viewer, Ids: []int64{member}})
+			if err != nil || len(rows) != 1 {
+				t.Fatalf("users = %d rows, %v", len(rows), err)
+			}
+			return result{Drafts: len(drafts), Marks: len(marks), Entitled: rows[0].Entitled}
+		}
+		tx, err := s.beginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
+		if err != nil {
+			t.Fatalf("begin read: %v", err)
+		}
+		defer func() {
+			if err := tx.Rollback(ctx); err != nil {
+				t.Errorf("rollback read: %v", err)
+			}
+		}()
+		if !time.Now().Before(cutoff) {
+			t.Fatal("the read transaction started after the ban ended")
+		}
+		time.Sleep(time.Until(cutoff) + 100*time.Millisecond)
+		return map[string]result{
+			"inside the transaction": read(s.queriesForTx(tx)),
+			"after the ban":          read(s.q),
+		}
+	})
+	want := map[string]result{"inside the transaction": {}, "after the ban": {Drafts: 1, Marks: 1, Entitled: true}}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("visibility = %+v, want %+v", got, want)
+	}
 }

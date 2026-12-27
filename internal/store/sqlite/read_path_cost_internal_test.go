@@ -97,6 +97,17 @@ func readPathCostStore(t *testing.T, own, other int) *DB {
 			`INSERT INTO messages (owner_id, local_id, peer_type, peer_id, from_id, message, "out")
 				VALUES (1, 900001, 2, 1, 1, 'm', 1), (1, 900002, 2, 1, 1, 'm', 1)`,
 		},
+		// The viewer belongs to as many groups as there are authors, each shared
+		// with one of them.
+		[]string{
+			ownSeq + `INSERT INTO chats (id, title, creator_id) SELECT 1000 + n, 'sparse', 1 FROM seq`,
+			ownSeq + `INSERT INTO chat_participants (chat_id, user_id, inviter_id) SELECT 1000 + n, 1, 1 FROM seq`,
+			ownSeq + `INSERT INTO chat_participants (chat_id, user_id, inviter_id) SELECT 1000 + n, 1000 + n, 1 FROM seq`,
+			ownSeq + `INSERT INTO channels (id, title, creator_id, megagroup) SELECT 1000 + n, 'sparse', 1, 1 FROM seq`,
+			ownSeq + `INSERT INTO channel_state (channel_id) SELECT 1000 + n FROM seq`,
+			ownSeq + `INSERT INTO channel_participants (channel_id, user_id) SELECT 1000 + n, 1 FROM seq`,
+			ownSeq + `INSERT INTO channel_participants (channel_id, user_id) SELECT 1000 + n, 1000 + n FROM seq`,
+		},
 		peers(ownSeq, "1", "1000 + n"),
 		peers(otherSeq, "n", "2"),
 		messages(ownSeq, "1", "2"),
@@ -133,9 +144,17 @@ func TestReadPathQueryCostFollowsOwnRows(t *testing.T) {
 			"offset_date": int64(0), "offset_id": int64(0), "lim": int64(10),
 		}
 	}
+	oldCursor := func(n int) map[string]any {
+		args := calendar(n)
+		args["offset_date"] = int64(10)
+		return args
+	}
 	forPeers := func(n int) map[string]any {
 		types := strings.TrimSuffix(strings.Repeat("1,", n), ",")
-		return map[string]any{"owner_id": int64(1), "peer_types": "[" + types + "]", "peer_ids": pairingArray(1001, n)}
+		return map[string]any{
+			"owner_id": int64(1), "peer_types": "[" + types + "]", "peer_ids": pairingArray(1001, n),
+			"test_transaction_at_unix_micros": int64(math.MaxInt64),
+		}
 	}
 	reactionPage := func(extra map[string]any) func(int) map[string]any {
 		return func(int) map[string]any {
@@ -171,8 +190,14 @@ func TestReadPathQueryCostFollowsOwnRows(t *testing.T) {
 		{"SearchResultsCalendarCount", calendarCountSQL, calendar, one, false},
 		{"SearchResultsCalendarPage", calendarPageSQL, calendar, ten, true},
 		{"SearchResultsCalendarPeriods", calendarPeriodsSQL, calendar, one, false},
+		// An old cursor must not walk the history newer than it.
+		{"SearchResultsCalendarPageOldCursor", calendarPageSQL, oldCursor, ten, true},
+		{"SearchResultsCalendarPeriodsOldCursor", calendarPeriodsSQL, oldCursor, one, true},
 		{"ChannelHistoryUsersForViewer", channelHistoryUsersSQL, func(n int) map[string]any {
-			return map[string]any{"viewer_id": int64(1), "ids": pairingArray(1001, n)}
+			return map[string]any{
+				"viewer_id": int64(1), "ids": pairingArray(1001, n),
+				"test_transaction_at_unix_micros": int64(math.MaxInt64),
+			}
 		}, each, false},
 		{"CloudDraftsForPeers", cloudDraftsForPeersSQL, forPeers, each, false},
 		{"DialogUnreadMarksForPeers", unreadMarksForPeersSQL, forPeers, each, false},

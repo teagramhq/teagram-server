@@ -31,8 +31,9 @@ func (q *Queries) AccountActivityClock(ctx context.Context, userID int64) (Accou
 }
 
 const channelHistoryUsersForViewer = `-- name: ChannelHistoryUsersForViewer :many
+
 WITH clock AS MATERIALIZED (
-    SELECT sqlite_now_unix_micros() AS now
+    SELECT COALESCE(?3, sqlite_now_unix_micros()) AS transaction_at
 ), candidate_ids AS MATERIALIZED (
     SELECT key AS position, CAST(value AS INTEGER) AS id
     FROM json_each(?2)
@@ -57,24 +58,30 @@ WITH clock AS MATERIALIZED (
      AND dialog.peer_type = 1
      AND dialog.peer_id = ?1
     UNION
+    
+    
+    
+    
     SELECT peer.user_id
-    FROM chat_participants AS viewer
-    CROSS JOIN requested
-    CROSS JOIN chat_participants AS peer
-      ON peer.chat_id = viewer.chat_id AND peer.user_id = requested.id
-    WHERE viewer.user_id = ?1
+    FROM requested
+    CROSS JOIN chat_participants AS peer ON peer.user_id = requested.id
+    WHERE +peer.chat_id IN (
+        SELECT viewer.chat_id FROM chat_participants AS viewer
+        WHERE viewer.user_id = ?1
+    )
     UNION
     SELECT member.user_id
-    FROM channel_participants AS viewer
-    CROSS JOIN requested
-    CROSS JOIN channel_participants AS member
-      ON member.channel_id = viewer.channel_id AND member.user_id = requested.id
-    WHERE viewer.user_id = ?1
-      AND (viewer.banned_until IS NULL OR viewer.banned_until <= (SELECT now FROM clock))
-      AND (member.banned_until IS NULL OR member.banned_until <= (SELECT now FROM clock))
+    FROM requested
+    CROSS JOIN channel_participants AS member ON member.user_id = requested.id
+    WHERE +member.channel_id IN (
+        SELECT viewer.channel_id FROM channel_participants AS viewer
+        WHERE viewer.user_id = ?1
+          AND (viewer.banned_until IS NULL OR viewer.banned_until <= (SELECT transaction_at FROM clock))
+    )
+      AND (member.banned_until IS NULL OR member.banned_until <= (SELECT transaction_at FROM clock))
       AND EXISTS (
           SELECT 1 FROM users AS live_viewer
-          WHERE live_viewer.id = viewer.user_id AND live_viewer.deleted_at IS NULL
+          WHERE live_viewer.id = ?1 AND live_viewer.deleted_at IS NULL
       )
 )
 SELECT u.id,
@@ -176,8 +183,9 @@ ORDER BY candidate.position;
 `
 
 type ChannelHistoryUsersForViewerParams struct {
-	ViewerID int64
-	Ids      []int64
+	ViewerID                    int64
+	Ids                         []int64
+	TestTransactionAtUnixMicros *int64
 }
 
 type ChannelHistoryUsersForViewerRow struct {
@@ -208,7 +216,8 @@ type ChannelHistoryUsersForViewerRow struct {
 // seen privacy are evaluated together so a page written by the viewer does
 // not skip statements that a page by many members needs.
 func (q *Queries) ChannelHistoryUsersForViewer(ctx context.Context, arg ChannelHistoryUsersForViewerParams) ([]ChannelHistoryUsersForViewerRow, error) {
-	rows, err := q.db.QueryContext(ctx, channelHistoryUsersForViewer, arg.ViewerID, arg.Ids)
+	arg.TestTransactionAtUnixMicros = sqliteTransactionClock(q.db, arg.TestTransactionAtUnixMicros)
+	rows, err := q.db.QueryContext(ctx, channelHistoryUsersForViewer, arg.ViewerID, arg.Ids, arg.TestTransactionAtUnixMicros)
 	if err != nil {
 		return nil, err
 	}

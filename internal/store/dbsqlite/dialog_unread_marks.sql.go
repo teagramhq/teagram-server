@@ -237,7 +237,10 @@ func (q *Queries) DialogUnreadMarkUserDialogExists(ctx context.Context, arg Dial
 }
 
 const dialogUnreadMarksForPeers = `-- name: DialogUnreadMarksForPeers :many
-WITH selected AS MATERIALIZED (
+
+WITH clock AS MATERIALIZED (
+    SELECT COALESCE(?4, sqlite_now_unix_micros()) AS transaction_at
+), selected AS MATERIALIZED (
     
     
     SELECT max(CASE WHEN field = 1 THEN value END) AS peer_type,
@@ -274,16 +277,17 @@ WHERE mark.unread = true
           JOIN users AS viewer ON viewer.id = participant.user_id AND viewer.deleted_at IS NULL
           WHERE participant.channel_id = mark.peer_id
             AND participant.user_id = mark.owner_id
-            AND (participant.banned_until IS NULL OR participant.banned_until <= sqlite_now_unix_micros())
+            AND (participant.banned_until IS NULL OR participant.banned_until <= (SELECT transaction_at FROM clock))
       ))
   )
 ORDER BY mark.peer_type, mark.peer_id;
 `
 
 type DialogUnreadMarksForPeersParams struct {
-	OwnerID   int64
-	PeerTypes []int16
-	PeerIds   []int64
+	OwnerID                     int64
+	PeerTypes                   []int16
+	PeerIds                     []int64
+	TestTransactionAtUnixMicros *int64
 }
 
 type DialogUnreadMarksForPeersRow struct {
@@ -294,7 +298,8 @@ type DialogUnreadMarksForPeersRow struct {
 // DialogUnreadMarksForPeers reads only currently visible, marked dialogs.
 // Removed or banned group/channel members cannot hydrate stale private marks.
 func (q *Queries) DialogUnreadMarksForPeers(ctx context.Context, arg DialogUnreadMarksForPeersParams) ([]DialogUnreadMarksForPeersRow, error) {
-	rows, err := q.db.QueryContext(ctx, dialogUnreadMarksForPeers, arg.OwnerID, arg.PeerTypes, arg.PeerIds)
+	arg.TestTransactionAtUnixMicros = sqliteTransactionClock(q.db, arg.TestTransactionAtUnixMicros)
+	rows, err := q.db.QueryContext(ctx, dialogUnreadMarksForPeers, arg.OwnerID, arg.PeerTypes, arg.PeerIds, arg.TestTransactionAtUnixMicros)
 	if err != nil {
 		return nil, err
 	}

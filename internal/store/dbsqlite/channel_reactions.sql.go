@@ -64,7 +64,9 @@ func (q *Queries) ChannelAvailableReactionsByIDs(ctx context.Context, channelIds
 }
 
 const channelMessageReactionListForMember = `-- name: ChannelMessageReactionListForMember :many
-WITH visible_message AS MATERIALIZED (
+WITH clock AS MATERIALIZED (
+    SELECT sqlite_now_unix_micros() AS now
+), visible_message AS MATERIALIZED (
     SELECT message.channel_id, message.local_id
     FROM channel_messages AS message
     JOIN channels AS channel ON channel.id = message.channel_id
@@ -73,11 +75,11 @@ WITH visible_message AS MATERIALIZED (
      AND participant.user_id = ?1
     WHERE message.channel_id = ?2
       AND message.local_id = ?3
-      AND (participant.banned_until IS NULL OR participant.banned_until <= sqlite_now_unix_micros())
+      AND (participant.banned_until IS NULL OR participant.banned_until <= (SELECT now FROM clock))
       AND message.local_id > participant.available_min_id
       AND message.deleted = false
       AND message.action_type = 0
-      AND (message.expires_at IS NULL OR message.expires_at > sqlite_now_unix_micros())
+      AND (message.expires_at IS NULL OR message.expires_at > (SELECT now FROM clock))
       AND channel.deleted_at IS NULL
       AND EXISTS (
           SELECT 1 FROM users AS viewer

@@ -1,5 +1,8 @@
 -- name: DialogUnreadMarksForPeers :many
-WITH selected AS MATERIALIZED (
+-- Channel bans use transaction time, as PostgreSQL now() does.
+WITH clock AS MATERIALIZED (
+    SELECT COALESCE(sqlc.narg(test_transaction_at_unix_micros), sqlite_now_unix_micros()) AS transaction_at
+), selected AS MATERIALIZED (
     -- One grouping pass pairs the arrays by position. Joining two json_each
     -- scans is quadratic because their keys are not indexed.
     SELECT max(CASE WHEN field = 1 THEN value END) AS peer_type,
@@ -36,7 +39,7 @@ WHERE mark.unread = true
           JOIN users AS viewer ON viewer.id = participant.user_id AND viewer.deleted_at IS NULL
           WHERE participant.channel_id = mark.peer_id
             AND participant.user_id = mark.owner_id
-            AND (participant.banned_until IS NULL OR participant.banned_until <= sqlite_now_unix_micros())
+            AND (participant.banned_until IS NULL OR participant.banned_until <= (SELECT transaction_at FROM clock))
       ))
   )
 ORDER BY mark.peer_type, mark.peer_id;

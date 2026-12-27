@@ -1,6 +1,7 @@
 -- name: ChannelHistoryUsersForViewer :many
+-- Channel bans use transaction time, as PostgreSQL now() does.
 WITH clock AS MATERIALIZED (
-    SELECT sqlite_now_unix_micros() AS now
+    SELECT COALESCE(sqlc.narg(test_transaction_at_unix_micros), sqlite_now_unix_micros()) AS transaction_at
 ), candidate_ids AS MATERIALIZED (
     SELECT key AS position, CAST(value AS INTEGER) AS id
     FROM json_each(sqlc.arg(ids))
@@ -25,24 +26,30 @@ WITH clock AS MATERIALIZED (
      AND dialog.peer_type = 1
      AND dialog.peer_id = sqlc.arg(viewer_id)
     UNION
+    -- Both group branches walk each author's memberships and match them by ID
+    -- against the viewer's, so the cost adds the two sides instead of pairing
+    -- every author with every viewer group. The + keeps the group ID from
+    -- driving the primary key.
     SELECT peer.user_id
-    FROM chat_participants AS viewer
-    CROSS JOIN requested
-    CROSS JOIN chat_participants AS peer
-      ON peer.chat_id = viewer.chat_id AND peer.user_id = requested.id
-    WHERE viewer.user_id = sqlc.arg(viewer_id)
+    FROM requested
+    CROSS JOIN chat_participants AS peer ON peer.user_id = requested.id
+    WHERE +peer.chat_id IN (
+        SELECT viewer.chat_id FROM chat_participants AS viewer
+        WHERE viewer.user_id = sqlc.arg(viewer_id)
+    )
     UNION
     SELECT member.user_id
-    FROM channel_participants AS viewer
-    CROSS JOIN requested
-    CROSS JOIN channel_participants AS member
-      ON member.channel_id = viewer.channel_id AND member.user_id = requested.id
-    WHERE viewer.user_id = sqlc.arg(viewer_id)
-      AND (viewer.banned_until IS NULL OR viewer.banned_until <= (SELECT now FROM clock))
-      AND (member.banned_until IS NULL OR member.banned_until <= (SELECT now FROM clock))
+    FROM requested
+    CROSS JOIN channel_participants AS member ON member.user_id = requested.id
+    WHERE +member.channel_id IN (
+        SELECT viewer.channel_id FROM channel_participants AS viewer
+        WHERE viewer.user_id = sqlc.arg(viewer_id)
+          AND (viewer.banned_until IS NULL OR viewer.banned_until <= (SELECT transaction_at FROM clock))
+    )
+      AND (member.banned_until IS NULL OR member.banned_until <= (SELECT transaction_at FROM clock))
       AND EXISTS (
           SELECT 1 FROM users AS live_viewer
-          WHERE live_viewer.id = viewer.user_id AND live_viewer.deleted_at IS NULL
+          WHERE live_viewer.id = sqlc.arg(viewer_id) AND live_viewer.deleted_at IS NULL
       )
 )
 SELECT u.id,

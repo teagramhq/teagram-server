@@ -357,8 +357,10 @@ func (q *Queries) CloudDraftsForOwner(ctx context.Context, ownerID int64) ([]Clo
 }
 
 const cloudDraftsForPeers = `-- name: CloudDraftsForPeers :many
+
 WITH clock AS MATERIALIZED (
-    SELECT sqlite_now_unix_micros() AS now
+    SELECT sqlite_now_unix_micros() AS now,
+           COALESCE(?4, sqlite_now_unix_micros()) AS transaction_at
 ), selected AS MATERIALIZED (
     
     
@@ -419,15 +421,16 @@ WHERE (draft.peer_type = 1 AND EXISTS (
           SELECT 1 FROM channel_participants AS participant
           WHERE participant.channel_id = draft.peer_id
             AND participant.user_id = draft.owner_id
-            AND (participant.banned_until IS NULL OR participant.banned_until <= (SELECT now FROM clock))
+            AND (participant.banned_until IS NULL OR participant.banned_until <= (SELECT transaction_at FROM clock))
       ))
 ORDER BY draft.peer_type, draft.peer_id;
 `
 
 type CloudDraftsForPeersParams struct {
-	OwnerID   int64
-	PeerTypes []int16
-	PeerIds   []int64
+	OwnerID                     int64
+	PeerTypes                   []int16
+	PeerIds                     []int64
+	TestTransactionAtUnixMicros *int64
 }
 
 type CloudDraftsForPeersRow struct {
@@ -443,7 +446,8 @@ type CloudDraftsForPeersRow struct {
 // current group/channel membership in the same query that reads the private
 // text. A removed member's retained dialogs row cannot expose its draft.
 func (q *Queries) CloudDraftsForPeers(ctx context.Context, arg CloudDraftsForPeersParams) ([]CloudDraftsForPeersRow, error) {
-	rows, err := q.db.QueryContext(ctx, cloudDraftsForPeers, arg.OwnerID, arg.PeerTypes, arg.PeerIds)
+	arg.TestTransactionAtUnixMicros = sqliteTransactionClock(q.db, arg.TestTransactionAtUnixMicros)
+	rows, err := q.db.QueryContext(ctx, cloudDraftsForPeers, arg.OwnerID, arg.PeerTypes, arg.PeerIds, arg.TestTransactionAtUnixMicros)
 	if err != nil {
 		return nil, err
 	}

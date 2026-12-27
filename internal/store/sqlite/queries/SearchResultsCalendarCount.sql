@@ -1,4 +1,7 @@
 -- name: SearchResultsCalendarCount :one
+WITH clock AS MATERIALIZED (
+    SELECT sqlite_now_unix_micros() AS now
+)
 SELECT COUNT(*)
 FROM messages AS m
 WHERE m.owner_id = sqlc.arg(owner_id)
@@ -6,7 +9,7 @@ WHERE m.owner_id = sqlc.arg(owner_id)
   AND m.peer_id = sqlc.arg(peer_id)
   AND m.peer_type IN (1, 2)
   AND m.deleted = false
-  AND (m.expires_at IS NULL OR m.expires_at > sqlite_now_unix_micros())
+  AND (m.expires_at IS NULL OR m.expires_at > (SELECT now FROM clock))
   AND m.file_id <> 0
   AND (m.peer_type <> 2 OR EXISTS (
       SELECT 1 FROM chat_participants cp
