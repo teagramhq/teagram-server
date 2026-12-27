@@ -2338,8 +2338,9 @@ func (h *handlers) handleGetAdminedPublicChannels(r *mtproto.Request) (bin.Encod
 	chats := make([]tg.ChatClass, len(admined))
 	for i, entry := range admined {
 		chats[i] = h.channelToTL(entry.Channel, store.ChannelMember{
-			UserID: r.UserID,
-			Role:   entry.Role,
+			UserID:          r.UserID,
+			Role:            entry.Role,
+			AdminChangeInfo: entry.AdminChangeInfo,
 		}, true, r.UserID)
 	}
 	return &tg.MessagesChats{Chats: chats}, nil

@@ -475,8 +475,8 @@ func chatToTL(c store.Chat, participantsCount int, selfID int64, photo tg.ChatPh
 // no longer entitled to its live metadata.
 //
 // The member view includes a username only for a public channel. Participant
-// counts are rendered by their dedicated RPCs, as are admin rights, except that
-// a broadcast's admin is told here that they may edit posts.
+// counts are rendered by their dedicated RPCs. A broadcast's admin is told their
+// rights here too, so that a client offers to edit any post.
 // store.Channel.Version has no wire counterpart either: unlike tg.Chat, the
 // current tg.Channel schema carries no version field.
 //
@@ -519,7 +519,7 @@ func (h *handlers) channelToTL(c store.Channel, m store.ChannelMember, member bo
 	// A broadcast's admins may edit any post, and a client offers that only to
 	// an admin told so. In a supergroup only the author edits.
 	if !c.Megagroup && m.Role == channelRoleAdmin {
-		ch.SetAdminRights(tg.ChatAdminRights{EditMessages: true})
+		ch.SetAdminRights(channelAdminRights(m, false))
 	}
 	if c.Megagroup {
 		ch.SetDefaultBannedRights(chatDefaultBannedRightsToTL(c.DefaultBannedRights))

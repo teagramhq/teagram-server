@@ -973,36 +973,135 @@ func TestEditChannelPostRefusesOtherIDSpaces(t *testing.T) {
 }
 
 // Desktop offers Edit on another author's post only to an admin told they hold
-// the right.
+// the right. A client replaces the rights it holds with those of each channel
+// object, so every reply that carries one states the same full set.
 func TestEditChannelPostRightReachesBroadcastAdmins(t *testing.T) {
 	t.Parallel()
-	for _, megagroup := range []bool{false, true} {
-		f := newChannelEditFixture(t, megagroup, "channel_edit_right")
-		for _, tc := range []struct {
-			name   string
-			userID int64
-			want   bool
-		}{{"admin", f.admin.ID, !megagroup}, {"member", f.member.ID, false}, {"creator", f.creator.ID, false}} {
-			enc, err := api.GetChannelsForTest(f.s, tc.userID, &tg.ChannelsGetChannelsRequest{
-				ID: []tg.InputChannelClass{api.InputChannel(tc.userID, f.channel.ID)},
+	ctx := context.Background()
+	for _, tc := range []struct {
+		megagroup, changeInfo bool
+	}{{false, true}, {false, false}, {true, true}} {
+		f := newChannelEditFixture(t, tc.megagroup, "channel_edit_right")
+		if err := f.s.ClaimChannelUsername(ctx, f.channel.ID, "editedrights"); err != nil {
+			t.Fatalf("claim username: %v", err)
+		}
+		// The fixture's admin holds no change_info, and the store refuses a
+		// change that changes nothing.
+		if tc.changeInfo {
+			if err := f.s.SetChannelRoleWithRights(ctx, f.channel.ID, f.creator.ID, f.admin.ID, 1, true); err != nil {
+				t.Fatalf("set admin rights: %v", err)
+			}
+		}
+
+		want := tg.ChatAdminRights{ChangeInfo: tc.changeInfo, Other: true, EditMessages: !tc.megagroup}
+		participant := channelAdminRightsFromParticipant(t, f, f.admin.ID)
+		if !sameAdminRights(participant, want) {
+			t.Fatalf("megagroup=%v participant rights = %+v, want %+v", tc.megagroup, participant, want)
+		}
+
+		// In a supergroup only the author edits, so its channel object stays as
+		// it was: no rights.
+		if tc.megagroup {
+			want = tg.ChatAdminRights{}
+		}
+		for surface, chats := range channelObjects(t, f, f.admin.ID) {
+			if got := adminRightsOf(t, chats, f.channel.ID); !sameAdminRights(got, want) {
+				t.Errorf("megagroup=%v %s admin rights = %+v, want %+v", tc.megagroup, surface, got, want)
+			}
+		}
+		for name, userID := range map[string]int64{"member": f.member.ID, "creator": f.creator.ID} {
+			enc, err := api.GetChannelsForTest(f.s, userID, &tg.ChannelsGetChannelsRequest{
+				ID: []tg.InputChannelClass{api.InputChannel(userID, f.channel.ID)},
 			})
 			if err != nil {
-				t.Fatalf("get channel as %s: %v", tc.name, err)
+				t.Fatalf("get channel as %s: %v", name, err)
 			}
-			chats, ok := enc.(*tg.MessagesChats)
-			if !ok || len(chats.Chats) != 1 {
-				t.Fatalf("channels reply = %T", enc)
-			}
-			channel, ok := chats.Chats[0].(*tg.Channel)
-			if !ok {
-				t.Fatalf("chat = %T", chats.Chats[0])
-			}
-			rights, _ := channel.GetAdminRights()
-			if rights.EditMessages != tc.want {
-				t.Fatalf("megagroup=%v %s edit_messages = %v, want %v", megagroup, tc.name, rights.EditMessages, tc.want)
+			if got := adminRightsOf(t, chatsOf(t, enc), f.channel.ID); !sameAdminRights(got, tg.ChatAdminRights{}) {
+				t.Fatalf("megagroup=%v %s admin rights = %+v, want none", tc.megagroup, name, got)
 			}
 		}
 	}
+}
+
+// channelObjects returns the chats of each reply that renders userID's channel
+// from its own read of the membership.
+func channelObjects(t *testing.T, f channelEditFixture, userID int64) map[string][]tg.ChatClass {
+	t.Helper()
+	replies := map[string]func() (bin.Encoder, error){
+		"getChannels": func() (bin.Encoder, error) {
+			return api.GetChannelsForTest(f.s, userID, &tg.ChannelsGetChannelsRequest{
+				ID: []tg.InputChannelClass{api.InputChannel(userID, f.channel.ID)},
+			})
+		},
+		"getDialogs": func() (bin.Encoder, error) { return api.GetDialogsForTest(f.s, userID) },
+		"getPeerDialogs": func() (bin.Encoder, error) {
+			return api.GetPeerDialogsForTest(f.s, userID, &tg.MessagesGetPeerDialogsRequest{
+				Peers: []tg.InputDialogPeerClass{&tg.InputDialogPeer{Peer: api.InputPeerChannel(userID, f.channel.ID)}},
+			})
+		},
+		"getAdminedPublicChannels": func() (bin.Encoder, error) {
+			return api.GetAdminedPublicChannelsForTest(f.s, userID)
+		},
+		"contacts.search": func() (bin.Encoder, error) {
+			return api.ContactsSearchForTest(f.s, userID, &tg.ContactsSearchRequest{Q: "Edited", Limit: 10})
+		},
+	}
+	chats := make(map[string][]tg.ChatClass, len(replies))
+	for surface, call := range replies {
+		enc, err := call()
+		if err != nil {
+			t.Fatalf("%s: %v", surface, err)
+		}
+		chats[surface] = chatsOf(t, enc)
+	}
+	return chats
+}
+
+func chatsOf(t *testing.T, enc bin.Encoder) []tg.ChatClass {
+	t.Helper()
+	reply, ok := enc.(interface{ GetChats() []tg.ChatClass })
+	if !ok {
+		t.Fatalf("reply %T carries no chats", enc)
+	}
+	return reply.GetChats()
+}
+
+func adminRightsOf(t *testing.T, chats []tg.ChatClass, channelID int64) tg.ChatAdminRights {
+	t.Helper()
+	for _, chat := range chats {
+		if channel, ok := chat.(*tg.Channel); ok && channel.ID == channelID {
+			rights, _ := channel.GetAdminRights()
+			return rights
+		}
+	}
+	t.Fatalf("channel %d is not among %d chats", channelID, len(chats))
+	return tg.ChatAdminRights{}
+}
+
+func channelAdminRightsFromParticipant(t *testing.T, f channelEditFixture, userID int64) tg.ChatAdminRights {
+	t.Helper()
+	enc, err := api.GetChannelParticipantForTest(f.s, userID, &tg.ChannelsGetParticipantRequest{
+		Channel:     api.InputChannel(userID, f.channel.ID),
+		Participant: &tg.InputPeerSelf{},
+	})
+	if err != nil {
+		t.Fatalf("get participant: %v", err)
+	}
+	reply, ok := enc.(*tg.ChannelsChannelParticipant)
+	if !ok {
+		t.Fatalf("participant reply = %T", enc)
+	}
+	admin, ok := reply.Participant.(*tg.ChannelParticipantAdmin)
+	if !ok {
+		t.Fatalf("participant = %T, want an admin", reply.Participant)
+	}
+	return admin.AdminRights
+}
+
+func sameAdminRights(a, b tg.ChatAdminRights) bool {
+	a.SetFlags()
+	b.SetFlags()
+	return a == b
 }
 
 // Catch-up carries the text of the snapshot its pts and membership came from.

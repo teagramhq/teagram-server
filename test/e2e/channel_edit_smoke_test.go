@@ -48,7 +48,7 @@ func testSmokeChannelEditPost(t *testing.T) {
 		_, err := client.ChannelsEditAdmin(ctx, &tg.ChannelsEditAdminRequest{
 			Channel:     inputChannel(alice.id, channelID),
 			UserID:      inputUser(alice.id, bob.id),
-			AdminRights: tg.ChatAdminRights{EditMessages: true},
+			AdminRights: tg.ChatAdminRights{ChangeInfo: true, EditMessages: true},
 		})
 		return err
 	}); err != nil {
@@ -84,8 +84,12 @@ func testSmokeChannelEditPost(t *testing.T) {
 		if !ok {
 			return fmt.Errorf("channel = %T", chats.Chats[0])
 		}
-		if rights, _ := channel.GetAdminRights(); !rights.EditMessages {
-			return fmt.Errorf("admin rights = %+v, want edit_messages", rights)
+		rights, _ := channel.GetAdminRights()
+		want := tg.ChatAdminRights{ChangeInfo: true, Other: true, EditMessages: true}
+		want.SetFlags()
+		rights.SetFlags()
+		if rights != want {
+			return fmt.Errorf("admin rights = %+v, want %+v", rights, want)
 		}
 		return nil
 	}); err != nil {

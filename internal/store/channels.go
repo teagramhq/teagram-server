@@ -1975,10 +1975,12 @@ func (s *Store) ChannelsForUser(ctx context.Context, userID int64) ([]Channel, e
 	return out, nil
 }
 
-// AdminedPublicChannel is a public channel and the caller's current role in it.
+// AdminedPublicChannel is a public channel and the caller's current role and
+// admin rights in it.
 type AdminedPublicChannel struct {
-	Channel Channel
-	Role    int
+	Channel         Channel
+	Role            int
+	AdminChangeInfo bool
 }
 
 // AdminedPublicChannels returns only public channels where userID is a
@@ -2022,11 +2024,12 @@ func (s *Store) AdminedPublicChannels(ctx context.Context, userID int64) ([]Admi
 		handle := r.Handle
 		channel.Username = &handle
 		channels[i] = channel
-		member := ChannelMember{UserID: userID, Role: int(r.Role)}
+		member := ChannelMember{UserID: userID, Role: int(r.Role), AdminChangeInfo: r.AdminChangeInfo}
 		members[r.ID] = member
 		out[i] = AdminedPublicChannel{
-			Channel: channels[i],
-			Role:    member.Role,
+			Channel:         channels[i],
+			Role:            member.Role,
+			AdminChangeInfo: member.AdminChangeInfo,
 		}
 	}
 	if err := s.hydrateCurrentChannelPhotos(ctx, qtx, channels, members); err != nil {
@@ -2206,7 +2209,7 @@ func (s *Store) SearchMemberChannels(
 		}
 		channel.Username = r.Handle
 		channels[i] = channel
-		members[r.ID] = ChannelMember{UserID: viewerID, Role: int(r.Role)}
+		members[r.ID] = ChannelMember{UserID: viewerID, Role: int(r.Role), AdminChangeInfo: r.AdminChangeInfo}
 		out[i] = MemberChannelMatch{
 			Channel: channels[i],
 			// The query already excluded banned rows, so BannedUntil is left
@@ -2301,11 +2304,12 @@ func (s *Store) ChannelDialogsForUserWithPins(ctx context.Context, userID int64,
 			DefaultBannedRights: r.DefaultBannedRights,
 		}
 		member := channelMemberFromRow(db.ChannelParticipant{
-			ChannelID:   r.ChannelID,
-			UserID:      userID,
-			Role:        r.MemberRole,
-			BannedUntil: r.MemberBannedUntil,
-			JoinPts:     r.MemberJoinPts,
+			ChannelID:       r.ChannelID,
+			UserID:          userID,
+			Role:            r.MemberRole,
+			AdminChangeInfo: r.MemberAdminChangeInfo,
+			BannedUntil:     r.MemberBannedUntil,
+			JoinPts:         r.MemberJoinPts,
 		})
 		row := ChannelDialogRow{
 			Channel:        ch,
