@@ -402,7 +402,12 @@ func TestSQLiteChannelHistoryUsersForViewerMatchesPostgres(t *testing.T) {
 		readPathExec(ctx, t, s, `UPDATE users SET first_name = $1, last_name = $2, last_seen_at = $3, emoji_status_document_id = $4 WHERE id = $5`,
 			"First", "Last", readPathBase, 42, outgoing)
 		readPathExec(ctx, t, s, `INSERT INTO usernames (handle, owner_type, owner_id) VALUES ($1, 'user', $2)`, "read_path_user", outgoing)
-		for _, edge := range [][2]int64{{viewer, contact}, {contact, viewer}, {viewer, outgoing}, {incoming, viewer}} {
+		// The deny-listed and blocked users are the viewer's contacts, so only the
+		// deny list and the block can hide the viewer's status from them.
+		for _, edge := range [][2]int64{
+			{viewer, contact}, {contact, viewer}, {viewer, outgoing}, {incoming, viewer},
+			{viewer, disallowed}, {viewer, blocked},
+		} {
 			readPathExec(ctx, t, s, `INSERT INTO user_contacts (owner_id, contact_id) VALUES ($1, $2)`, edge[0], edge[1])
 		}
 		for owner, rule := range map[int64]string{hidden: "nobody", contact: "contacts", viewer: "contacts"} {
@@ -448,6 +453,8 @@ func TestSQLiteChannelHistoryUsersForViewerMatchesPostgres(t *testing.T) {
 		load("duplicates", []int64{outgoing, viewer, outgoing})
 		load("without the viewer", []int64{stranger, channelPeer})
 		load("empty", []int64{})
+		readPathExec(ctx, t, s, `UPDATE user_privacy_rules SET base_rule = 'nobody' WHERE owner_id = $1`, viewer)
+		load("viewer shows nobody", reversed)
 
 		banReadPathMember(ctx, t, s, channelID, viewer, readPathFarFuture)
 		load("banned viewer", reversed)
