@@ -689,3 +689,57 @@ func TestSearchGlobalMediaRechecksTheMatchWhenReadingBodies(t *testing.T) {
 		})
 	}
 }
+
+// A post can get its id long after its transaction dated it, behind any number
+// of newer posts. A member whose history starts late still finds it, and pages
+// to it once.
+func TestSearchGlobalMediaFindsALatePostDatedBeforeItsNeighbours(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	w := newMediaWorld(t)
+	const floor, newer = 100, 200
+	fileID := w.file(t, "doc")
+	base := time.Now().Add(-time.Hour).Truncate(time.Second)
+	post := func(localID int64, at time.Time) {
+		t.Helper()
+		if err := store.ExecStoreSQLForTest(ctx, w.s,
+			`INSERT INTO channel_messages (channel_id, local_id, from_id, date, message, file_id)
+			 VALUES ($1, $2, $3, $4, 'dated', $5)`, w.channel.ID, localID, w.other.ID, at, fileID); err != nil {
+			t.Fatalf("post %d: %v", localID, err)
+		}
+	}
+	if err := store.ExecStoreSQLForTest(ctx, w.s,
+		`UPDATE channel_state SET next_local_id = $1 WHERE channel_id = $2`, floor+newer+3, w.channel.ID); err != nil {
+		t.Fatalf("advance post ids: %v", err)
+	}
+	// Hidden, then the first visible post, then more newer ones than any fixed
+	// range of ids, then one dated before all of them.
+	post(floor, base.Add(-time.Minute))
+	post(floor+1, base)
+	want := make([]int64, 1, newer+2)
+	want[0] = floor + 1
+	for n := range int64(newer) {
+		post(floor+2+n, base.Add(time.Duration(n+1)*time.Second))
+		want = append(want, floor+2+n)
+	}
+	const late = floor + newer + 2
+	post(late, base.Add(-30*time.Second))
+	want = append(want, late)
+	if err := store.ExecStoreSQLForTest(ctx, w.s,
+		`UPDATE channel_participants SET available_min_id = $1 WHERE channel_id = $2 AND user_id = $3`,
+		floor, w.channel.ID, w.caller.ID); err != nil {
+		t.Fatalf("set floor: %v", err)
+	}
+	for _, query := range []string{"", "dated"} {
+		var got []int64
+		for _, hit := range w.pages(t, store.MediaSearchFilterDocument, query, 7) {
+			if hit.PeerType == store.PeerTypeChannel {
+				got = append(got, hitID(hit))
+			}
+		}
+		slices.Sort(got)
+		if !slices.Equal(got, want) {
+			t.Fatalf("query %q: %d posts, last %v, want %d with the late one %d", query, len(got), got[max(0, len(got)-3):], len(want), late)
+		}
+	}
+}

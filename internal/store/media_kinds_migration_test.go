@@ -78,6 +78,14 @@ func TestMessageMediaKindsMigrationFillsOlderMessages(t *testing.T) {
 		t.Fatalf("insert post: %v", err)
 	}
 
+	// A later id dated 40 seconds earlier, as a slow transaction leaves it.
+	if _, err := conn.Exec(ctx, `
+		INSERT INTO channel_messages (channel_id, local_id, from_id, message, date)
+		SELECT $1, 2, $2, 'late', date - interval '40 seconds' FROM channel_messages WHERE channel_id = $1 AND local_id = 1`,
+		channelID, ownerID); err != nil {
+		t.Fatalf("insert late post: %v", err)
+	}
+
 	if _, err := conn.Exec(ctx, profilePhotoReadMigration(t, mediaKindsMigration)); err != nil {
 		t.Fatalf("add media kinds: %v", err)
 	}
@@ -104,11 +112,20 @@ func TestMessageMediaKindsMigrationFillsOlderMessages(t *testing.T) {
 		t.Fatalf("filled rows = %d messages and %d posts, want 1203 and 1", messages, posts)
 	}
 
+	var skew int64
+	if err := conn.QueryRow(ctx, `SELECT post_date_skew FROM channel_state WHERE channel_id = $1`, channelID).Scan(&skew); err != nil {
+		t.Fatalf("read date skew: %v", err)
+	}
+	if skew != 40_000_000 {
+		t.Fatalf("date skew = %d microseconds, want 40 seconds", skew)
+	}
+
 	versions := func() []string {
 		t.Helper()
 		rows, err := conn.Query(ctx, `
 			SELECT xmin::text || ':' || ctid::text FROM messages
-			UNION ALL SELECT xmin::text || ':' || ctid::text FROM channel_messages ORDER BY 1`)
+			UNION ALL SELECT xmin::text || ':' || ctid::text FROM channel_messages
+			UNION ALL SELECT xmin::text || ':' || ctid::text FROM channel_state ORDER BY 1`)
 		if err != nil {
 			t.Fatalf("read row versions: %v", err)
 		}
@@ -129,6 +146,9 @@ func TestMessageMediaKindsMigrationFillsOlderMessages(t *testing.T) {
 	before := versions()
 	if _, err := conn.Exec(ctx, profilePhotoReadMigration(t, mediaKindsBackfillMigration)); err != nil {
 		t.Fatalf("run the fill again: %v", err)
+	}
+	if _, err := conn.Exec(ctx, profilePhotoReadMigration(t, "20261227000028_backfill_channel_post_date_skew.sql")); err != nil {
+		t.Fatalf("run the date skew fill again: %v", err)
 	}
 	if !slices.Equal(before, versions()) {
 		t.Fatal("the second fill rewrote rows")

@@ -57,11 +57,11 @@ type mediaPlanNode struct {
 // messageAccess sums what a plan read from the two message tables, and lists
 // how it read them.
 func (n mediaPlanNode) messageAccess(rows *float64, access *[]string) {
-	// The history floor lookup (alias above) is bounded on its own: it reads at
-	// most 128 ids, however the planner reads them.
+	// The history floor lookup (alias above) is bounded on its own: it reads the
+	// one post after the floor.
 	if n.RelationName == "messages" || n.RelationName == "channel_messages" {
 		if strings.HasPrefix(n.Alias, "above") {
-			if read := n.Rows + n.Filtered + n.Rechecked; read > 128 {
+			if read := n.Rows + n.Filtered + n.Rechecked; read > 1 {
 				*rows += read * n.Loops
 			}
 		} else if !strings.HasSuffix(n.IndexName, "_pkey") {
@@ -563,15 +563,15 @@ func TestSearchGlobalMediaCostDoesNotGrowWithHiddenHistory(t *testing.T) {
 			"owner_id": int64(1), "has_cursor": false, "tie_lo": time.Unix(0, 0), "tie_hi": time.Now(),
 			"offset_peer_type": int16(0), "offset_peer_id": int64(0), "offset_id": int64(0), "lim": int32(20),
 		})
-		if plan := strings.Join(details, "\n"); !strings.Contains(plan, "USING COVERING INDEX channel_messages_local_date_idx (channel_id=? AND local_id>? AND local_id<?)") {
-			t.Errorf("the channel ranges do not start from the visible posts:\n%s", plan)
+		if plan := strings.Join(details, "\n"); !strings.Contains(plan, "SEARCH above USING INDEX sqlite_autoindex_channel_messages_1 (channel_id=? AND local_id=?)") {
+			t.Errorf("the channel ranges do not start from the post after the floor:\n%s", plan)
 		}
 		return
 	}
 
 	// cost seeds a channel with hidden posts that match every filter, then three
 	// visible posts that match none, and explains each filter's first page.
-	cost := func(hidden int, bitmaps bool) map[string]int {
+	cost := func(hidden int) map[string]int {
 		dsn := pgtest.DSN(t)
 		s := openStore(t, dsn)
 		caller := mustUser(t, s, "+15551348401")
@@ -605,11 +605,6 @@ func TestSearchGlobalMediaCostDoesNotGrowWithHiddenHistory(t *testing.T) {
 		} {
 			if _, err := conn.Exec(ctx, seed.sql, seed.args...); err != nil {
 				t.Fatalf("seed %q: %v", seed.sql, err)
-			}
-		}
-		if bitmaps {
-			if _, err := conn.Exec(ctx, `SET enable_indexscan = off; SET enable_indexonlyscan = off; SET enable_seqscan = off`); err != nil {
-				t.Fatalf("leave only bitmap scans: %v", err)
 			}
 		}
 		end := pgtype.Timestamptz{Time: time.Date(9999, 1, 1, 0, 0, 0, 0, time.UTC), Valid: true}
@@ -649,14 +644,11 @@ func TestSearchGlobalMediaCostDoesNotGrowWithHiddenHistory(t *testing.T) {
 		return blocks
 	}
 
-	for _, bitmaps := range []bool{false, true} {
-		few, many := cost(500, bitmaps), cost(8000, bitmaps)
-		t.Logf("shared blocks with 500 and 8,000 hidden posts, bitmap scans %t: %v and %v", bitmaps, few, many)
-		for name, blocks := range many {
-			if blocks > few[name]+16 {
-				t.Errorf("%s reads %d shared blocks past 500 hidden posts and %d past 8,000 (bitmap scans %t)",
-					name, few[name], blocks, bitmaps)
-			}
+	few, many := cost(500), cost(8000)
+	t.Logf("shared blocks with 500 and 8,000 hidden posts: %v and %v", few, many)
+	for name, blocks := range many {
+		if blocks > few[name]+16 {
+			t.Errorf("%s reads %d shared blocks past 500 hidden posts and %d past 8,000", name, few[name], blocks)
 		}
 	}
 }

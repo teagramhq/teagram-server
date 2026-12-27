@@ -25,7 +25,8 @@ func TestMessageMediaKindsMigrationFillsOlderMessages(t *testing.T) {
 		 VALUES (1, 1, 2, 1, 1, 'old file', true, 7), (1, 2, 2, 1, 1, 'old text', true, 0)`,
 		`INSERT INTO channels (id, title, creator_id, megagroup) VALUES (9, 'Old', 1, false)`,
 		`INSERT INTO channel_state (channel_id, pts, next_local_id) VALUES (9, 1, 2)`,
-		`INSERT INTO channel_messages (channel_id, local_id, from_id, message, file_id) VALUES (9, 1, 1, 'old post', 7)`,
+		`INSERT INTO channel_messages (channel_id, local_id, from_id, message, file_id, date) VALUES (9, 1, 1, 'old post', 7, 100000000)`,
+		`INSERT INTO channel_messages (channel_id, local_id, from_id, message, date) VALUES (9, 2, 1, 'late', 60000000)`,
 	} {
 		if _, err := before.ExecContext(ctx, seed); err != nil {
 			t.Fatalf("seed before migration: %v", err)
@@ -58,11 +59,24 @@ func TestMessageMediaKindsMigrationFillsOlderMessages(t *testing.T) {
 		t.Fatalf("media postings = %d, want 6", postings)
 	}
 
-	// Running the fill again finds nothing to do: no row is written, so no
+	var skew int64
+	if err := db.QueryRowContext(ctx, `SELECT post_date_skew FROM channel_state WHERE channel_id = 9`).Scan(&skew); err != nil {
+		t.Fatalf("read date skew: %v", err)
+	}
+	if skew != 40_000_000 {
+		t.Fatalf("date skew = %d microseconds, want 40 seconds", skew)
+	}
+	// Running the fills again finds nothing to do: no row is written, so no
 	// trigger rebuilds a posting.
-	body, err := fs.ReadFile(embeddedMigrations, "migrations_sqlite/20261227000002_backfill_message_media_kinds.sql")
-	if err != nil {
-		t.Fatalf("read the fill: %v", err)
+	var body []byte
+	for _, fill := range []string{
+		"20261227000002_backfill_message_media_kinds.sql", "20261227000028_backfill_channel_post_date_skew.sql",
+	} {
+		part, err := fs.ReadFile(embeddedMigrations, "migrations_sqlite/"+fill)
+		if err != nil {
+			t.Fatalf("read %s: %v", fill, err)
+		}
+		body = append(body, part...)
 	}
 	conn, err := db.writer.Conn(ctx)
 	if err != nil {

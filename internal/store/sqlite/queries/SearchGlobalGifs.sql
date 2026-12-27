@@ -86,21 +86,22 @@ WITH lifetimes AS (
             AND cm.local_id > member.available_min_id
             AND cm.date >= sqlite_greatest(lifetime.live_after, CASE
                 WHEN member.available_min_id = 0 THEN -9223372036854775808
-                ELSE coalesce((
-                    SELECT min(above.date)
-                    FROM channel_messages AS above
-                    WHERE above.channel_id = member.channel_id
-                      AND above.local_id > member.available_min_id
-                      AND above.local_id <= member.available_min_id + 128
-                      AND above.local_id > 0
-                ), (
-                    SELECT CASE
-                        WHEN state.next_local_id > member.available_min_id + 129 THEN -9223372036854775808
-                        ELSE 9223372036854775807
-                    END
+                ELSE (
+                    SELECT coalesce(
+                        (
+                            SELECT above.date - state.post_date_skew
+                            FROM channel_messages AS above
+                            WHERE above.channel_id = state.channel_id
+                              AND above.local_id = member.available_min_id + 1
+                        ),
+                        CASE
+                            WHEN state.next_local_id > member.available_min_id + 1 THEN -9223372036854775808
+                            ELSE 9223372036854775807
+                        END
+                    )
                     FROM channel_state AS state
                     WHERE state.channel_id = member.channel_id
-                ))
+                )
             END)
             AND (cm.expires_at IS NULL OR cm.expires_at > sqlite_now_unix_micros())
             AND cm.date <= sqlc.arg(tie_hi)

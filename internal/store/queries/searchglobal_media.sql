@@ -14,14 +14,13 @@
 --
 -- tie_hi is an index bound, not only a tie break: without a cursor the caller
 -- passes a date past every row. A channel range of a member whose history starts
--- late also stops at the oldest of the 128 post ids after their floor, so hidden
--- history is not walked. A post's date is when its transaction began, so dates
--- run slightly out of id order: only a transaction that waited for the channel
--- behind 128 others could be older than those, and only hidden posts sent while
--- the first visible ones were waiting are newer. The range of ids, not a LIMIT,
--- bounds that lookup under any plan. No path removes a live channel's rows, so
--- an empty range means no post above the floor; were there a gap, the date bound
--- is dropped rather than a post.
+-- late also stops at the date of the post after their floor, less the channel's
+-- post_date_skew, so hidden history is not walked. A post's date is when its
+-- transaction began and its id comes later, so dates run slightly out of id
+-- order; the skew is the furthest a post has ever been dated behind an earlier
+-- one, so no post above the floor is older than that bound, and only hidden
+-- posts dated within it are walked. The post after the floor is read by its id;
+-- were there no post with that id but later ones, the bound is dropped.
 
 -- name: SearchGlobalDocuments :many
 WITH lifetimes (ttl_period, live_after) AS (
@@ -97,25 +96,22 @@ WITH lifetimes (ttl_period, live_after) AS (
     CROSS JOIN LATERAL (
         SELECT CASE
             WHEN member.available_min_id = 0 THEN '-infinity'::timestamptz
-            ELSE coalesce((
-                SELECT min(oldest.date)
-                FROM (
-                    SELECT above.date
-                    FROM channel_messages AS above
-                    WHERE above.channel_id = member.channel_id
-                      AND above.local_id > member.available_min_id
-                      AND above.local_id <= member.available_min_id + 128
-                      AND above.local_id > 0
-                    OFFSET 0
-                ) AS oldest
-            ), (
-                SELECT CASE
-                    WHEN state.next_local_id > member.available_min_id + 129 THEN '-infinity'::timestamptz
-                    ELSE 'infinity'::timestamptz
-                END
+            ELSE (
+                SELECT coalesce(
+                    (
+                        SELECT above.date - state.post_date_skew * interval '1 microsecond'
+                        FROM channel_messages AS above
+                        WHERE above.channel_id = state.channel_id
+                          AND above.local_id = member.available_min_id + 1
+                    ),
+                    CASE
+                        WHEN state.next_local_id > member.available_min_id + 1 THEN '-infinity'::timestamptz
+                        ELSE 'infinity'::timestamptz
+                    END
+                )
                 FROM channel_state AS state
                 WHERE state.channel_id = member.channel_id
-            ))
+            )
         END AS since
     ) AS visible
     CROSS JOIN lifetimes AS lifetime
@@ -231,25 +227,22 @@ WITH lifetimes (ttl_period, live_after) AS (
     CROSS JOIN LATERAL (
         SELECT CASE
             WHEN member.available_min_id = 0 THEN '-infinity'::timestamptz
-            ELSE coalesce((
-                SELECT min(oldest.date)
-                FROM (
-                    SELECT above.date
-                    FROM channel_messages AS above
-                    WHERE above.channel_id = member.channel_id
-                      AND above.local_id > member.available_min_id
-                      AND above.local_id <= member.available_min_id + 128
-                      AND above.local_id > 0
-                    OFFSET 0
-                ) AS oldest
-            ), (
-                SELECT CASE
-                    WHEN state.next_local_id > member.available_min_id + 129 THEN '-infinity'::timestamptz
-                    ELSE 'infinity'::timestamptz
-                END
+            ELSE (
+                SELECT coalesce(
+                    (
+                        SELECT above.date - state.post_date_skew * interval '1 microsecond'
+                        FROM channel_messages AS above
+                        WHERE above.channel_id = state.channel_id
+                          AND above.local_id = member.available_min_id + 1
+                    ),
+                    CASE
+                        WHEN state.next_local_id > member.available_min_id + 1 THEN '-infinity'::timestamptz
+                        ELSE 'infinity'::timestamptz
+                    END
+                )
                 FROM channel_state AS state
                 WHERE state.channel_id = member.channel_id
-            ))
+            )
         END AS since
     ) AS visible
     CROSS JOIN lifetimes AS lifetime
@@ -350,25 +343,22 @@ WITH lifetimes (ttl_period, live_after) AS (
     CROSS JOIN LATERAL (
         SELECT CASE
             WHEN member.available_min_id = 0 THEN '-infinity'::timestamptz
-            ELSE coalesce((
-                SELECT min(oldest.date)
-                FROM (
-                    SELECT above.date
-                    FROM channel_messages AS above
-                    WHERE above.channel_id = member.channel_id
-                      AND above.local_id > member.available_min_id
-                      AND above.local_id <= member.available_min_id + 128
-                      AND above.local_id > 0
-                    OFFSET 0
-                ) AS oldest
-            ), (
-                SELECT CASE
-                    WHEN state.next_local_id > member.available_min_id + 129 THEN '-infinity'::timestamptz
-                    ELSE 'infinity'::timestamptz
-                END
+            ELSE (
+                SELECT coalesce(
+                    (
+                        SELECT above.date - state.post_date_skew * interval '1 microsecond'
+                        FROM channel_messages AS above
+                        WHERE above.channel_id = state.channel_id
+                          AND above.local_id = member.available_min_id + 1
+                    ),
+                    CASE
+                        WHEN state.next_local_id > member.available_min_id + 1 THEN '-infinity'::timestamptz
+                        ELSE 'infinity'::timestamptz
+                    END
+                )
                 FROM channel_state AS state
                 WHERE state.channel_id = member.channel_id
-            ))
+            )
         END AS since
     ) AS visible
     CROSS JOIN lifetimes AS lifetime
@@ -490,25 +480,22 @@ WITH lifetimes (ttl_period, live_after) AS (
     CROSS JOIN LATERAL (
         SELECT CASE
             WHEN member.available_min_id = 0 THEN '-infinity'::timestamptz
-            ELSE coalesce((
-                SELECT min(oldest.date)
-                FROM (
-                    SELECT above.date
-                    FROM channel_messages AS above
-                    WHERE above.channel_id = member.channel_id
-                      AND above.local_id > member.available_min_id
-                      AND above.local_id <= member.available_min_id + 128
-                      AND above.local_id > 0
-                    OFFSET 0
-                ) AS oldest
-            ), (
-                SELECT CASE
-                    WHEN state.next_local_id > member.available_min_id + 129 THEN '-infinity'::timestamptz
-                    ELSE 'infinity'::timestamptz
-                END
+            ELSE (
+                SELECT coalesce(
+                    (
+                        SELECT above.date - state.post_date_skew * interval '1 microsecond'
+                        FROM channel_messages AS above
+                        WHERE above.channel_id = state.channel_id
+                          AND above.local_id = member.available_min_id + 1
+                    ),
+                    CASE
+                        WHEN state.next_local_id > member.available_min_id + 1 THEN '-infinity'::timestamptz
+                        ELSE 'infinity'::timestamptz
+                    END
+                )
                 FROM channel_state AS state
                 WHERE state.channel_id = member.channel_id
-            ))
+            )
         END AS since
     ) AS visible
     CROSS JOIN lifetimes AS lifetime
@@ -622,25 +609,22 @@ WITH lifetimes (ttl_period, live_after) AS (
     CROSS JOIN LATERAL (
         SELECT CASE
             WHEN member.available_min_id = 0 THEN '-infinity'::timestamptz
-            ELSE coalesce((
-                SELECT min(oldest.date)
-                FROM (
-                    SELECT above.date
-                    FROM channel_messages AS above
-                    WHERE above.channel_id = member.channel_id
-                      AND above.local_id > member.available_min_id
-                      AND above.local_id <= member.available_min_id + 128
-                      AND above.local_id > 0
-                    OFFSET 0
-                ) AS oldest
-            ), (
-                SELECT CASE
-                    WHEN state.next_local_id > member.available_min_id + 129 THEN '-infinity'::timestamptz
-                    ELSE 'infinity'::timestamptz
-                END
+            ELSE (
+                SELECT coalesce(
+                    (
+                        SELECT above.date - state.post_date_skew * interval '1 microsecond'
+                        FROM channel_messages AS above
+                        WHERE above.channel_id = state.channel_id
+                          AND above.local_id = member.available_min_id + 1
+                    ),
+                    CASE
+                        WHEN state.next_local_id > member.available_min_id + 1 THEN '-infinity'::timestamptz
+                        ELSE 'infinity'::timestamptz
+                    END
+                )
                 FROM channel_state AS state
                 WHERE state.channel_id = member.channel_id
-            ))
+            )
         END AS since
     ) AS visible
     CROSS JOIN lifetimes AS lifetime
@@ -754,25 +738,22 @@ WITH lifetimes (ttl_period, live_after) AS (
     CROSS JOIN LATERAL (
         SELECT CASE
             WHEN member.available_min_id = 0 THEN '-infinity'::timestamptz
-            ELSE coalesce((
-                SELECT min(oldest.date)
-                FROM (
-                    SELECT above.date
-                    FROM channel_messages AS above
-                    WHERE above.channel_id = member.channel_id
-                      AND above.local_id > member.available_min_id
-                      AND above.local_id <= member.available_min_id + 128
-                      AND above.local_id > 0
-                    OFFSET 0
-                ) AS oldest
-            ), (
-                SELECT CASE
-                    WHEN state.next_local_id > member.available_min_id + 129 THEN '-infinity'::timestamptz
-                    ELSE 'infinity'::timestamptz
-                END
+            ELSE (
+                SELECT coalesce(
+                    (
+                        SELECT above.date - state.post_date_skew * interval '1 microsecond'
+                        FROM channel_messages AS above
+                        WHERE above.channel_id = state.channel_id
+                          AND above.local_id = member.available_min_id + 1
+                    ),
+                    CASE
+                        WHEN state.next_local_id > member.available_min_id + 1 THEN '-infinity'::timestamptz
+                        ELSE 'infinity'::timestamptz
+                    END
+                )
                 FROM channel_state AS state
                 WHERE state.channel_id = member.channel_id
-            ))
+            )
         END AS since
     ) AS visible
     CROSS JOIN lifetimes AS lifetime
@@ -886,25 +867,22 @@ WITH lifetimes (ttl_period, live_after) AS (
     CROSS JOIN LATERAL (
         SELECT CASE
             WHEN member.available_min_id = 0 THEN '-infinity'::timestamptz
-            ELSE coalesce((
-                SELECT min(oldest.date)
-                FROM (
-                    SELECT above.date
-                    FROM channel_messages AS above
-                    WHERE above.channel_id = member.channel_id
-                      AND above.local_id > member.available_min_id
-                      AND above.local_id <= member.available_min_id + 128
-                      AND above.local_id > 0
-                    OFFSET 0
-                ) AS oldest
-            ), (
-                SELECT CASE
-                    WHEN state.next_local_id > member.available_min_id + 129 THEN '-infinity'::timestamptz
-                    ELSE 'infinity'::timestamptz
-                END
+            ELSE (
+                SELECT coalesce(
+                    (
+                        SELECT above.date - state.post_date_skew * interval '1 microsecond'
+                        FROM channel_messages AS above
+                        WHERE above.channel_id = state.channel_id
+                          AND above.local_id = member.available_min_id + 1
+                    ),
+                    CASE
+                        WHEN state.next_local_id > member.available_min_id + 1 THEN '-infinity'::timestamptz
+                        ELSE 'infinity'::timestamptz
+                    END
+                )
                 FROM channel_state AS state
                 WHERE state.channel_id = member.channel_id
-            ))
+            )
         END AS since
     ) AS visible
     CROSS JOIN lifetimes AS lifetime

@@ -227,10 +227,12 @@ type ChannelReader struct {
 }
 
 type ChannelState struct {
-	ChannelID   int64
-	Pts         int64
-	NextLocalID int64
-	Date        pgtype.Timestamptz
+	ChannelID    int64
+	Pts          int64
+	NextLocalID  int64
+	Date         pgtype.Timestamptz
+	PostDateHigh pgtype.Timestamptz
+	PostDateSkew int64
 }
 
 type ChannelUsernameChange struct {

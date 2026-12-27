@@ -257,6 +257,11 @@ when the database is opened;
 they hold words of those messages in plain text inside the encrypted database,
 with the same retention and access boundaries as its other search postings.
 
+`20261227000027` adds two columns to `channel_state` and a trigger that records
+how far behind an earlier post any post of a channel is dated, and
+`20261227000028` fills them for existing posts, one channel per committed
+transaction. It reads each channel's posts once.
+
 Browser acceptance binding evidence is an additive, unenrolled expansion.
 Its versioned read API, owner-only enrollment transaction, retention and rollback
 contract are documented in [browser-acceptance-binding-evidence.md](browser-acceptance-binding-evidence.md).

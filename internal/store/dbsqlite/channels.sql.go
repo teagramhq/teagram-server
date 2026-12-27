@@ -1576,6 +1576,8 @@ func (q *Queries) ChannelStateForUpdate(ctx context.Context, channelID int64) (C
 		&i.Pts,
 		&i.NextLocalID,
 		&i.Date,
+		&i.PostDateHigh,
+		&i.PostDateSkew,
 	)
 	return i, err
 }

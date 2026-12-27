@@ -2694,6 +2694,8 @@ func (q *Queries) GetChannelState(ctx context.Context, channelID int64) (Channel
 		&i.Pts,
 		&i.NextLocalID,
 		&i.Date,
+		&i.PostDateHigh,
+		&i.PostDateSkew,
 	)
 	return i, err
 }
@@ -2867,6 +2869,8 @@ func (q *Queries) LockChannelState(ctx context.Context, channelID int64) (Channe
 		&i.Pts,
 		&i.NextLocalID,
 		&i.Date,
+		&i.PostDateHigh,
+		&i.PostDateSkew,
 	)
 	return i, err
 }
