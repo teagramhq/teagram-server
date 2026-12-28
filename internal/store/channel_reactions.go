@@ -260,13 +260,9 @@ func (s *Store) ChannelMessageReactionsByMessageIDs(
 	return channelMessageReactionsByMessageIDs(ctx, s.q, channelID, reactorID, localIDs)
 }
 
-func channelMessageReactionsByMessageIDs(
-	ctx context.Context,
-	qtx Querier,
-	channelID, reactorID int64,
-	localIDs []int64,
+func channelReactionCounts(
+	ctx context.Context, qtx Querier, channelID int64, localIDs []int64,
 ) (map[int64][]ChannelReactionCount, error) {
-	byMessage := make(map[int64][]ChannelReactionCount, len(localIDs))
 	counts, err := qtx.ChannelReactionCountsByMessageIDs(ctx, db.ChannelReactionCountsByMessageIDsParams{
 		ChannelID: channelID,
 		LocalIds:  localIDs,
@@ -274,12 +270,26 @@ func channelMessageReactionsByMessageIDs(
 	if err != nil {
 		return nil, fmt.Errorf("load channel reaction counts: %w", err)
 	}
+	byMessage := make(map[int64][]ChannelReactionCount, len(localIDs))
 	for _, row := range counts {
 		documentID, _ := CustomEmojiDocumentID(row.Reaction)
 		byMessage[row.LocalID] = append(byMessage[row.LocalID], ChannelReactionCount{
 			Reaction: row.Reaction, CustomEmojiDocumentID: documentID,
 			Count: int(row.ReactionCount),
 		})
+	}
+	return byMessage, nil
+}
+
+func channelMessageReactionsByMessageIDs(
+	ctx context.Context,
+	qtx Querier,
+	channelID, reactorID int64,
+	localIDs []int64,
+) (map[int64][]ChannelReactionCount, error) {
+	byMessage, err := channelReactionCounts(ctx, qtx, channelID, localIDs)
+	if err != nil {
+		return nil, err
 	}
 	own, err := qtx.ChannelOwnReactionsByMessageIDs(ctx, db.ChannelOwnReactionsByMessageIDsParams{
 		ChannelID: channelID,

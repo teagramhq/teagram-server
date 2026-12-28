@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -1304,15 +1303,14 @@ func TestHighFrequencyStatusOverlayCoversUserHydrationPaths(t *testing.T) {
 	}
 
 	tests := []struct {
-		name            string
-		sqliteSupported bool
-		read            func() (User, error)
+		name string
+		read func() (User, error)
 	}{
-		{name: "CreateUser", sqliteSupported: true, read: func() (User, error) {
+		{name: "CreateUser", read: func() (User, error) {
 			user, err := s.CreateUser(ctx, target.Phone)
 			return user, err
 		}},
-		{name: "UserByID", sqliteSupported: true, read: func() (User, error) {
+		{name: "UserByID", read: func() (User, error) {
 			user, ok, err := s.UserByID(ctx, target.ID)
 			if err != nil {
 				return User{}, err
@@ -1322,7 +1320,7 @@ func TestHighFrequencyStatusOverlayCoversUserHydrationPaths(t *testing.T) {
 			}
 			return user, nil
 		}},
-		{name: "UsersByID", sqliteSupported: true, read: func() (User, error) {
+		{name: "UsersByID", read: func() (User, error) {
 			users, err := s.UsersByID(ctx, []int64{target.ID})
 			if err != nil {
 				return User{}, err
@@ -1333,7 +1331,7 @@ func TestHighFrequencyStatusOverlayCoversUserHydrationPaths(t *testing.T) {
 			}
 			return user, nil
 		}},
-		{name: "UsersByIDForViewer", sqliteSupported: true, read: func() (User, error) {
+		{name: "UsersByIDForViewer", read: func() (User, error) {
 			users, err := s.UsersByIDForViewer(ctx, []int64{target.ID}, owner.ID)
 			if err != nil {
 				return User{}, err
@@ -1344,7 +1342,7 @@ func TestHighFrequencyStatusOverlayCoversUserHydrationPaths(t *testing.T) {
 			}
 			return user.User, nil
 		}},
-		{name: "UserByPhone", sqliteSupported: true, read: func() (User, error) {
+		{name: "UserByPhone", read: func() (User, error) {
 			user, ok, err := s.UserByPhone(ctx, target.Phone)
 			if err != nil {
 				return User{}, err
@@ -1354,7 +1352,7 @@ func TestHighFrequencyStatusOverlayCoversUserHydrationPaths(t *testing.T) {
 			}
 			return user, nil
 		}},
-		{name: "SearchContacts", sqliteSupported: true, read: func() (User, error) {
+		{name: "SearchContacts", read: func() (User, error) {
 			users, err := s.SearchContacts(ctx, owner.ID, "Presence", 10)
 			if err != nil {
 				return User{}, err
@@ -1372,7 +1370,7 @@ func TestHighFrequencyStatusOverlayCoversUserHydrationPaths(t *testing.T) {
 			}
 			return findUsers(users)
 		}},
-		{name: "UsernameByHandle", sqliteSupported: true, read: func() (User, error) {
+		{name: "UsernameByHandle", read: func() (User, error) {
 			resolution, ok, err := s.UsernameByHandle(ctx, "presence_target")
 			if err != nil {
 				return User{}, err
@@ -1382,7 +1380,7 @@ func TestHighFrequencyStatusOverlayCoversUserHydrationPaths(t *testing.T) {
 			}
 			return resolution.User, nil
 		}},
-		{name: "PeerSettingsForViewer", sqliteSupported: true, read: func() (User, error) {
+		{name: "PeerSettingsForViewer", read: func() (User, error) {
 			snapshot, ok, err := s.PeerSettingsForViewer(ctx, owner.ID, PeerDialogKey{PeerType: PeerTypeUser, PeerID: target.ID})
 			if err != nil {
 				return User{}, err
@@ -1455,11 +1453,7 @@ func TestHighFrequencyStatusOverlayCoversUserHydrationPaths(t *testing.T) {
 			return findChannelHistoryUser(users)
 		}},
 	}
-	sqlite := os.Getenv("TG_DIALECT") == "sqlite"
 	for _, test := range tests {
-		if sqlite && !test.sqliteSupported {
-			continue
-		}
 		t.Run(test.name, func(t *testing.T) {
 			user, err := test.read()
 			if err != nil {

@@ -9,7 +9,7 @@ import (
 
 func TestMessageMediaKindsMigrationFillsOlderMessages(t *testing.T) {
 	ctx := context.Background()
-	const migration = "20261227000001_message_media_kinds.sql"
+	const migration = "20261228000002_message_media_kinds.sql"
 	path := filepath.Join(t.TempDir(), "media-kinds-migration.db")
 	key := testKey()
 	before, err := openWithMigrations(ctx, path, key, Options{}, registrationInviteMigrationsBefore(t, migration))
@@ -70,7 +70,7 @@ func TestMessageMediaKindsMigrationFillsOlderMessages(t *testing.T) {
 	// trigger rebuilds a posting.
 	var body []byte
 	for _, fill := range []string{
-		"20261227000002_backfill_message_media_kinds.sql", "20261227000028_backfill_channel_post_date_skew.sql",
+		"20261228000003_backfill_message_media_kinds.sql", "20261228000029_backfill_channel_post_date_skew.sql",
 	} {
 		part, err := fs.ReadFile(embeddedMigrations, "migrations_sqlite/"+fill)
 		if err != nil {

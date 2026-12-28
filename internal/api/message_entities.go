@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"errors"
 	"regexp"
 	"strings"
 	"unicode"
@@ -21,7 +22,7 @@ func (h *handlers) encodeMessageEntitiesWithURLs(ctx context.Context, viewerID i
 	if err != nil {
 		return nil, err
 	}
-	return addDetectedMessageURLs(text, encoded)
+	return h.completeMessageEntities(viewerID, text, encoded)
 }
 
 func (h *handlers) encodeMessageEntitiesWithURLsUnchecked(viewerID int64, text string, entities []tg.MessageEntityClass) ([]store.PollDescriptionEntity, error) {
@@ -29,7 +30,27 @@ func (h *handlers) encodeMessageEntitiesWithURLsUnchecked(viewerID int64, text s
 	if err != nil {
 		return nil, err
 	}
-	return addDetectedMessageURLs(text, encoded)
+	return h.completeMessageEntities(viewerID, text, encoded)
+}
+
+// completeMessageEntities marks the URLs in text and refuses the formatting the
+// store would not take, such as a link without a target.
+func (h *handlers) completeMessageEntities(viewerID int64, text string, entities []store.PollDescriptionEntity) ([]store.PollDescriptionEntity, error) {
+	merged, err := addDetectedMessageURLs(text, entities)
+	if err != nil {
+		return nil, err
+	}
+	// Checked after marking: the added URLs count towards the size limit.
+	_, err = store.EncodeMessageEntities(merged)
+	switch {
+	case errors.Is(err, store.ErrPollInvalid):
+		h.log.Debug("refuse message entities", "user_id", viewerID, "err", err)
+		return nil, errInputRequestInvalid
+	case err != nil:
+		h.log.Error("encode message entities", "user_id", viewerID, "err", err)
+		return nil, errInternal
+	}
+	return merged, nil
 }
 
 func addDetectedMessageURLs(text string, entities []store.PollDescriptionEntity) ([]store.PollDescriptionEntity, error) {

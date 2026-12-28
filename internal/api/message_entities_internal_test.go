@@ -91,11 +91,16 @@ func TestPollDescriptionEntitiesRejectUntrustedConstructorsAndMentions(t *testin
 			entity:  &tg.MessageEntityFormattedDate{Offset: 0, Length: 3},
 			wantErr: errInputRequestInvalid,
 		},
+		{
+			name:    "link without a target",
+			entity:  &tg.MessageEntityTextURL{Offset: 0, Length: 3},
+			wantErr: errInputRequestInvalid,
+		},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
-			_, err := h.encodeMessageEntities(context.Background(), viewerID, "Bob", []tg.MessageEntityClass{test.entity})
+			_, err := h.encodeMessageEntitiesWithURLs(context.Background(), viewerID, "Bob", []tg.MessageEntityClass{test.entity})
 			if !errors.Is(err, test.wantErr) {
 				t.Fatalf("encode error = %v, want %v", err, test.wantErr)
 			}

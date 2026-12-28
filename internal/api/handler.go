@@ -68,6 +68,9 @@ type handlers struct {
 	// channelDifferenceAfterSnapshotHook pauses after the difference request's
 	// membership and event ceiling are read together.
 	channelDifferenceAfterSnapshotHook func()
+	// channelEditAfterCommitHook pauses a channel edit after it commits and
+	// before its reply is built.
+	channelEditAfterCommitHook func()
 	// publicChannelReadHook pauses a non-member's read after its access check
 	// and before the read's own snapshot.
 	publicChannelReadHook func()

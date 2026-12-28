@@ -87,12 +87,12 @@ func channelSummaryQuerySteps(t *testing.T, store *DB, sqlText string, values ma
 		for stmt.Step() {
 			rowCount++
 			if isChannelDialogs {
-				unreadCount = stmt.ColumnInt64(15)
-				topLocalID = stmt.ColumnInt64(25)
+				unreadCount = stmt.ColumnInt64(16)
+				topLocalID = stmt.ColumnInt64(26)
 			}
 			if isPeerChannelDialogs {
-				unreadCount = stmt.ColumnInt64(18)
-				peerTopLocalID = stmt.ColumnInt64(26)
+				unreadCount = stmt.ColumnInt64(19)
+				peerTopLocalID = stmt.ColumnInt64(27)
 			}
 			if isChannelReadState {
 				unreadCount = stmt.ColumnInt64(1)

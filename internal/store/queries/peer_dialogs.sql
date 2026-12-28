@@ -47,6 +47,7 @@ SELECT
     c.current_photo_file_id AS channel_current_photo_file_id,
     c.current_photo_uploader_id AS channel_current_photo_uploader_id,
     p.role AS member_role,
+    p.admin_change_info AS member_admin_change_info,
     p.banned_until AS member_banned_until,
     p.join_pts AS member_join_pts,
     GREATEST(COALESCE(read_state.read_max_id, 0), p.available_min_id)::bigint AS read_inbox_max_id,

@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"log/slog"
+	"time"
 
 	"github.com/gotd/td/bin"
 	"github.com/gotd/td/tg"
@@ -39,6 +40,16 @@ func GetChannelsForTest(s *store.Store, userID int64, req *tg.ChannelsGetChannel
 		return nil, err
 	}
 	return testHandlers(s).handleGetChannels(&mtproto.Request{Ctx: context.Background(), UserID: userID, Buf: &buf})
+}
+
+// GetAdminedPublicChannelsForTest invokes handleGetAdminedPublicChannels for
+// the caller.
+func GetAdminedPublicChannelsForTest(s *store.Store, userID int64) (bin.Encoder, error) {
+	var buf bin.Buffer
+	if err := (&tg.ChannelsGetAdminedPublicChannelsRequest{}).Encode(&buf); err != nil {
+		return nil, err
+	}
+	return testHandlers(s).handleGetAdminedPublicChannels(&mtproto.Request{Ctx: context.Background(), UserID: userID, Buf: &buf})
 }
 
 // JoinChannelForTest encodes req and invokes handleJoinChannel for the caller.
@@ -207,27 +218,42 @@ func GetChannelDifferenceForTestWithAfterSnapshotHook(
 	return h.handleGetChannelDifference(&mtproto.Request{Ctx: context.Background(), UserID: userID, Buf: &buf})
 }
 
+// EditMessageForTestWithAfterCommitHook pauses a channel edit after it commits
+// and before its reply is built.
+func EditMessageForTestWithAfterCommitHook(
+	ctx context.Context,
+	s *store.Store,
+	userID int64,
+	req *tg.MessagesEditMessageRequest,
+	hook func(),
+) (bin.Encoder, error) {
+	var buf bin.Buffer
+	if err := req.Encode(&buf); err != nil {
+		return nil, err
+	}
+	h := testHandlers(s)
+	h.channelEditAfterCommitHook = hook
+	return h.handleEditMessage(&mtproto.Request{Ctx: ctx, UserID: userID, Buf: &buf})
+}
+
 // BuildChannelUpdatesForTest renders the next channel update batch the live
 // push path builds for a member.
 func BuildChannelUpdatesForTest(s *store.Store, userID, channelID int64, fromPts, limit int) (bin.Encoder, error) {
 	h := testHandlers(s)
 	ctx := context.Background()
-	currentPts, err := s.ChannelState(ctx, channelID)
-	if err != nil {
-		return nil, err
-	}
 	broadcast, err := h.channelIsBroadcast(ctx, channelID)
 	if err != nil {
 		return nil, err
 	}
-	member, ok, err := s.ChannelMemberOf(ctx, channelID, userID)
+	read, err := s.ReadChannelUpdates(ctx, channelID, []int64{userID}, time.Now(),
+		func([]store.ChannelMember, int) (int, int) { return fromPts, limit + 1 })
 	if err != nil {
 		return nil, err
 	}
-	if !ok {
+	if len(read.Members) == 0 {
 		return nil, store.ErrNotMember
 	}
-	batch, err := h.buildChannelUpdates(ctx, channelID, userID, fromPts, limit, currentPts, broadcast, member.AvailableMinID)
+	batch, err := h.buildChannelUpdates(ctx, channelID, userID, read.Log, limit, read.Pts, broadcast, read.Members[0].AvailableMinID)
 	if err != nil {
 		return nil, err
 	}

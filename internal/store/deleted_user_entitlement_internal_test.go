@@ -12,7 +12,6 @@ import (
 )
 
 func TestChannelHistoryUserEntitlementRequiresLiveViewer(t *testing.T) {
-	pgtest.SkipSQLite(t, "uses the PostgreSQL-only ChannelHistoryUsersForViewer query")
 	t.Parallel()
 	ctx := context.Background()
 	s, err := Open(ctx, pgtest.DSN(t), pgtest.EncKey(), WithoutBlobStore())

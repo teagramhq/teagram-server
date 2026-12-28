@@ -1179,15 +1179,6 @@ func TestSQLiteArrayAdapterPreservesEmptyAnd64BitIntegerJSON(t *testing.T) {
 	}
 }
 
-func TestSQLiteAdapterPendingQueryReturnsTypedError(t *testing.T) {
-	adapter := newSQLiteQuerier(nil)
-	_, err := adapter.SearchResultsCalendarCount(context.Background(), db.SearchResultsCalendarCountParams{})
-	var notPorted *QueryNotPortedError
-	if !errors.As(err, &notPorted) || notPorted.Query != "SearchResultsCalendarCount" || !errors.Is(err, ErrQueryNotPorted) {
-		t.Fatalf("pending query error = %#v, want typed SQLite not-ported error", err)
-	}
-}
-
 func TestSQLiteProfileMutationWaitDoesNotBlockUploadFinalization(t *testing.T) {
 	ctx := context.Background()
 	database, err := sqlite.Open(filepath.Join(t.TempDir(), "profile-mutation-order.db"), bytes.Repeat([]byte{0x42}, 32), sqlite.Options{})

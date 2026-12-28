@@ -238,6 +238,10 @@ database, with the same retention and access boundaries described in the
 
 ### Media kinds for global search
 
+The SQLite forms of `20261227000001` to `20261227000035` are numbered
+`20261228000002` to `20261228000036`: the SQLite migrator refuses a version
+below one a database already applied, and `20261228000001` was there first.
+
 `20261227000001` adds `media_kinds` to `messages` and `channel_messages` with
 triggers that set it from the file, so writes by the previous binary get it too.
 `20261227000002` fills existing rows in primary-key batches of 500 that each

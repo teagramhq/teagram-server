@@ -810,6 +810,15 @@ type sqliteOnlyQueryArgument struct {
 }
 
 var sqliteOnlyQueryArgs = map[string][]sqliteOnlyQueryArgument{
+	"ChannelHistoryUsersForViewer": {
+		{name: "test_transaction_at_unix_micros", field: "TestTransactionAtUnixMicros", transactionClock: true},
+	},
+	"CloudDraftsForPeers": {
+		{name: "test_transaction_at_unix_micros", field: "TestTransactionAtUnixMicros", transactionClock: true},
+	},
+	"DialogUnreadMarksForPeers": {
+		{name: "test_transaction_at_unix_micros", field: "TestTransactionAtUnixMicros", transactionClock: true},
+	},
 	"InsertSavedGIF": {
 		{name: "test_statement_at_unix_micros", field: "TestStatementAtUnixMicros"},
 		{name: "test_transaction_at_unix_micros", field: "TestTransactionAtUnixMicros", transactionClock: true},

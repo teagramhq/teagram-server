@@ -1,7 +1,9 @@
 package store
 
 import (
+	"bytes"
 	"encoding/json"
+	"strings"
 	"unicode/utf8"
 )
 
@@ -130,8 +132,17 @@ func decodePollDescriptionEntities(encoded []byte) []PollDescriptionEntity {
 }
 
 func decodeEntities(encoded []byte, validate func(PollDescriptionEntity) bool) []PollDescriptionEntity {
-	if len(encoded) == 0 || len(encoded) > maxPollDescriptionEntityBytes {
+	if len(encoded) == 0 {
 		return nil
+	}
+	// The limit is on the compact form the encoder writes. PostgreSQL returns
+	// JSONB with spaces added.
+	if len(encoded) > maxPollDescriptionEntityBytes {
+		var compact bytes.Buffer
+		if err := json.Compact(&compact, encoded); err != nil || compact.Len() > maxPollDescriptionEntityBytes {
+			return nil
+		}
+		encoded = compact.Bytes()
 	}
 	var stored storedPollDescriptionEntities
 	if err := json.Unmarshal(encoded, &stored); err != nil || stored.Version != pollDescriptionEntityVersion || len(stored.Entities) > MaxPollDescriptionEntities {
@@ -158,7 +169,8 @@ func validStoredEntity(entity PollDescriptionEntity, maxOffset, maxTextBytes int
 	if entity.Offset < 0 || entity.Length <= 0 || entity.Offset > maxOffset || entity.Length > maxOffset-entity.Offset {
 		return false
 	}
-	if len(entity.Text) > maxTextBytes || !utf8.ValidString(entity.Text) {
+	// PostgreSQL's JSONB holds no NUL.
+	if len(entity.Text) > maxTextBytes || !utf8.ValidString(entity.Text) || strings.ContainsRune(entity.Text, 0) {
 		return false
 	}
 	switch entity.Type {

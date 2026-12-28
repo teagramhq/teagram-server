@@ -1,6 +1,6 @@
 -- name: SearchMemberChannels :many
 SELECT c.id, c.title, c.about, c.creator_id, c.megagroup, c.version, c.date,
-       c.pinned_message_id, c.signatures, un.handle, p.role
+       c.pinned_message_id, c.signatures, un.handle, p.role, p.admin_change_info
 FROM channels c
 JOIN channel_participants p ON p.channel_id = c.id AND p.user_id = sqlc.arg(viewer_id)
 JOIN users u ON u.id = p.user_id AND u.deleted_at IS NULL
