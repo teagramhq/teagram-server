@@ -270,6 +270,62 @@ func TestReadPathQueryCostFollowsOwnRows(t *testing.T) {
 	}
 }
 
+// A page of authors is matched against the viewer's groups, so the other groups
+// those authors join must not show in the cost.
+func TestChannelHistoryUsersCostIgnoresAuthorGroups(t *testing.T) {
+	const authors = 100
+	measure := func(t *testing.T, groups int) int {
+		t.Helper()
+		store, err := Open(filepath.Join(t.TempDir(), "author-groups.db"), make([]byte, 32), Options{})
+		if err != nil {
+			t.Fatalf("open SQLite store: %v", err)
+		}
+		t.Cleanup(func() {
+			if err := store.Close(); err != nil {
+				t.Errorf("close SQLite store: %v", err)
+			}
+		})
+		authorSeq := fmt.Sprintf(`WITH RECURSIVE a(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM a WHERE n < %d) `, authors)
+		pairs := fmt.Sprintf(`WITH RECURSIVE a(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM a WHERE n < %d),
+			g(n) AS (SELECT 1001 UNION ALL SELECT n + 1 FROM g WHERE n < %d) `, authors, 1000+groups)
+		groupSeq := fmt.Sprintf(`WITH RECURSIVE g(n) AS (SELECT 1001 UNION ALL SELECT n + 1 FROM g WHERE n < %d) `, 1000+groups)
+		for _, statement := range []string{
+			`INSERT INTO users (id, kind) VALUES (1, 'bot')`,
+			authorSeq + `INSERT INTO users (id, kind) SELECT 1000 + n, 'bot' FROM a`,
+			`INSERT INTO chats (id, title, creator_id) VALUES (1, 'shared', 1)`,
+			`INSERT INTO channels (id, title, creator_id, megagroup) VALUES (1, 'shared', 1, 1)`,
+			groupSeq + `INSERT INTO chats (id, title, creator_id) SELECT n, 'unrelated', 1 FROM g`,
+			groupSeq + `INSERT INTO channels (id, title, creator_id, megagroup) SELECT n, 'unrelated', 1, 1 FROM g`,
+			`INSERT INTO channel_state (channel_id) VALUES (1)`,
+			groupSeq + `INSERT INTO channel_state (channel_id) SELECT n FROM g`,
+			`INSERT INTO chat_participants (chat_id, user_id, inviter_id) VALUES (1, 1, 1)`,
+			`INSERT INTO channel_participants (channel_id, user_id) VALUES (1, 1)`,
+			// Half of the authors share a group with the viewer.
+			authorSeq + `INSERT INTO chat_participants (chat_id, user_id, inviter_id) SELECT 1, 1000 + n, 1 FROM a WHERE n <= 25`,
+			authorSeq + `INSERT INTO channel_participants (channel_id, user_id) SELECT 1, 1000 + n FROM a WHERE n BETWEEN 26 AND 50`,
+			pairs + `INSERT INTO chat_participants (chat_id, user_id, inviter_id) SELECT g.n, 1000 + a.n, 1 FROM a, g`,
+			pairs + `INSERT INTO channel_participants (channel_id, user_id) SELECT g.n, 1000 + a.n FROM a, g`,
+		} {
+			if _, err := store.ExecContext(t.Context(), statement); err != nil {
+				t.Fatalf("seed author groups fixture %q: %v", statement, err)
+			}
+		}
+		rows, steps := pairingSteps(t, store, channelHistoryUsersSQL, map[string]any{
+			"viewer_id": int64(1), "ids": pairingArray(1001, authors),
+			"test_transaction_at_unix_micros": int64(math.MaxInt64),
+		})
+		if rows != authors {
+			t.Fatalf("rows = %d, want %d", rows, authors)
+		}
+		return steps
+	}
+	small := measure(t, 25)
+	grown := measure(t, 400)
+	if grown > small+small/4+10 {
+		t.Errorf("VM steps grew from %d to %d for sixteen times the authors' unrelated groups", small, grown)
+	}
+}
+
 // Messages of one batch share a date. Walking them by date must not reread the
 // ones already passed.
 func TestCalendarCursorCostWithSharedDates(t *testing.T) {

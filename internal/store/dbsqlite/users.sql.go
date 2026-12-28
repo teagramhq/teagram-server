@@ -39,6 +39,69 @@ WITH clock AS MATERIALIZED (
     FROM json_each(?2)
 ), requested AS MATERIALIZED (
     SELECT DISTINCT id FROM candidate_ids
+), viewer_chats AS MATERIALIZED (
+    SELECT chat_id FROM chat_participants WHERE user_id = ?1
+), viewer_channels AS MATERIALIZED (
+    SELECT channel_id
+    FROM channel_participants
+    WHERE user_id = ?1
+      AND (banned_until IS NULL OR banned_until <= (SELECT transaction_at FROM clock))
+      AND EXISTS (
+          SELECT 1 FROM users AS live_viewer
+          WHERE live_viewer.id = ?1 AND live_viewer.deleted_at IS NULL
+      )
+), chat_sides AS MATERIALIZED (
+    
+    
+    
+    SELECT id, EXISTS (
+        SELECT 1 FROM chat_participants AS own
+        WHERE own.user_id = requested.id
+        LIMIT 1 OFFSET (SELECT COUNT(*) FROM viewer_chats)
+    ) AS by_viewer
+    FROM requested
+), channel_sides AS MATERIALIZED (
+    SELECT id, EXISTS (
+        SELECT 1 FROM channel_participants AS own
+        WHERE own.user_id = requested.id
+        LIMIT 1 OFFSET (SELECT COUNT(*) FROM viewer_channels)
+    ) AS by_viewer
+    FROM requested
+), chat_peers AS (
+    SELECT author.id
+    FROM chat_sides AS author
+    WHERE author.by_viewer
+      AND EXISTS (
+          SELECT 1
+          FROM viewer_chats AS viewer
+          CROSS JOIN chat_participants AS peer
+            ON peer.chat_id = viewer.chat_id AND peer.user_id = author.id
+      )
+    UNION ALL
+    
+    SELECT author.id
+    FROM chat_sides AS author
+    CROSS JOIN chat_participants AS peer ON peer.user_id = author.id
+    WHERE NOT author.by_viewer
+      AND +peer.chat_id IN (SELECT chat_id FROM viewer_chats)
+), channel_peers AS (
+    SELECT author.id
+    FROM channel_sides AS author
+    WHERE author.by_viewer
+      AND EXISTS (
+          SELECT 1
+          FROM viewer_channels AS viewer
+          CROSS JOIN channel_participants AS member
+            ON member.channel_id = viewer.channel_id AND member.user_id = author.id
+          WHERE member.banned_until IS NULL OR member.banned_until <= (SELECT transaction_at FROM clock)
+      )
+    UNION ALL
+    SELECT author.id
+    FROM channel_sides AS author
+    CROSS JOIN channel_participants AS member ON member.user_id = author.id
+    WHERE NOT author.by_viewer
+      AND +member.channel_id IN (SELECT channel_id FROM viewer_channels)
+      AND (member.banned_until IS NULL OR member.banned_until <= (SELECT transaction_at FROM clock))
 ), entitled_ids AS MATERIALIZED (
     SELECT id
     FROM requested
@@ -58,31 +121,9 @@ WITH clock AS MATERIALIZED (
      AND dialog.peer_type = 1
      AND dialog.peer_id = ?1
     UNION
-    
-    
-    
-    
-    SELECT peer.user_id
-    FROM requested
-    CROSS JOIN chat_participants AS peer ON peer.user_id = requested.id
-    WHERE +peer.chat_id IN (
-        SELECT viewer.chat_id FROM chat_participants AS viewer
-        WHERE viewer.user_id = ?1
-    )
+    SELECT id FROM chat_peers
     UNION
-    SELECT member.user_id
-    FROM requested
-    CROSS JOIN channel_participants AS member ON member.user_id = requested.id
-    WHERE +member.channel_id IN (
-        SELECT viewer.channel_id FROM channel_participants AS viewer
-        WHERE viewer.user_id = ?1
-          AND (viewer.banned_until IS NULL OR viewer.banned_until <= (SELECT transaction_at FROM clock))
-    )
-      AND (member.banned_until IS NULL OR member.banned_until <= (SELECT transaction_at FROM clock))
-      AND EXISTS (
-          SELECT 1 FROM users AS live_viewer
-          WHERE live_viewer.id = ?1 AND live_viewer.deleted_at IS NULL
-      )
+    SELECT id FROM channel_peers
 )
 SELECT u.id,
        u.phone,

@@ -467,6 +467,18 @@ func TestSQLiteChannelHistoryUsersForViewerMatchesPostgres(t *testing.T) {
 		readPathExec(ctx, t, s, `UPDATE user_privacy_rules SET base_rule = 'nobody' WHERE owner_id = $1`, viewer)
 		load("viewer shows nobody", reversed)
 
+		// Everyone but the viewer joins two more chats and channels, so authors in
+		// more groups than the viewer are matched from the viewer's groups.
+		for _, id := range []int64{920001, 920002} {
+			readPathExec(ctx, t, s, `INSERT INTO chats (id, title, creator_id) VALUES ($1, 'unrelated', $2)`, id, stranger)
+			for _, member := range users[1:] {
+				readPathExec(ctx, t, s, `INSERT INTO chat_participants (chat_id, user_id, inviter_id) VALUES ($1, $2, $3)`,
+					id, member, stranger)
+			}
+			insertReadPathChannel(ctx, t, s, id, stranger, true, users[1:]...)
+		}
+		load("busy authors", reversed)
+
 		banReadPathMember(ctx, t, s, channelID, viewer, readPathFarFuture)
 		load("banned viewer", reversed)
 		return out
@@ -484,6 +496,9 @@ func TestSQLiteChannelHistoryUsersForViewerMatchesPostgres(t *testing.T) {
 	}
 	if live, banned := len(entitled(got["request order"])), len(entitled(got["banned viewer"])); live <= banned || banned == 0 {
 		t.Errorf("entitled rows = %d live, %d banned: the fixture does not tell them apart", live, banned)
+	}
+	if want, busy := entitled(got["viewer shows nobody"]), entitled(got["busy authors"]); !slices.Equal(busy, want) {
+		t.Errorf("entitled with busy authors = %v, want %v: unrelated groups entitle nobody", busy, want)
 	}
 }
 
