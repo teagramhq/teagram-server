@@ -262,6 +262,10 @@ how far behind an earlier post any post of a channel is dated, and
 `20261227000028` fills it for existing posts, one channel per committed
 transaction. It reads each channel's posts once.
 
+`20261227000029` to `20261227000035` add, concurrently, one more partial index
+per filter on channel posts, keyed by post id. A member whose history starts
+late is read from these, so no hidden post is read.
+
 Browser acceptance binding evidence is an additive, unenrolled expansion.
 Its versioned read API, owner-only enrollment transaction, retention and rollback
 contract are documented in [browser-acceptance-binding-evidence.md](browser-acceptance-binding-evidence.md).

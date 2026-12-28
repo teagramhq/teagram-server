@@ -791,29 +791,36 @@ const schemaCheckQuery = `
 	        AND (SELECT count(*) = 2 FROM pg_catalog.pg_attribute
 	              WHERE attrelid IN (to_regclass('public.messages'), to_regclass('public.channel_messages'))
 	                AND attname = 'media_kinds' AND attnum > 0 AND NOT attisdropped)),
-	       (SELECT count(*) = 23 FROM pg_catalog.pg_index
+	       (SELECT count(*) = 30 FROM pg_catalog.pg_index
 	              WHERE indisvalid AND indexrelid = ANY (ARRAY[
 	                  to_regclass('public.messages_private_document_idx'),
 	                  to_regclass('public.messages_group_document_idx'),
 	                  to_regclass('public.channel_messages_document_idx'),
+	                  to_regclass('public.channel_messages_document_local_idx'),
 	                  to_regclass('public.messages_private_photo_idx'),
 	                  to_regclass('public.messages_group_photo_idx'),
 	                  to_regclass('public.channel_messages_photo_idx'),
+	                  to_regclass('public.channel_messages_photo_local_idx'),
 	                  to_regclass('public.messages_private_video_idx'),
 	                  to_regclass('public.messages_group_video_idx'),
 	                  to_regclass('public.channel_messages_video_idx'),
+	                  to_regclass('public.channel_messages_video_local_idx'),
 	                  to_regclass('public.messages_private_gif_idx'),
 	                  to_regclass('public.messages_group_gif_idx'),
 	                  to_regclass('public.channel_messages_gif_idx'),
+	                  to_regclass('public.channel_messages_gif_local_idx'),
 	                  to_regclass('public.messages_private_voice_idx'),
 	                  to_regclass('public.messages_group_voice_idx'),
 	                  to_regclass('public.channel_messages_voice_idx'),
+	                  to_regclass('public.channel_messages_voice_local_idx'),
 	                  to_regclass('public.messages_private_music_idx'),
 	                  to_regclass('public.messages_group_music_idx'),
 	                  to_regclass('public.channel_messages_music_idx'),
+	                  to_regclass('public.channel_messages_music_local_idx'),
 	                  to_regclass('public.messages_private_link_idx'),
 	                  to_regclass('public.messages_group_link_idx'),
 	                  to_regclass('public.channel_messages_link_idx'),
+	                  to_regclass('public.channel_messages_link_local_idx'),
 	                  to_regclass('public.messages_media_text_idx'),
 	                  to_regclass('public.channel_messages_media_text_idx')
 	              ]::regclass[]))`

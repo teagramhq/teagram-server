@@ -13,21 +13,69 @@
 -- expiry, and they have neither a file nor a text to find.
 --
 -- tie_hi is an index bound, not only a tie break: without a cursor the caller
--- passes a date past every row. A channel range of a member whose history starts
--- late also stops at the date of the post after their floor, less the channel's
--- channel_post_date_skews, so hidden history is not walked. A post's date is when its
--- transaction began and its id comes later, so dates run slightly out of id
--- order; the skew is the furthest a post has ever been dated behind an earlier
--- one, so no post above the floor is older than that bound, and only hidden
--- posts dated within it are walked. The post after the floor is read by its id;
--- were there no post with that id but later ones, the bound is dropped.
+-- passes a date past every row.
+--
+-- A member whose history starts late has hidden posts below their floor, and a
+-- date range cannot leave them out: a post's date is when its transaction began
+-- and its id comes later, so dates run slightly out of id order. Those channels
+-- are read by id above the floor, from partial indexes keyed by id, so no hidden
+-- post is read however the dates fall. Those indexes hold local_id + 0, so that
+-- the range can come from them only, never from the primary key with the kind
+-- filtered afterwards. channel_post_date_skews keeps the
+-- furthest a post has ever been dated behind an earlier one. So the newest
+-- matching ids are taken first; no id can outrank them once it is older than the
+-- oldest date among them by more than that skew; and the ids above that bound
+-- are ordered by date. The channel's date index turns each date into an id bound
+-- with one row, also above the expired posts and, behind a cursor, below the
+-- posts already served.
 
 -- name: SearchGlobalDocuments :many
-WITH lifetimes (ttl_period, live_after) AS (
-    VALUES (0, '-infinity'::timestamptz),
-           (86400, statement_timestamp() - make_interval(secs => 86400)),
-           (604800, statement_timestamp() - make_interval(secs => 604800)),
-           (2592000, statement_timestamp() - make_interval(secs => 2592000))
+WITH lifetimes AS (
+    SELECT 0 AS ttl_period, '-infinity'::timestamptz AS live_after
+    UNION ALL SELECT 86400, statement_timestamp() - make_interval(secs => 86400)
+    UNION ALL SELECT 604800, statement_timestamp() - make_interval(secs => 604800)
+    UNION ALL SELECT 2592000, statement_timestamp() - make_interval(secs => 2592000)
+), floored_spans AS (
+    -- Per channel joined late and lifetime: the ids that can hold a hit.
+    SELECT member.channel_id AS channel_id,
+           lifetime.ttl_period AS ttl_period,
+           lifetime.live_after AS live_after,
+           coalesce(dated.skew, 0) * interval '1 microsecond' AS skew,
+           -- Above the member's floor, and above every post already expired.
+           greatest(
+               member.available_min_id,
+               coalesce((
+                   SELECT expired.local_id
+                   FROM channel_messages AS expired
+                   WHERE expired.channel_id = member.channel_id
+                     AND expired.deleted = false
+                     AND expired.ttl_period = lifetime.ttl_period
+                     AND lifetime.ttl_period <> 0
+                     AND expired.date < lifetime.live_after - coalesce(dated.skew, 0) * interval '1 microsecond'
+                   ORDER BY expired.date DESC, expired.local_id DESC
+                   LIMIT 1
+               ), 0)
+           ) AS floor_id,
+           -- Every id above a post this far past the cursor is past it too.
+           coalesce((
+               SELECT newer.local_id
+               FROM channel_messages AS newer
+               WHERE newer.channel_id = member.channel_id
+                 AND newer.deleted = false
+                 AND newer.ttl_period = lifetime.ttl_period
+                 AND sqlc.arg(has_cursor)::bool
+                 AND newer.date > sqlc.arg(tie_hi)::timestamptz + coalesce(dated.skew, 0) * interval '1 microsecond'
+               ORDER BY newer.date, newer.local_id
+               LIMIT 1
+           ), 9223372036854775807) AS ceiling_id
+    FROM channel_participants AS member
+    JOIN users AS viewer ON viewer.id = member.user_id AND viewer.deleted_at IS NULL
+    JOIN channels AS channel ON channel.id = member.channel_id AND channel.deleted_at IS NULL
+    LEFT JOIN channel_post_date_skews AS dated ON dated.channel_id = member.channel_id
+    CROSS JOIN lifetimes AS lifetime
+    WHERE member.user_id = sqlc.arg(owner_id)::bigint
+      AND member.available_min_id > 0
+      AND (member.banned_until IS NULL OR member.banned_until <= now())
 ), private_hits AS (
     SELECT hit.date AS date,
            1::smallint AS peer_type,
@@ -93,28 +141,6 @@ WITH lifetimes (ttl_period, live_after) AS (
     FROM channel_participants AS member
     JOIN users AS viewer ON viewer.id = member.user_id AND viewer.deleted_at IS NULL
     JOIN channels AS channel ON channel.id = member.channel_id AND channel.deleted_at IS NULL
-    CROSS JOIN LATERAL (
-        SELECT CASE
-            WHEN member.available_min_id = 0 THEN '-infinity'::timestamptz
-            ELSE (
-                SELECT coalesce(
-                    (
-                        SELECT above.date - coalesce(dated.skew, 0) * interval '1 microsecond'
-                        FROM channel_messages AS above
-                        LEFT JOIN channel_post_date_skews AS dated ON dated.channel_id = above.channel_id
-                        WHERE above.channel_id = state.channel_id
-                          AND above.local_id = member.available_min_id + 1
-                    ),
-                    CASE
-                        WHEN state.next_local_id > member.available_min_id + 1 THEN '-infinity'::timestamptz
-                        ELSE 'infinity'::timestamptz
-                    END
-                )
-                FROM channel_state AS state
-                WHERE state.channel_id = member.channel_id
-            )
-        END AS since
-    ) AS visible
     CROSS JOIN lifetimes AS lifetime
     CROSS JOIN LATERAL (
         SELECT cm.date, cm.local_id
@@ -124,8 +150,7 @@ WITH lifetimes (ttl_period, live_after) AS (
           AND cm.action_type = 0
           AND (cm.media_kinds & 2) <> 0
           AND cm.ttl_period = lifetime.ttl_period
-          AND cm.local_id > member.available_min_id
-          AND cm.date >= greatest(lifetime.live_after, visible.since)
+          AND cm.date >= lifetime.live_after
           AND (cm.expires_at IS NULL OR cm.expires_at > statement_timestamp())
           AND cm.date <= sqlc.arg(tie_hi)::timestamptz
           AND (sqlc.arg(has_cursor)::bool = false
@@ -137,8 +162,84 @@ WITH lifetimes (ttl_period, live_after) AS (
         LIMIT sqlc.arg(lim)::int
     ) AS hit
     WHERE member.user_id = sqlc.arg(owner_id)::bigint
+      AND member.available_min_id = 0
       AND (member.banned_until IS NULL OR member.banned_until <= now())
     ORDER BY hit.date DESC, member.channel_id DESC, hit.local_id DESC
+    LIMIT sqlc.arg(lim)::int
+), floored_edges AS (
+    -- The newest matching ids, then down to where no older id can outrank them.
+    SELECT span.channel_id,
+           span.ttl_period,
+           span.live_after,
+           span.ceiling_id,
+           CASE
+               WHEN page.full_since IS NULL THEN span.floor_id
+               ELSE greatest(span.floor_id, coalesce((
+                   SELECT older.local_id
+                   FROM channel_messages AS older
+                   WHERE older.channel_id = span.channel_id
+                     AND older.deleted = false
+                     AND older.ttl_period = span.ttl_period
+                     AND older.date < page.full_since - span.skew
+                   ORDER BY older.date DESC, older.local_id DESC
+                   LIMIT 1
+               ), 0))
+           END AS floor_id
+    FROM floored_spans AS span
+    CROSS JOIN LATERAL (
+        SELECT CASE WHEN count(*) = sqlc.arg(lim)::int THEN min(newest.date) END AS full_since
+        FROM (
+            SELECT cm.date
+            FROM channel_messages AS cm
+            WHERE cm.channel_id = span.channel_id
+              AND cm.deleted = false
+              AND cm.action_type = 0
+              AND (cm.media_kinds & 2) <> 0
+              AND cm.ttl_period = span.ttl_period
+              AND (cm.expires_at IS NULL OR cm.expires_at > statement_timestamp())
+              -- Not indexable: the ids carry these ranges, never a date index.
+              AND cm.date + interval '0' >= span.live_after
+              AND cm.date + interval '0' <= sqlc.arg(tie_hi)::timestamptz
+              AND (sqlc.arg(has_cursor)::bool = false
+                   OR cm.date + interval '0' < sqlc.arg(tie_lo)::timestamptz
+                   OR (3::smallint, cm.channel_id, cm.local_id)
+                       < (sqlc.arg(offset_peer_type)::smallint, sqlc.arg(offset_peer_id)::bigint,
+                          sqlc.arg(offset_id)::bigint))
+              AND cm.local_id + 0 > span.floor_id
+              AND cm.local_id + 0 <= span.ceiling_id
+            ORDER BY cm.local_id + 0 DESC
+            LIMIT sqlc.arg(lim)::int
+        ) AS newest
+    ) AS page
+), floored_hits AS (
+    SELECT hit.date AS date,
+           3::smallint AS peer_type,
+           edge.channel_id AS peer_id,
+           hit.local_id AS msg_id
+    FROM floored_edges AS edge
+    CROSS JOIN LATERAL (
+        SELECT cm.date, cm.local_id
+        FROM channel_messages AS cm
+        WHERE cm.channel_id = edge.channel_id
+          AND cm.deleted = false
+          AND cm.action_type = 0
+          AND (cm.media_kinds & 2) <> 0
+          AND cm.ttl_period = edge.ttl_period
+          AND (cm.expires_at IS NULL OR cm.expires_at > statement_timestamp())
+          -- Not indexable: the ids carry these ranges, never a date index.
+          AND cm.date + interval '0' >= edge.live_after
+          AND cm.date + interval '0' <= sqlc.arg(tie_hi)::timestamptz
+          AND (sqlc.arg(has_cursor)::bool = false
+               OR cm.date + interval '0' < sqlc.arg(tie_lo)::timestamptz
+               OR (3::smallint, cm.channel_id, cm.local_id)
+                   < (sqlc.arg(offset_peer_type)::smallint, sqlc.arg(offset_peer_id)::bigint,
+                      sqlc.arg(offset_id)::bigint))
+          AND cm.local_id + 0 > edge.floor_id
+          AND cm.local_id + 0 <= edge.ceiling_id
+        ORDER BY cm.date + interval '0' DESC, cm.local_id DESC
+        LIMIT sqlc.arg(lim)::int
+    ) AS hit
+    ORDER BY hit.date DESC, edge.channel_id DESC, hit.local_id DESC
     LIMIT sqlc.arg(lim)::int
 )
 SELECT date, peer_type, peer_id, msg_id
@@ -148,16 +249,59 @@ FROM (
     SELECT * FROM group_hits
     UNION ALL
     SELECT * FROM post_hits
+    UNION ALL
+    SELECT * FROM floored_hits
 ) AS hits
 ORDER BY date DESC, peer_type DESC, peer_id DESC, msg_id DESC
 LIMIT sqlc.arg(lim)::int;
 
 -- name: SearchGlobalPhotoVideos :many
-WITH lifetimes (ttl_period, live_after) AS (
-    VALUES (0, '-infinity'::timestamptz),
-           (86400, statement_timestamp() - make_interval(secs => 86400)),
-           (604800, statement_timestamp() - make_interval(secs => 604800)),
-           (2592000, statement_timestamp() - make_interval(secs => 2592000))
+WITH lifetimes AS (
+    SELECT 0 AS ttl_period, '-infinity'::timestamptz AS live_after
+    UNION ALL SELECT 86400, statement_timestamp() - make_interval(secs => 86400)
+    UNION ALL SELECT 604800, statement_timestamp() - make_interval(secs => 604800)
+    UNION ALL SELECT 2592000, statement_timestamp() - make_interval(secs => 2592000)
+), floored_spans AS (
+    -- Per channel joined late and lifetime: the ids that can hold a hit.
+    SELECT member.channel_id AS channel_id,
+           lifetime.ttl_period AS ttl_period,
+           lifetime.live_after AS live_after,
+           coalesce(dated.skew, 0) * interval '1 microsecond' AS skew,
+           -- Above the member's floor, and above every post already expired.
+           greatest(
+               member.available_min_id,
+               coalesce((
+                   SELECT expired.local_id
+                   FROM channel_messages AS expired
+                   WHERE expired.channel_id = member.channel_id
+                     AND expired.deleted = false
+                     AND expired.ttl_period = lifetime.ttl_period
+                     AND lifetime.ttl_period <> 0
+                     AND expired.date < lifetime.live_after - coalesce(dated.skew, 0) * interval '1 microsecond'
+                   ORDER BY expired.date DESC, expired.local_id DESC
+                   LIMIT 1
+               ), 0)
+           ) AS floor_id,
+           -- Every id above a post this far past the cursor is past it too.
+           coalesce((
+               SELECT newer.local_id
+               FROM channel_messages AS newer
+               WHERE newer.channel_id = member.channel_id
+                 AND newer.deleted = false
+                 AND newer.ttl_period = lifetime.ttl_period
+                 AND sqlc.arg(has_cursor)::bool
+                 AND newer.date > sqlc.arg(tie_hi)::timestamptz + coalesce(dated.skew, 0) * interval '1 microsecond'
+               ORDER BY newer.date, newer.local_id
+               LIMIT 1
+           ), 9223372036854775807) AS ceiling_id
+    FROM channel_participants AS member
+    JOIN users AS viewer ON viewer.id = member.user_id AND viewer.deleted_at IS NULL
+    JOIN channels AS channel ON channel.id = member.channel_id AND channel.deleted_at IS NULL
+    LEFT JOIN channel_post_date_skews AS dated ON dated.channel_id = member.channel_id
+    CROSS JOIN lifetimes AS lifetime
+    WHERE member.user_id = sqlc.arg(owner_id)::bigint
+      AND member.available_min_id > 0
+      AND (member.banned_until IS NULL OR member.banned_until <= now())
 ), photo_private_hits AS (
     SELECT hit.date AS date,
            1::smallint AS peer_type,
@@ -225,28 +369,6 @@ WITH lifetimes (ttl_period, live_after) AS (
     FROM channel_participants AS member
     JOIN users AS viewer ON viewer.id = member.user_id AND viewer.deleted_at IS NULL
     JOIN channels AS channel ON channel.id = member.channel_id AND channel.deleted_at IS NULL
-    CROSS JOIN LATERAL (
-        SELECT CASE
-            WHEN member.available_min_id = 0 THEN '-infinity'::timestamptz
-            ELSE (
-                SELECT coalesce(
-                    (
-                        SELECT above.date - coalesce(dated.skew, 0) * interval '1 microsecond'
-                        FROM channel_messages AS above
-                        LEFT JOIN channel_post_date_skews AS dated ON dated.channel_id = above.channel_id
-                        WHERE above.channel_id = state.channel_id
-                          AND above.local_id = member.available_min_id + 1
-                    ),
-                    CASE
-                        WHEN state.next_local_id > member.available_min_id + 1 THEN '-infinity'::timestamptz
-                        ELSE 'infinity'::timestamptz
-                    END
-                )
-                FROM channel_state AS state
-                WHERE state.channel_id = member.channel_id
-            )
-        END AS since
-    ) AS visible
     CROSS JOIN lifetimes AS lifetime
     CROSS JOIN LATERAL (
         SELECT cm.date, cm.local_id
@@ -256,8 +378,7 @@ WITH lifetimes (ttl_period, live_after) AS (
           AND cm.action_type = 0
           AND (cm.media_kinds & 1) <> 0
           AND cm.ttl_period = lifetime.ttl_period
-          AND cm.local_id > member.available_min_id
-          AND cm.date >= greatest(lifetime.live_after, visible.since)
+          AND cm.date >= lifetime.live_after
           AND sqlc.arg(want_photo)::bool
           AND (cm.expires_at IS NULL OR cm.expires_at > statement_timestamp())
           AND cm.date <= sqlc.arg(tie_hi)::timestamptz
@@ -270,8 +391,86 @@ WITH lifetimes (ttl_period, live_after) AS (
         LIMIT sqlc.arg(lim)::int
     ) AS hit
     WHERE member.user_id = sqlc.arg(owner_id)::bigint
+      AND member.available_min_id = 0
       AND (member.banned_until IS NULL OR member.banned_until <= now())
     ORDER BY hit.date DESC, member.channel_id DESC, hit.local_id DESC
+    LIMIT sqlc.arg(lim)::int
+), photo_floored_edges AS (
+    -- The newest matching ids, then down to where no older id can outrank them.
+    SELECT span.channel_id,
+           span.ttl_period,
+           span.live_after,
+           span.ceiling_id,
+           CASE
+               WHEN page.full_since IS NULL THEN span.floor_id
+               ELSE greatest(span.floor_id, coalesce((
+                   SELECT older.local_id
+                   FROM channel_messages AS older
+                   WHERE older.channel_id = span.channel_id
+                     AND older.deleted = false
+                     AND older.ttl_period = span.ttl_period
+                     AND older.date < page.full_since - span.skew
+                   ORDER BY older.date DESC, older.local_id DESC
+                   LIMIT 1
+               ), 0))
+           END AS floor_id
+    FROM floored_spans AS span
+    CROSS JOIN LATERAL (
+        SELECT CASE WHEN count(*) = sqlc.arg(lim)::int THEN min(newest.date) END AS full_since
+        FROM (
+            SELECT cm.date
+            FROM channel_messages AS cm
+            WHERE cm.channel_id = span.channel_id
+              AND cm.deleted = false
+              AND cm.action_type = 0
+              AND (cm.media_kinds & 1) <> 0
+              AND cm.ttl_period = span.ttl_period
+              AND sqlc.arg(want_photo)::bool
+              AND (cm.expires_at IS NULL OR cm.expires_at > statement_timestamp())
+              -- Not indexable: the ids carry these ranges, never a date index.
+              AND cm.date + interval '0' >= span.live_after
+              AND cm.date + interval '0' <= sqlc.arg(tie_hi)::timestamptz
+              AND (sqlc.arg(has_cursor)::bool = false
+                   OR cm.date + interval '0' < sqlc.arg(tie_lo)::timestamptz
+                   OR (3::smallint, cm.channel_id, cm.local_id)
+                       < (sqlc.arg(offset_peer_type)::smallint, sqlc.arg(offset_peer_id)::bigint,
+                          sqlc.arg(offset_id)::bigint))
+              AND cm.local_id + 0 > span.floor_id
+              AND cm.local_id + 0 <= span.ceiling_id
+            ORDER BY cm.local_id + 0 DESC
+            LIMIT sqlc.arg(lim)::int
+        ) AS newest
+    ) AS page
+), photo_floored_hits AS (
+    SELECT hit.date AS date,
+           3::smallint AS peer_type,
+           edge.channel_id AS peer_id,
+           hit.local_id AS msg_id
+    FROM photo_floored_edges AS edge
+    CROSS JOIN LATERAL (
+        SELECT cm.date, cm.local_id
+        FROM channel_messages AS cm
+        WHERE cm.channel_id = edge.channel_id
+          AND cm.deleted = false
+          AND cm.action_type = 0
+          AND (cm.media_kinds & 1) <> 0
+          AND cm.ttl_period = edge.ttl_period
+          AND sqlc.arg(want_photo)::bool
+          AND (cm.expires_at IS NULL OR cm.expires_at > statement_timestamp())
+          -- Not indexable: the ids carry these ranges, never a date index.
+          AND cm.date + interval '0' >= edge.live_after
+          AND cm.date + interval '0' <= sqlc.arg(tie_hi)::timestamptz
+          AND (sqlc.arg(has_cursor)::bool = false
+               OR cm.date + interval '0' < sqlc.arg(tie_lo)::timestamptz
+               OR (3::smallint, cm.channel_id, cm.local_id)
+                   < (sqlc.arg(offset_peer_type)::smallint, sqlc.arg(offset_peer_id)::bigint,
+                      sqlc.arg(offset_id)::bigint))
+          AND cm.local_id + 0 > edge.floor_id
+          AND cm.local_id + 0 <= edge.ceiling_id
+        ORDER BY cm.date + interval '0' DESC, cm.local_id DESC
+        LIMIT sqlc.arg(lim)::int
+    ) AS hit
+    ORDER BY hit.date DESC, edge.channel_id DESC, hit.local_id DESC
     LIMIT sqlc.arg(lim)::int
 ), video_private_hits AS (
     SELECT hit.date AS date,
@@ -342,28 +541,6 @@ WITH lifetimes (ttl_period, live_after) AS (
     FROM channel_participants AS member
     JOIN users AS viewer ON viewer.id = member.user_id AND viewer.deleted_at IS NULL
     JOIN channels AS channel ON channel.id = member.channel_id AND channel.deleted_at IS NULL
-    CROSS JOIN LATERAL (
-        SELECT CASE
-            WHEN member.available_min_id = 0 THEN '-infinity'::timestamptz
-            ELSE (
-                SELECT coalesce(
-                    (
-                        SELECT above.date - coalesce(dated.skew, 0) * interval '1 microsecond'
-                        FROM channel_messages AS above
-                        LEFT JOIN channel_post_date_skews AS dated ON dated.channel_id = above.channel_id
-                        WHERE above.channel_id = state.channel_id
-                          AND above.local_id = member.available_min_id + 1
-                    ),
-                    CASE
-                        WHEN state.next_local_id > member.available_min_id + 1 THEN '-infinity'::timestamptz
-                        ELSE 'infinity'::timestamptz
-                    END
-                )
-                FROM channel_state AS state
-                WHERE state.channel_id = member.channel_id
-            )
-        END AS since
-    ) AS visible
     CROSS JOIN lifetimes AS lifetime
     CROSS JOIN LATERAL (
         SELECT cm.date, cm.local_id
@@ -373,8 +550,7 @@ WITH lifetimes (ttl_period, live_after) AS (
           AND cm.action_type = 0
           AND (cm.media_kinds & 4) <> 0
           AND cm.ttl_period = lifetime.ttl_period
-          AND cm.local_id > member.available_min_id
-          AND cm.date >= greatest(lifetime.live_after, visible.since)
+          AND cm.date >= lifetime.live_after
           AND sqlc.arg(want_video)::bool
           AND (sqlc.arg(want_photo)::bool = false OR (cm.media_kinds & 1) = 0)
           AND (cm.expires_at IS NULL OR cm.expires_at > statement_timestamp())
@@ -388,8 +564,88 @@ WITH lifetimes (ttl_period, live_after) AS (
         LIMIT sqlc.arg(lim)::int
     ) AS hit
     WHERE member.user_id = sqlc.arg(owner_id)::bigint
+      AND member.available_min_id = 0
       AND (member.banned_until IS NULL OR member.banned_until <= now())
     ORDER BY hit.date DESC, member.channel_id DESC, hit.local_id DESC
+    LIMIT sqlc.arg(lim)::int
+), video_floored_edges AS (
+    -- The newest matching ids, then down to where no older id can outrank them.
+    SELECT span.channel_id,
+           span.ttl_period,
+           span.live_after,
+           span.ceiling_id,
+           CASE
+               WHEN page.full_since IS NULL THEN span.floor_id
+               ELSE greatest(span.floor_id, coalesce((
+                   SELECT older.local_id
+                   FROM channel_messages AS older
+                   WHERE older.channel_id = span.channel_id
+                     AND older.deleted = false
+                     AND older.ttl_period = span.ttl_period
+                     AND older.date < page.full_since - span.skew
+                   ORDER BY older.date DESC, older.local_id DESC
+                   LIMIT 1
+               ), 0))
+           END AS floor_id
+    FROM floored_spans AS span
+    CROSS JOIN LATERAL (
+        SELECT CASE WHEN count(*) = sqlc.arg(lim)::int THEN min(newest.date) END AS full_since
+        FROM (
+            SELECT cm.date
+            FROM channel_messages AS cm
+            WHERE cm.channel_id = span.channel_id
+              AND cm.deleted = false
+              AND cm.action_type = 0
+              AND (cm.media_kinds & 4) <> 0
+              AND cm.ttl_period = span.ttl_period
+              AND sqlc.arg(want_video)::bool
+              AND (sqlc.arg(want_photo)::bool = false OR (cm.media_kinds & 1) = 0)
+              AND (cm.expires_at IS NULL OR cm.expires_at > statement_timestamp())
+              -- Not indexable: the ids carry these ranges, never a date index.
+              AND cm.date + interval '0' >= span.live_after
+              AND cm.date + interval '0' <= sqlc.arg(tie_hi)::timestamptz
+              AND (sqlc.arg(has_cursor)::bool = false
+                   OR cm.date + interval '0' < sqlc.arg(tie_lo)::timestamptz
+                   OR (3::smallint, cm.channel_id, cm.local_id)
+                       < (sqlc.arg(offset_peer_type)::smallint, sqlc.arg(offset_peer_id)::bigint,
+                          sqlc.arg(offset_id)::bigint))
+              AND cm.local_id + 0 > span.floor_id
+              AND cm.local_id + 0 <= span.ceiling_id
+            ORDER BY cm.local_id + 0 DESC
+            LIMIT sqlc.arg(lim)::int
+        ) AS newest
+    ) AS page
+), video_floored_hits AS (
+    SELECT hit.date AS date,
+           3::smallint AS peer_type,
+           edge.channel_id AS peer_id,
+           hit.local_id AS msg_id
+    FROM video_floored_edges AS edge
+    CROSS JOIN LATERAL (
+        SELECT cm.date, cm.local_id
+        FROM channel_messages AS cm
+        WHERE cm.channel_id = edge.channel_id
+          AND cm.deleted = false
+          AND cm.action_type = 0
+          AND (cm.media_kinds & 4) <> 0
+          AND cm.ttl_period = edge.ttl_period
+          AND sqlc.arg(want_video)::bool
+          AND (sqlc.arg(want_photo)::bool = false OR (cm.media_kinds & 1) = 0)
+          AND (cm.expires_at IS NULL OR cm.expires_at > statement_timestamp())
+          -- Not indexable: the ids carry these ranges, never a date index.
+          AND cm.date + interval '0' >= edge.live_after
+          AND cm.date + interval '0' <= sqlc.arg(tie_hi)::timestamptz
+          AND (sqlc.arg(has_cursor)::bool = false
+               OR cm.date + interval '0' < sqlc.arg(tie_lo)::timestamptz
+               OR (3::smallint, cm.channel_id, cm.local_id)
+                   < (sqlc.arg(offset_peer_type)::smallint, sqlc.arg(offset_peer_id)::bigint,
+                      sqlc.arg(offset_id)::bigint))
+          AND cm.local_id + 0 > edge.floor_id
+          AND cm.local_id + 0 <= edge.ceiling_id
+        ORDER BY cm.date + interval '0' DESC, cm.local_id DESC
+        LIMIT sqlc.arg(lim)::int
+    ) AS hit
+    ORDER BY hit.date DESC, edge.channel_id DESC, hit.local_id DESC
     LIMIT sqlc.arg(lim)::int
 )
 SELECT date, peer_type, peer_id, msg_id
@@ -400,21 +656,66 @@ FROM (
     UNION ALL
     SELECT * FROM photo_post_hits
     UNION ALL
+    SELECT * FROM photo_floored_hits
+    UNION ALL
     SELECT * FROM video_private_hits
     UNION ALL
     SELECT * FROM video_group_hits
     UNION ALL
     SELECT * FROM video_post_hits
+    UNION ALL
+    SELECT * FROM video_floored_hits
 ) AS hits
 ORDER BY date DESC, peer_type DESC, peer_id DESC, msg_id DESC
 LIMIT sqlc.arg(lim)::int;
 
 -- name: SearchGlobalGifs :many
-WITH lifetimes (ttl_period, live_after) AS (
-    VALUES (0, '-infinity'::timestamptz),
-           (86400, statement_timestamp() - make_interval(secs => 86400)),
-           (604800, statement_timestamp() - make_interval(secs => 604800)),
-           (2592000, statement_timestamp() - make_interval(secs => 2592000))
+WITH lifetimes AS (
+    SELECT 0 AS ttl_period, '-infinity'::timestamptz AS live_after
+    UNION ALL SELECT 86400, statement_timestamp() - make_interval(secs => 86400)
+    UNION ALL SELECT 604800, statement_timestamp() - make_interval(secs => 604800)
+    UNION ALL SELECT 2592000, statement_timestamp() - make_interval(secs => 2592000)
+), floored_spans AS (
+    -- Per channel joined late and lifetime: the ids that can hold a hit.
+    SELECT member.channel_id AS channel_id,
+           lifetime.ttl_period AS ttl_period,
+           lifetime.live_after AS live_after,
+           coalesce(dated.skew, 0) * interval '1 microsecond' AS skew,
+           -- Above the member's floor, and above every post already expired.
+           greatest(
+               member.available_min_id,
+               coalesce((
+                   SELECT expired.local_id
+                   FROM channel_messages AS expired
+                   WHERE expired.channel_id = member.channel_id
+                     AND expired.deleted = false
+                     AND expired.ttl_period = lifetime.ttl_period
+                     AND lifetime.ttl_period <> 0
+                     AND expired.date < lifetime.live_after - coalesce(dated.skew, 0) * interval '1 microsecond'
+                   ORDER BY expired.date DESC, expired.local_id DESC
+                   LIMIT 1
+               ), 0)
+           ) AS floor_id,
+           -- Every id above a post this far past the cursor is past it too.
+           coalesce((
+               SELECT newer.local_id
+               FROM channel_messages AS newer
+               WHERE newer.channel_id = member.channel_id
+                 AND newer.deleted = false
+                 AND newer.ttl_period = lifetime.ttl_period
+                 AND sqlc.arg(has_cursor)::bool
+                 AND newer.date > sqlc.arg(tie_hi)::timestamptz + coalesce(dated.skew, 0) * interval '1 microsecond'
+               ORDER BY newer.date, newer.local_id
+               LIMIT 1
+           ), 9223372036854775807) AS ceiling_id
+    FROM channel_participants AS member
+    JOIN users AS viewer ON viewer.id = member.user_id AND viewer.deleted_at IS NULL
+    JOIN channels AS channel ON channel.id = member.channel_id AND channel.deleted_at IS NULL
+    LEFT JOIN channel_post_date_skews AS dated ON dated.channel_id = member.channel_id
+    CROSS JOIN lifetimes AS lifetime
+    WHERE member.user_id = sqlc.arg(owner_id)::bigint
+      AND member.available_min_id > 0
+      AND (member.banned_until IS NULL OR member.banned_until <= now())
 ), private_hits AS (
     SELECT hit.date AS date,
            1::smallint AS peer_type,
@@ -480,28 +781,6 @@ WITH lifetimes (ttl_period, live_after) AS (
     FROM channel_participants AS member
     JOIN users AS viewer ON viewer.id = member.user_id AND viewer.deleted_at IS NULL
     JOIN channels AS channel ON channel.id = member.channel_id AND channel.deleted_at IS NULL
-    CROSS JOIN LATERAL (
-        SELECT CASE
-            WHEN member.available_min_id = 0 THEN '-infinity'::timestamptz
-            ELSE (
-                SELECT coalesce(
-                    (
-                        SELECT above.date - coalesce(dated.skew, 0) * interval '1 microsecond'
-                        FROM channel_messages AS above
-                        LEFT JOIN channel_post_date_skews AS dated ON dated.channel_id = above.channel_id
-                        WHERE above.channel_id = state.channel_id
-                          AND above.local_id = member.available_min_id + 1
-                    ),
-                    CASE
-                        WHEN state.next_local_id > member.available_min_id + 1 THEN '-infinity'::timestamptz
-                        ELSE 'infinity'::timestamptz
-                    END
-                )
-                FROM channel_state AS state
-                WHERE state.channel_id = member.channel_id
-            )
-        END AS since
-    ) AS visible
     CROSS JOIN lifetimes AS lifetime
     CROSS JOIN LATERAL (
         SELECT cm.date, cm.local_id
@@ -511,8 +790,7 @@ WITH lifetimes (ttl_period, live_after) AS (
           AND cm.action_type = 0
           AND (cm.media_kinds & 8) <> 0
           AND cm.ttl_period = lifetime.ttl_period
-          AND cm.local_id > member.available_min_id
-          AND cm.date >= greatest(lifetime.live_after, visible.since)
+          AND cm.date >= lifetime.live_after
           AND (cm.expires_at IS NULL OR cm.expires_at > statement_timestamp())
           AND cm.date <= sqlc.arg(tie_hi)::timestamptz
           AND (sqlc.arg(has_cursor)::bool = false
@@ -524,8 +802,84 @@ WITH lifetimes (ttl_period, live_after) AS (
         LIMIT sqlc.arg(lim)::int
     ) AS hit
     WHERE member.user_id = sqlc.arg(owner_id)::bigint
+      AND member.available_min_id = 0
       AND (member.banned_until IS NULL OR member.banned_until <= now())
     ORDER BY hit.date DESC, member.channel_id DESC, hit.local_id DESC
+    LIMIT sqlc.arg(lim)::int
+), floored_edges AS (
+    -- The newest matching ids, then down to where no older id can outrank them.
+    SELECT span.channel_id,
+           span.ttl_period,
+           span.live_after,
+           span.ceiling_id,
+           CASE
+               WHEN page.full_since IS NULL THEN span.floor_id
+               ELSE greatest(span.floor_id, coalesce((
+                   SELECT older.local_id
+                   FROM channel_messages AS older
+                   WHERE older.channel_id = span.channel_id
+                     AND older.deleted = false
+                     AND older.ttl_period = span.ttl_period
+                     AND older.date < page.full_since - span.skew
+                   ORDER BY older.date DESC, older.local_id DESC
+                   LIMIT 1
+               ), 0))
+           END AS floor_id
+    FROM floored_spans AS span
+    CROSS JOIN LATERAL (
+        SELECT CASE WHEN count(*) = sqlc.arg(lim)::int THEN min(newest.date) END AS full_since
+        FROM (
+            SELECT cm.date
+            FROM channel_messages AS cm
+            WHERE cm.channel_id = span.channel_id
+              AND cm.deleted = false
+              AND cm.action_type = 0
+              AND (cm.media_kinds & 8) <> 0
+              AND cm.ttl_period = span.ttl_period
+              AND (cm.expires_at IS NULL OR cm.expires_at > statement_timestamp())
+              -- Not indexable: the ids carry these ranges, never a date index.
+              AND cm.date + interval '0' >= span.live_after
+              AND cm.date + interval '0' <= sqlc.arg(tie_hi)::timestamptz
+              AND (sqlc.arg(has_cursor)::bool = false
+                   OR cm.date + interval '0' < sqlc.arg(tie_lo)::timestamptz
+                   OR (3::smallint, cm.channel_id, cm.local_id)
+                       < (sqlc.arg(offset_peer_type)::smallint, sqlc.arg(offset_peer_id)::bigint,
+                          sqlc.arg(offset_id)::bigint))
+              AND cm.local_id + 0 > span.floor_id
+              AND cm.local_id + 0 <= span.ceiling_id
+            ORDER BY cm.local_id + 0 DESC
+            LIMIT sqlc.arg(lim)::int
+        ) AS newest
+    ) AS page
+), floored_hits AS (
+    SELECT hit.date AS date,
+           3::smallint AS peer_type,
+           edge.channel_id AS peer_id,
+           hit.local_id AS msg_id
+    FROM floored_edges AS edge
+    CROSS JOIN LATERAL (
+        SELECT cm.date, cm.local_id
+        FROM channel_messages AS cm
+        WHERE cm.channel_id = edge.channel_id
+          AND cm.deleted = false
+          AND cm.action_type = 0
+          AND (cm.media_kinds & 8) <> 0
+          AND cm.ttl_period = edge.ttl_period
+          AND (cm.expires_at IS NULL OR cm.expires_at > statement_timestamp())
+          -- Not indexable: the ids carry these ranges, never a date index.
+          AND cm.date + interval '0' >= edge.live_after
+          AND cm.date + interval '0' <= sqlc.arg(tie_hi)::timestamptz
+          AND (sqlc.arg(has_cursor)::bool = false
+               OR cm.date + interval '0' < sqlc.arg(tie_lo)::timestamptz
+               OR (3::smallint, cm.channel_id, cm.local_id)
+                   < (sqlc.arg(offset_peer_type)::smallint, sqlc.arg(offset_peer_id)::bigint,
+                      sqlc.arg(offset_id)::bigint))
+          AND cm.local_id + 0 > edge.floor_id
+          AND cm.local_id + 0 <= edge.ceiling_id
+        ORDER BY cm.date + interval '0' DESC, cm.local_id DESC
+        LIMIT sqlc.arg(lim)::int
+    ) AS hit
+    ORDER BY hit.date DESC, edge.channel_id DESC, hit.local_id DESC
     LIMIT sqlc.arg(lim)::int
 )
 SELECT date, peer_type, peer_id, msg_id
@@ -535,16 +889,59 @@ FROM (
     SELECT * FROM group_hits
     UNION ALL
     SELECT * FROM post_hits
+    UNION ALL
+    SELECT * FROM floored_hits
 ) AS hits
 ORDER BY date DESC, peer_type DESC, peer_id DESC, msg_id DESC
 LIMIT sqlc.arg(lim)::int;
 
 -- name: SearchGlobalVoices :many
-WITH lifetimes (ttl_period, live_after) AS (
-    VALUES (0, '-infinity'::timestamptz),
-           (86400, statement_timestamp() - make_interval(secs => 86400)),
-           (604800, statement_timestamp() - make_interval(secs => 604800)),
-           (2592000, statement_timestamp() - make_interval(secs => 2592000))
+WITH lifetimes AS (
+    SELECT 0 AS ttl_period, '-infinity'::timestamptz AS live_after
+    UNION ALL SELECT 86400, statement_timestamp() - make_interval(secs => 86400)
+    UNION ALL SELECT 604800, statement_timestamp() - make_interval(secs => 604800)
+    UNION ALL SELECT 2592000, statement_timestamp() - make_interval(secs => 2592000)
+), floored_spans AS (
+    -- Per channel joined late and lifetime: the ids that can hold a hit.
+    SELECT member.channel_id AS channel_id,
+           lifetime.ttl_period AS ttl_period,
+           lifetime.live_after AS live_after,
+           coalesce(dated.skew, 0) * interval '1 microsecond' AS skew,
+           -- Above the member's floor, and above every post already expired.
+           greatest(
+               member.available_min_id,
+               coalesce((
+                   SELECT expired.local_id
+                   FROM channel_messages AS expired
+                   WHERE expired.channel_id = member.channel_id
+                     AND expired.deleted = false
+                     AND expired.ttl_period = lifetime.ttl_period
+                     AND lifetime.ttl_period <> 0
+                     AND expired.date < lifetime.live_after - coalesce(dated.skew, 0) * interval '1 microsecond'
+                   ORDER BY expired.date DESC, expired.local_id DESC
+                   LIMIT 1
+               ), 0)
+           ) AS floor_id,
+           -- Every id above a post this far past the cursor is past it too.
+           coalesce((
+               SELECT newer.local_id
+               FROM channel_messages AS newer
+               WHERE newer.channel_id = member.channel_id
+                 AND newer.deleted = false
+                 AND newer.ttl_period = lifetime.ttl_period
+                 AND sqlc.arg(has_cursor)::bool
+                 AND newer.date > sqlc.arg(tie_hi)::timestamptz + coalesce(dated.skew, 0) * interval '1 microsecond'
+               ORDER BY newer.date, newer.local_id
+               LIMIT 1
+           ), 9223372036854775807) AS ceiling_id
+    FROM channel_participants AS member
+    JOIN users AS viewer ON viewer.id = member.user_id AND viewer.deleted_at IS NULL
+    JOIN channels AS channel ON channel.id = member.channel_id AND channel.deleted_at IS NULL
+    LEFT JOIN channel_post_date_skews AS dated ON dated.channel_id = member.channel_id
+    CROSS JOIN lifetimes AS lifetime
+    WHERE member.user_id = sqlc.arg(owner_id)::bigint
+      AND member.available_min_id > 0
+      AND (member.banned_until IS NULL OR member.banned_until <= now())
 ), private_hits AS (
     SELECT hit.date AS date,
            1::smallint AS peer_type,
@@ -610,28 +1007,6 @@ WITH lifetimes (ttl_period, live_after) AS (
     FROM channel_participants AS member
     JOIN users AS viewer ON viewer.id = member.user_id AND viewer.deleted_at IS NULL
     JOIN channels AS channel ON channel.id = member.channel_id AND channel.deleted_at IS NULL
-    CROSS JOIN LATERAL (
-        SELECT CASE
-            WHEN member.available_min_id = 0 THEN '-infinity'::timestamptz
-            ELSE (
-                SELECT coalesce(
-                    (
-                        SELECT above.date - coalesce(dated.skew, 0) * interval '1 microsecond'
-                        FROM channel_messages AS above
-                        LEFT JOIN channel_post_date_skews AS dated ON dated.channel_id = above.channel_id
-                        WHERE above.channel_id = state.channel_id
-                          AND above.local_id = member.available_min_id + 1
-                    ),
-                    CASE
-                        WHEN state.next_local_id > member.available_min_id + 1 THEN '-infinity'::timestamptz
-                        ELSE 'infinity'::timestamptz
-                    END
-                )
-                FROM channel_state AS state
-                WHERE state.channel_id = member.channel_id
-            )
-        END AS since
-    ) AS visible
     CROSS JOIN lifetimes AS lifetime
     CROSS JOIN LATERAL (
         SELECT cm.date, cm.local_id
@@ -641,8 +1016,7 @@ WITH lifetimes (ttl_period, live_after) AS (
           AND cm.action_type = 0
           AND (cm.media_kinds & 48) <> 0
           AND cm.ttl_period = lifetime.ttl_period
-          AND cm.local_id > member.available_min_id
-          AND cm.date >= greatest(lifetime.live_after, visible.since)
+          AND cm.date >= lifetime.live_after
           AND (cm.expires_at IS NULL OR cm.expires_at > statement_timestamp())
           AND cm.date <= sqlc.arg(tie_hi)::timestamptz
           AND (sqlc.arg(has_cursor)::bool = false
@@ -654,8 +1028,84 @@ WITH lifetimes (ttl_period, live_after) AS (
         LIMIT sqlc.arg(lim)::int
     ) AS hit
     WHERE member.user_id = sqlc.arg(owner_id)::bigint
+      AND member.available_min_id = 0
       AND (member.banned_until IS NULL OR member.banned_until <= now())
     ORDER BY hit.date DESC, member.channel_id DESC, hit.local_id DESC
+    LIMIT sqlc.arg(lim)::int
+), floored_edges AS (
+    -- The newest matching ids, then down to where no older id can outrank them.
+    SELECT span.channel_id,
+           span.ttl_period,
+           span.live_after,
+           span.ceiling_id,
+           CASE
+               WHEN page.full_since IS NULL THEN span.floor_id
+               ELSE greatest(span.floor_id, coalesce((
+                   SELECT older.local_id
+                   FROM channel_messages AS older
+                   WHERE older.channel_id = span.channel_id
+                     AND older.deleted = false
+                     AND older.ttl_period = span.ttl_period
+                     AND older.date < page.full_since - span.skew
+                   ORDER BY older.date DESC, older.local_id DESC
+                   LIMIT 1
+               ), 0))
+           END AS floor_id
+    FROM floored_spans AS span
+    CROSS JOIN LATERAL (
+        SELECT CASE WHEN count(*) = sqlc.arg(lim)::int THEN min(newest.date) END AS full_since
+        FROM (
+            SELECT cm.date
+            FROM channel_messages AS cm
+            WHERE cm.channel_id = span.channel_id
+              AND cm.deleted = false
+              AND cm.action_type = 0
+              AND (cm.media_kinds & 48) <> 0
+              AND cm.ttl_period = span.ttl_period
+              AND (cm.expires_at IS NULL OR cm.expires_at > statement_timestamp())
+              -- Not indexable: the ids carry these ranges, never a date index.
+              AND cm.date + interval '0' >= span.live_after
+              AND cm.date + interval '0' <= sqlc.arg(tie_hi)::timestamptz
+              AND (sqlc.arg(has_cursor)::bool = false
+                   OR cm.date + interval '0' < sqlc.arg(tie_lo)::timestamptz
+                   OR (3::smallint, cm.channel_id, cm.local_id)
+                       < (sqlc.arg(offset_peer_type)::smallint, sqlc.arg(offset_peer_id)::bigint,
+                          sqlc.arg(offset_id)::bigint))
+              AND cm.local_id + 0 > span.floor_id
+              AND cm.local_id + 0 <= span.ceiling_id
+            ORDER BY cm.local_id + 0 DESC
+            LIMIT sqlc.arg(lim)::int
+        ) AS newest
+    ) AS page
+), floored_hits AS (
+    SELECT hit.date AS date,
+           3::smallint AS peer_type,
+           edge.channel_id AS peer_id,
+           hit.local_id AS msg_id
+    FROM floored_edges AS edge
+    CROSS JOIN LATERAL (
+        SELECT cm.date, cm.local_id
+        FROM channel_messages AS cm
+        WHERE cm.channel_id = edge.channel_id
+          AND cm.deleted = false
+          AND cm.action_type = 0
+          AND (cm.media_kinds & 48) <> 0
+          AND cm.ttl_period = edge.ttl_period
+          AND (cm.expires_at IS NULL OR cm.expires_at > statement_timestamp())
+          -- Not indexable: the ids carry these ranges, never a date index.
+          AND cm.date + interval '0' >= edge.live_after
+          AND cm.date + interval '0' <= sqlc.arg(tie_hi)::timestamptz
+          AND (sqlc.arg(has_cursor)::bool = false
+               OR cm.date + interval '0' < sqlc.arg(tie_lo)::timestamptz
+               OR (3::smallint, cm.channel_id, cm.local_id)
+                   < (sqlc.arg(offset_peer_type)::smallint, sqlc.arg(offset_peer_id)::bigint,
+                      sqlc.arg(offset_id)::bigint))
+          AND cm.local_id + 0 > edge.floor_id
+          AND cm.local_id + 0 <= edge.ceiling_id
+        ORDER BY cm.date + interval '0' DESC, cm.local_id DESC
+        LIMIT sqlc.arg(lim)::int
+    ) AS hit
+    ORDER BY hit.date DESC, edge.channel_id DESC, hit.local_id DESC
     LIMIT sqlc.arg(lim)::int
 )
 SELECT date, peer_type, peer_id, msg_id
@@ -665,16 +1115,59 @@ FROM (
     SELECT * FROM group_hits
     UNION ALL
     SELECT * FROM post_hits
+    UNION ALL
+    SELECT * FROM floored_hits
 ) AS hits
 ORDER BY date DESC, peer_type DESC, peer_id DESC, msg_id DESC
 LIMIT sqlc.arg(lim)::int;
 
 -- name: SearchGlobalMusic :many
-WITH lifetimes (ttl_period, live_after) AS (
-    VALUES (0, '-infinity'::timestamptz),
-           (86400, statement_timestamp() - make_interval(secs => 86400)),
-           (604800, statement_timestamp() - make_interval(secs => 604800)),
-           (2592000, statement_timestamp() - make_interval(secs => 2592000))
+WITH lifetimes AS (
+    SELECT 0 AS ttl_period, '-infinity'::timestamptz AS live_after
+    UNION ALL SELECT 86400, statement_timestamp() - make_interval(secs => 86400)
+    UNION ALL SELECT 604800, statement_timestamp() - make_interval(secs => 604800)
+    UNION ALL SELECT 2592000, statement_timestamp() - make_interval(secs => 2592000)
+), floored_spans AS (
+    -- Per channel joined late and lifetime: the ids that can hold a hit.
+    SELECT member.channel_id AS channel_id,
+           lifetime.ttl_period AS ttl_period,
+           lifetime.live_after AS live_after,
+           coalesce(dated.skew, 0) * interval '1 microsecond' AS skew,
+           -- Above the member's floor, and above every post already expired.
+           greatest(
+               member.available_min_id,
+               coalesce((
+                   SELECT expired.local_id
+                   FROM channel_messages AS expired
+                   WHERE expired.channel_id = member.channel_id
+                     AND expired.deleted = false
+                     AND expired.ttl_period = lifetime.ttl_period
+                     AND lifetime.ttl_period <> 0
+                     AND expired.date < lifetime.live_after - coalesce(dated.skew, 0) * interval '1 microsecond'
+                   ORDER BY expired.date DESC, expired.local_id DESC
+                   LIMIT 1
+               ), 0)
+           ) AS floor_id,
+           -- Every id above a post this far past the cursor is past it too.
+           coalesce((
+               SELECT newer.local_id
+               FROM channel_messages AS newer
+               WHERE newer.channel_id = member.channel_id
+                 AND newer.deleted = false
+                 AND newer.ttl_period = lifetime.ttl_period
+                 AND sqlc.arg(has_cursor)::bool
+                 AND newer.date > sqlc.arg(tie_hi)::timestamptz + coalesce(dated.skew, 0) * interval '1 microsecond'
+               ORDER BY newer.date, newer.local_id
+               LIMIT 1
+           ), 9223372036854775807) AS ceiling_id
+    FROM channel_participants AS member
+    JOIN users AS viewer ON viewer.id = member.user_id AND viewer.deleted_at IS NULL
+    JOIN channels AS channel ON channel.id = member.channel_id AND channel.deleted_at IS NULL
+    LEFT JOIN channel_post_date_skews AS dated ON dated.channel_id = member.channel_id
+    CROSS JOIN lifetimes AS lifetime
+    WHERE member.user_id = sqlc.arg(owner_id)::bigint
+      AND member.available_min_id > 0
+      AND (member.banned_until IS NULL OR member.banned_until <= now())
 ), private_hits AS (
     SELECT hit.date AS date,
            1::smallint AS peer_type,
@@ -740,28 +1233,6 @@ WITH lifetimes (ttl_period, live_after) AS (
     FROM channel_participants AS member
     JOIN users AS viewer ON viewer.id = member.user_id AND viewer.deleted_at IS NULL
     JOIN channels AS channel ON channel.id = member.channel_id AND channel.deleted_at IS NULL
-    CROSS JOIN LATERAL (
-        SELECT CASE
-            WHEN member.available_min_id = 0 THEN '-infinity'::timestamptz
-            ELSE (
-                SELECT coalesce(
-                    (
-                        SELECT above.date - coalesce(dated.skew, 0) * interval '1 microsecond'
-                        FROM channel_messages AS above
-                        LEFT JOIN channel_post_date_skews AS dated ON dated.channel_id = above.channel_id
-                        WHERE above.channel_id = state.channel_id
-                          AND above.local_id = member.available_min_id + 1
-                    ),
-                    CASE
-                        WHEN state.next_local_id > member.available_min_id + 1 THEN '-infinity'::timestamptz
-                        ELSE 'infinity'::timestamptz
-                    END
-                )
-                FROM channel_state AS state
-                WHERE state.channel_id = member.channel_id
-            )
-        END AS since
-    ) AS visible
     CROSS JOIN lifetimes AS lifetime
     CROSS JOIN LATERAL (
         SELECT cm.date, cm.local_id
@@ -771,8 +1242,7 @@ WITH lifetimes (ttl_period, live_after) AS (
           AND cm.action_type = 0
           AND (cm.media_kinds & 64) <> 0
           AND cm.ttl_period = lifetime.ttl_period
-          AND cm.local_id > member.available_min_id
-          AND cm.date >= greatest(lifetime.live_after, visible.since)
+          AND cm.date >= lifetime.live_after
           AND (cm.expires_at IS NULL OR cm.expires_at > statement_timestamp())
           AND cm.date <= sqlc.arg(tie_hi)::timestamptz
           AND (sqlc.arg(has_cursor)::bool = false
@@ -784,8 +1254,84 @@ WITH lifetimes (ttl_period, live_after) AS (
         LIMIT sqlc.arg(lim)::int
     ) AS hit
     WHERE member.user_id = sqlc.arg(owner_id)::bigint
+      AND member.available_min_id = 0
       AND (member.banned_until IS NULL OR member.banned_until <= now())
     ORDER BY hit.date DESC, member.channel_id DESC, hit.local_id DESC
+    LIMIT sqlc.arg(lim)::int
+), floored_edges AS (
+    -- The newest matching ids, then down to where no older id can outrank them.
+    SELECT span.channel_id,
+           span.ttl_period,
+           span.live_after,
+           span.ceiling_id,
+           CASE
+               WHEN page.full_since IS NULL THEN span.floor_id
+               ELSE greatest(span.floor_id, coalesce((
+                   SELECT older.local_id
+                   FROM channel_messages AS older
+                   WHERE older.channel_id = span.channel_id
+                     AND older.deleted = false
+                     AND older.ttl_period = span.ttl_period
+                     AND older.date < page.full_since - span.skew
+                   ORDER BY older.date DESC, older.local_id DESC
+                   LIMIT 1
+               ), 0))
+           END AS floor_id
+    FROM floored_spans AS span
+    CROSS JOIN LATERAL (
+        SELECT CASE WHEN count(*) = sqlc.arg(lim)::int THEN min(newest.date) END AS full_since
+        FROM (
+            SELECT cm.date
+            FROM channel_messages AS cm
+            WHERE cm.channel_id = span.channel_id
+              AND cm.deleted = false
+              AND cm.action_type = 0
+              AND (cm.media_kinds & 64) <> 0
+              AND cm.ttl_period = span.ttl_period
+              AND (cm.expires_at IS NULL OR cm.expires_at > statement_timestamp())
+              -- Not indexable: the ids carry these ranges, never a date index.
+              AND cm.date + interval '0' >= span.live_after
+              AND cm.date + interval '0' <= sqlc.arg(tie_hi)::timestamptz
+              AND (sqlc.arg(has_cursor)::bool = false
+                   OR cm.date + interval '0' < sqlc.arg(tie_lo)::timestamptz
+                   OR (3::smallint, cm.channel_id, cm.local_id)
+                       < (sqlc.arg(offset_peer_type)::smallint, sqlc.arg(offset_peer_id)::bigint,
+                          sqlc.arg(offset_id)::bigint))
+              AND cm.local_id + 0 > span.floor_id
+              AND cm.local_id + 0 <= span.ceiling_id
+            ORDER BY cm.local_id + 0 DESC
+            LIMIT sqlc.arg(lim)::int
+        ) AS newest
+    ) AS page
+), floored_hits AS (
+    SELECT hit.date AS date,
+           3::smallint AS peer_type,
+           edge.channel_id AS peer_id,
+           hit.local_id AS msg_id
+    FROM floored_edges AS edge
+    CROSS JOIN LATERAL (
+        SELECT cm.date, cm.local_id
+        FROM channel_messages AS cm
+        WHERE cm.channel_id = edge.channel_id
+          AND cm.deleted = false
+          AND cm.action_type = 0
+          AND (cm.media_kinds & 64) <> 0
+          AND cm.ttl_period = edge.ttl_period
+          AND (cm.expires_at IS NULL OR cm.expires_at > statement_timestamp())
+          -- Not indexable: the ids carry these ranges, never a date index.
+          AND cm.date + interval '0' >= edge.live_after
+          AND cm.date + interval '0' <= sqlc.arg(tie_hi)::timestamptz
+          AND (sqlc.arg(has_cursor)::bool = false
+               OR cm.date + interval '0' < sqlc.arg(tie_lo)::timestamptz
+               OR (3::smallint, cm.channel_id, cm.local_id)
+                   < (sqlc.arg(offset_peer_type)::smallint, sqlc.arg(offset_peer_id)::bigint,
+                      sqlc.arg(offset_id)::bigint))
+          AND cm.local_id + 0 > edge.floor_id
+          AND cm.local_id + 0 <= edge.ceiling_id
+        ORDER BY cm.date + interval '0' DESC, cm.local_id DESC
+        LIMIT sqlc.arg(lim)::int
+    ) AS hit
+    ORDER BY hit.date DESC, edge.channel_id DESC, hit.local_id DESC
     LIMIT sqlc.arg(lim)::int
 )
 SELECT date, peer_type, peer_id, msg_id
@@ -795,16 +1341,59 @@ FROM (
     SELECT * FROM group_hits
     UNION ALL
     SELECT * FROM post_hits
+    UNION ALL
+    SELECT * FROM floored_hits
 ) AS hits
 ORDER BY date DESC, peer_type DESC, peer_id DESC, msg_id DESC
 LIMIT sqlc.arg(lim)::int;
 
 -- name: SearchGlobalLinks :many
-WITH lifetimes (ttl_period, live_after) AS (
-    VALUES (0, '-infinity'::timestamptz),
-           (86400, statement_timestamp() - make_interval(secs => 86400)),
-           (604800, statement_timestamp() - make_interval(secs => 604800)),
-           (2592000, statement_timestamp() - make_interval(secs => 2592000))
+WITH lifetimes AS (
+    SELECT 0 AS ttl_period, '-infinity'::timestamptz AS live_after
+    UNION ALL SELECT 86400, statement_timestamp() - make_interval(secs => 86400)
+    UNION ALL SELECT 604800, statement_timestamp() - make_interval(secs => 604800)
+    UNION ALL SELECT 2592000, statement_timestamp() - make_interval(secs => 2592000)
+), floored_spans AS (
+    -- Per channel joined late and lifetime: the ids that can hold a hit.
+    SELECT member.channel_id AS channel_id,
+           lifetime.ttl_period AS ttl_period,
+           lifetime.live_after AS live_after,
+           coalesce(dated.skew, 0) * interval '1 microsecond' AS skew,
+           -- Above the member's floor, and above every post already expired.
+           greatest(
+               member.available_min_id,
+               coalesce((
+                   SELECT expired.local_id
+                   FROM channel_messages AS expired
+                   WHERE expired.channel_id = member.channel_id
+                     AND expired.deleted = false
+                     AND expired.ttl_period = lifetime.ttl_period
+                     AND lifetime.ttl_period <> 0
+                     AND expired.date < lifetime.live_after - coalesce(dated.skew, 0) * interval '1 microsecond'
+                   ORDER BY expired.date DESC, expired.local_id DESC
+                   LIMIT 1
+               ), 0)
+           ) AS floor_id,
+           -- Every id above a post this far past the cursor is past it too.
+           coalesce((
+               SELECT newer.local_id
+               FROM channel_messages AS newer
+               WHERE newer.channel_id = member.channel_id
+                 AND newer.deleted = false
+                 AND newer.ttl_period = lifetime.ttl_period
+                 AND sqlc.arg(has_cursor)::bool
+                 AND newer.date > sqlc.arg(tie_hi)::timestamptz + coalesce(dated.skew, 0) * interval '1 microsecond'
+               ORDER BY newer.date, newer.local_id
+               LIMIT 1
+           ), 9223372036854775807) AS ceiling_id
+    FROM channel_participants AS member
+    JOIN users AS viewer ON viewer.id = member.user_id AND viewer.deleted_at IS NULL
+    JOIN channels AS channel ON channel.id = member.channel_id AND channel.deleted_at IS NULL
+    LEFT JOIN channel_post_date_skews AS dated ON dated.channel_id = member.channel_id
+    CROSS JOIN lifetimes AS lifetime
+    WHERE member.user_id = sqlc.arg(owner_id)::bigint
+      AND member.available_min_id > 0
+      AND (member.banned_until IS NULL OR member.banned_until <= now())
 ), private_hits AS (
     SELECT hit.date AS date,
            1::smallint AS peer_type,
@@ -870,28 +1459,6 @@ WITH lifetimes (ttl_period, live_after) AS (
     FROM channel_participants AS member
     JOIN users AS viewer ON viewer.id = member.user_id AND viewer.deleted_at IS NULL
     JOIN channels AS channel ON channel.id = member.channel_id AND channel.deleted_at IS NULL
-    CROSS JOIN LATERAL (
-        SELECT CASE
-            WHEN member.available_min_id = 0 THEN '-infinity'::timestamptz
-            ELSE (
-                SELECT coalesce(
-                    (
-                        SELECT above.date - coalesce(dated.skew, 0) * interval '1 microsecond'
-                        FROM channel_messages AS above
-                        LEFT JOIN channel_post_date_skews AS dated ON dated.channel_id = above.channel_id
-                        WHERE above.channel_id = state.channel_id
-                          AND above.local_id = member.available_min_id + 1
-                    ),
-                    CASE
-                        WHEN state.next_local_id > member.available_min_id + 1 THEN '-infinity'::timestamptz
-                        ELSE 'infinity'::timestamptz
-                    END
-                )
-                FROM channel_state AS state
-                WHERE state.channel_id = member.channel_id
-            )
-        END AS since
-    ) AS visible
     CROSS JOIN lifetimes AS lifetime
     CROSS JOIN LATERAL (
         SELECT cm.date, cm.local_id
@@ -901,8 +1468,7 @@ WITH lifetimes (ttl_period, live_after) AS (
           AND cm.action_type = 0
           AND cm.message ~* '(^|[^[:alnum:]_@])(([[:alpha:]][[:alnum:]+.-]*://|www[.])[^[:space:]]+|[[:alnum:]-]+[.][[:alpha:]]{2,}(:[0-9]{1,5})?(/[[:graph:]]*)?)' -- noqa: LT05
           AND cm.ttl_period = lifetime.ttl_period
-          AND cm.local_id > member.available_min_id
-          AND cm.date >= greatest(lifetime.live_after, visible.since)
+          AND cm.date >= lifetime.live_after
           AND (cm.expires_at IS NULL OR cm.expires_at > statement_timestamp())
           AND cm.date <= sqlc.arg(tie_hi)::timestamptz
           AND (sqlc.arg(has_cursor)::bool = false
@@ -914,8 +1480,84 @@ WITH lifetimes (ttl_period, live_after) AS (
         LIMIT sqlc.arg(lim)::int
     ) AS hit
     WHERE member.user_id = sqlc.arg(owner_id)::bigint
+      AND member.available_min_id = 0
       AND (member.banned_until IS NULL OR member.banned_until <= now())
     ORDER BY hit.date DESC, member.channel_id DESC, hit.local_id DESC
+    LIMIT sqlc.arg(lim)::int
+), floored_edges AS (
+    -- The newest matching ids, then down to where no older id can outrank them.
+    SELECT span.channel_id,
+           span.ttl_period,
+           span.live_after,
+           span.ceiling_id,
+           CASE
+               WHEN page.full_since IS NULL THEN span.floor_id
+               ELSE greatest(span.floor_id, coalesce((
+                   SELECT older.local_id
+                   FROM channel_messages AS older
+                   WHERE older.channel_id = span.channel_id
+                     AND older.deleted = false
+                     AND older.ttl_period = span.ttl_period
+                     AND older.date < page.full_since - span.skew
+                   ORDER BY older.date DESC, older.local_id DESC
+                   LIMIT 1
+               ), 0))
+           END AS floor_id
+    FROM floored_spans AS span
+    CROSS JOIN LATERAL (
+        SELECT CASE WHEN count(*) = sqlc.arg(lim)::int THEN min(newest.date) END AS full_since
+        FROM (
+            SELECT cm.date
+            FROM channel_messages AS cm
+            WHERE cm.channel_id = span.channel_id
+              AND cm.deleted = false
+              AND cm.action_type = 0
+              AND cm.message ~* '(^|[^[:alnum:]_@])(([[:alpha:]][[:alnum:]+.-]*://|www[.])[^[:space:]]+|[[:alnum:]-]+[.][[:alpha:]]{2,}(:[0-9]{1,5})?(/[[:graph:]]*)?)' -- noqa: LT05
+              AND cm.ttl_period = span.ttl_period
+              AND (cm.expires_at IS NULL OR cm.expires_at > statement_timestamp())
+              -- Not indexable: the ids carry these ranges, never a date index.
+              AND cm.date + interval '0' >= span.live_after
+              AND cm.date + interval '0' <= sqlc.arg(tie_hi)::timestamptz
+              AND (sqlc.arg(has_cursor)::bool = false
+                   OR cm.date + interval '0' < sqlc.arg(tie_lo)::timestamptz
+                   OR (3::smallint, cm.channel_id, cm.local_id)
+                       < (sqlc.arg(offset_peer_type)::smallint, sqlc.arg(offset_peer_id)::bigint,
+                          sqlc.arg(offset_id)::bigint))
+              AND cm.local_id + 0 > span.floor_id
+              AND cm.local_id + 0 <= span.ceiling_id
+            ORDER BY cm.local_id + 0 DESC
+            LIMIT sqlc.arg(lim)::int
+        ) AS newest
+    ) AS page
+), floored_hits AS (
+    SELECT hit.date AS date,
+           3::smallint AS peer_type,
+           edge.channel_id AS peer_id,
+           hit.local_id AS msg_id
+    FROM floored_edges AS edge
+    CROSS JOIN LATERAL (
+        SELECT cm.date, cm.local_id
+        FROM channel_messages AS cm
+        WHERE cm.channel_id = edge.channel_id
+          AND cm.deleted = false
+          AND cm.action_type = 0
+          AND cm.message ~* '(^|[^[:alnum:]_@])(([[:alpha:]][[:alnum:]+.-]*://|www[.])[^[:space:]]+|[[:alnum:]-]+[.][[:alpha:]]{2,}(:[0-9]{1,5})?(/[[:graph:]]*)?)' -- noqa: LT05
+          AND cm.ttl_period = edge.ttl_period
+          AND (cm.expires_at IS NULL OR cm.expires_at > statement_timestamp())
+          -- Not indexable: the ids carry these ranges, never a date index.
+          AND cm.date + interval '0' >= edge.live_after
+          AND cm.date + interval '0' <= sqlc.arg(tie_hi)::timestamptz
+          AND (sqlc.arg(has_cursor)::bool = false
+               OR cm.date + interval '0' < sqlc.arg(tie_lo)::timestamptz
+               OR (3::smallint, cm.channel_id, cm.local_id)
+                   < (sqlc.arg(offset_peer_type)::smallint, sqlc.arg(offset_peer_id)::bigint,
+                      sqlc.arg(offset_id)::bigint))
+          AND cm.local_id + 0 > edge.floor_id
+          AND cm.local_id + 0 <= edge.ceiling_id
+        ORDER BY cm.date + interval '0' DESC, cm.local_id DESC
+        LIMIT sqlc.arg(lim)::int
+    ) AS hit
+    ORDER BY hit.date DESC, edge.channel_id DESC, hit.local_id DESC
     LIMIT sqlc.arg(lim)::int
 )
 SELECT date, peer_type, peer_id, msg_id
@@ -925,6 +1567,8 @@ FROM (
     SELECT * FROM group_hits
     UNION ALL
     SELECT * FROM post_hits
+    UNION ALL
+    SELECT * FROM floored_hits
 ) AS hits
 ORDER BY date DESC, peer_type DESC, peer_id DESC, msg_id DESC
 LIMIT sqlc.arg(lim)::int;

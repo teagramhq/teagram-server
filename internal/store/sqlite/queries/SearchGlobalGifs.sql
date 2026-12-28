@@ -4,6 +4,47 @@ WITH lifetimes AS (
     UNION ALL SELECT 86400, sqlite_now_unix_micros() - 86400000000
     UNION ALL SELECT 604800, sqlite_now_unix_micros() - 604800000000
     UNION ALL SELECT 2592000, sqlite_now_unix_micros() - 2592000000000
+), floored_spans AS MATERIALIZED (
+    -- Per channel joined late and lifetime: the ids that can hold a hit.
+    SELECT member.channel_id AS channel_id,
+           lifetime.ttl_period AS ttl_period,
+           lifetime.live_after AS live_after,
+           coalesce(dated.skew, 0) AS skew,
+           -- Above the member's floor, and above every post already expired.
+           sqlite_greatest(
+               member.available_min_id,
+               coalesce((
+                   SELECT expired.local_id
+                   FROM channel_messages AS expired INDEXED BY channel_messages_history_date_idx
+                   WHERE expired.channel_id = member.channel_id
+                     AND expired.deleted = 0
+                     AND expired.ttl_period = lifetime.ttl_period
+                     AND lifetime.ttl_period <> 0
+                     AND expired.date < lifetime.live_after - coalesce(dated.skew, 0)
+                   ORDER BY expired.date DESC, expired.local_id DESC
+                   LIMIT 1
+               ), 0)
+           ) AS floor_id,
+           -- Every id above a post this far past the cursor is past it too.
+           coalesce((
+               SELECT newer.local_id
+               FROM channel_messages AS newer INDEXED BY channel_messages_history_date_idx
+               WHERE newer.channel_id = member.channel_id
+                 AND newer.deleted = 0
+                 AND newer.ttl_period = lifetime.ttl_period
+                 AND newer.date > sqlc.arg(tie_hi) + coalesce(dated.skew, 0)
+                 AND NOT (sqlc.arg(has_cursor) = false)
+               ORDER BY newer.date, newer.local_id
+               LIMIT 1
+           ), 9223372036854775807) AS ceiling_id
+    FROM channel_participants AS member
+    JOIN users AS viewer ON viewer.id = member.user_id AND viewer.deleted_at IS NULL
+    JOIN channels AS channel ON channel.id = member.channel_id AND channel.deleted_at IS NULL
+    LEFT JOIN channel_post_date_skews AS dated ON dated.channel_id = member.channel_id
+    CROSS JOIN lifetimes AS lifetime
+    WHERE member.user_id = sqlc.arg(owner_id)
+      AND member.available_min_id > 0
+      AND (member.banned_until IS NULL OR member.banned_until <= sqlite_now_unix_micros())
 ), private_hits AS (
     SELECT hit.date AS date,
            1 AS peer_type,
@@ -74,6 +115,7 @@ WITH lifetimes AS (
     CROSS JOIN lifetimes AS lifetime
     CROSS JOIN channel_messages AS hit
     WHERE member.user_id = sqlc.arg(owner_id)
+      AND member.available_min_id = 0
       AND (member.banned_until IS NULL OR member.banned_until <= sqlite_now_unix_micros())
       AND hit.rowid IN (
           SELECT cm.rowid
@@ -83,27 +125,7 @@ WITH lifetimes AS (
             AND cm.action_type = 0
             AND (cm.media_kinds & 8) <> 0
             AND cm.ttl_period = lifetime.ttl_period
-            AND cm.local_id > member.available_min_id
-            AND cm.date >= sqlite_greatest(lifetime.live_after, CASE
-                WHEN member.available_min_id = 0 THEN -9223372036854775808
-                ELSE (
-                    SELECT coalesce(
-                        (
-                            SELECT above.date - coalesce(dated.skew, 0)
-                            FROM channel_messages AS above
-                            LEFT JOIN channel_post_date_skews AS dated ON dated.channel_id = above.channel_id
-                            WHERE above.channel_id = state.channel_id
-                              AND above.local_id = member.available_min_id + 1
-                        ),
-                        CASE
-                            WHEN state.next_local_id > member.available_min_id + 1 THEN -9223372036854775808
-                            ELSE 9223372036854775807
-                        END
-                    )
-                    FROM channel_state AS state
-                    WHERE state.channel_id = member.channel_id
-                )
-            END)
+            AND cm.date >= lifetime.live_after
             AND (cm.expires_at IS NULL OR cm.expires_at > sqlite_now_unix_micros())
             AND cm.date <= sqlc.arg(tie_hi)
             AND (sqlc.arg(has_cursor) = false
@@ -111,6 +133,90 @@ WITH lifetimes AS (
                  OR (3, cm.channel_id, cm.local_id)
                      < (sqlc.arg(offset_peer_type), sqlc.arg(offset_peer_id),
                         sqlc.arg(offset_id)))
+          ORDER BY cm.date DESC, cm.local_id DESC
+          LIMIT sqlc.arg(lim)
+      )
+    ORDER BY hit.date DESC, hit.channel_id DESC, hit.local_id DESC
+    LIMIT sqlc.arg(lim)
+), floored_pages AS MATERIALIZED (
+    -- The oldest date on a full page of the newest matching ids.
+    SELECT span.channel_id,
+           span.ttl_period,
+           span.live_after,
+           span.skew,
+           span.floor_id,
+           span.ceiling_id,
+           (
+               SELECT CASE WHEN count(*) = sqlc.arg(lim) THEN min(newest.date) END
+               FROM channel_messages AS newest
+               WHERE newest.rowid IN (
+                   SELECT cm.rowid
+                   FROM channel_messages AS cm INDEXED BY channel_messages_gif_local_idx
+                   WHERE cm.channel_id = span.channel_id
+                     AND cm.deleted = false
+                     AND cm.action_type = 0
+                     AND (cm.media_kinds & 8) <> 0
+                     AND cm.ttl_period = span.ttl_period
+                     AND (cm.expires_at IS NULL OR cm.expires_at > sqlite_now_unix_micros())
+                     AND cm.date >= span.live_after
+                     AND cm.date <= sqlc.arg(tie_hi)
+                     AND (sqlc.arg(has_cursor) = false
+                          OR cm.date < sqlc.arg(tie_lo)
+                          OR (3, cm.channel_id, cm.local_id)
+                              < (sqlc.arg(offset_peer_type), sqlc.arg(offset_peer_id),
+                                 sqlc.arg(offset_id)))
+                     AND cm.local_id + 0 > span.floor_id
+                     AND cm.local_id + 0 <= span.ceiling_id
+                   ORDER BY cm.local_id + 0 DESC
+                   LIMIT sqlc.arg(lim)
+               )
+           ) AS full_since
+    FROM floored_spans AS span
+), floored_edges AS MATERIALIZED (
+    -- Down to where no older id can outrank that page.
+    SELECT page.channel_id,
+           page.ttl_period,
+           page.live_after,
+           page.ceiling_id,
+           CASE
+               WHEN page.full_since IS NULL THEN page.floor_id
+               ELSE sqlite_greatest(page.floor_id, coalesce((
+                   SELECT older.local_id
+                   FROM channel_messages AS older INDEXED BY channel_messages_history_date_idx
+                   WHERE older.channel_id = page.channel_id
+                     AND older.deleted = 0
+                     AND older.ttl_period = page.ttl_period
+                     AND older.date < page.full_since - page.skew
+                   ORDER BY older.date DESC, older.local_id DESC
+                   LIMIT 1
+               ), 0))
+           END AS floor_id
+    FROM floored_pages AS page
+), floored_hits AS (
+    SELECT hit.date AS date,
+           3 AS peer_type,
+           hit.channel_id AS peer_id,
+           hit.local_id AS msg_id
+    FROM floored_edges AS edge
+    CROSS JOIN channel_messages AS hit
+    WHERE hit.rowid IN (
+          SELECT cm.rowid
+          FROM channel_messages AS cm INDEXED BY channel_messages_gif_local_idx
+          WHERE cm.channel_id = edge.channel_id
+            AND cm.deleted = false
+            AND cm.action_type = 0
+            AND (cm.media_kinds & 8) <> 0
+            AND cm.ttl_period = edge.ttl_period
+            AND (cm.expires_at IS NULL OR cm.expires_at > sqlite_now_unix_micros())
+            AND cm.date >= edge.live_after
+            AND cm.date <= sqlc.arg(tie_hi)
+            AND (sqlc.arg(has_cursor) = false
+                 OR cm.date < sqlc.arg(tie_lo)
+                 OR (3, cm.channel_id, cm.local_id)
+                     < (sqlc.arg(offset_peer_type), sqlc.arg(offset_peer_id),
+                        sqlc.arg(offset_id)))
+            AND cm.local_id + 0 > edge.floor_id
+            AND cm.local_id + 0 <= edge.ceiling_id
           ORDER BY cm.date DESC, cm.local_id DESC
           LIMIT sqlc.arg(lim)
       )
@@ -124,6 +230,8 @@ FROM (
     SELECT * FROM group_hits
     UNION ALL
     SELECT * FROM post_hits
+    UNION ALL
+    SELECT * FROM floored_hits
 ) AS hits
 ORDER BY date DESC, peer_type DESC, peer_id DESC, msg_id DESC
 LIMIT sqlc.arg(lim);

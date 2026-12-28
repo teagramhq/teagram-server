@@ -57,10 +57,10 @@ type mediaPlanNode struct {
 // messageAccess sums what a plan read from the two message tables, and lists
 // how it read them.
 func (n mediaPlanNode) messageAccess(rows *float64, access *[]string) {
-	// The history floor lookup (alias above) is bounded on its own: it reads the
-	// one post after the floor.
+	// The lookups that turn a date into a post id (expired, newer, older) are
+	// bounded on their own: each reads one post.
 	if n.RelationName == "messages" || n.RelationName == "channel_messages" {
-		if strings.HasPrefix(n.Alias, "above") {
+		if strings.HasPrefix(n.Alias, "expired") || strings.HasPrefix(n.Alias, "newer") || strings.HasPrefix(n.Alias, "older") {
 			if read := n.Rows + n.Filtered + n.Rechecked; read > 1 {
 				*rows += read * n.Loops
 			}
@@ -239,15 +239,11 @@ func TestSearchGlobalMediaPlansReadOnlyThePage(t *testing.T) {
 		       FROM generate_series(1, $3::int * 1000) AS n`, args: []any{caller.ID, peer.ID, links}},
 		{sql: `INSERT INTO channels (id, title, creator_id)
 		       SELECT 7000000 + n, 'Plan channel', $1 FROM generate_series(1, $2::int) AS n`, args: []any{peer.ID, channels}},
-		{sql: `INSERT INTO channel_state (channel_id) SELECT 7000000 + n FROM generate_series(1, $1::int) AS n`, args: []any{channels}},
+		// Above every id seeded below, as posting would have left it.
+		{sql: `INSERT INTO channel_state (channel_id, next_local_id) SELECT 7000000 + n, 2000 FROM generate_series(1, $1::int) AS n`, args: []any{channels}},
 		{sql: `INSERT INTO channel_participants (channel_id, user_id, available_min_id)
-		       SELECT 7000000 + n, $1, CASE WHEN n % 2 = 0 THEN 10 ELSE 0 END
+		       SELECT 7000000 + n, $1, CASE WHEN n % 2 = 0 THEN 110 ELSE 0 END
 		       FROM generate_series(1, $2::int) AS n`, args: []any{caller.ID, channels}},
-		{sql: `INSERT INTO channel_messages (channel_id, local_id, from_id, message, file_id, date)
-		       SELECT 7000000 + c, p, $1, 'plan post', (SELECT max(id) FROM files),
-		              now() - make_interval(secs => 200000 - p * 600)
-		       FROM generate_series(1, $2::int) AS c CROSS JOIN generate_series(1, $3::int) AS p`,
-			args: []any{peer.ID, channels, postsPerChannel}},
 		// Disappearing media the sweeper has not reached yet: a large corpus of
 		// expired documents of every lifetime in the private chat, the group and
 		// every channel, and a few live voice messages.
@@ -263,12 +259,21 @@ func TestSearchGlobalMediaPlansReadOnlyThePage(t *testing.T) {
 		       FROM generate_series(1, 30000) AS n
 		       CROSS JOIN LATERAL (SELECT (ARRAY[86400, 604800, 2592000])[1 + n % 3] AS period) AS p`,
 			args: []any{caller.ID, peer.ID, chat.ID}},
+		// Posts are numbered as they are dated: the expired ones come first, then
+		// the live photos from id 101.
 		{sql: `INSERT INTO channel_messages (channel_id, local_id, from_id, message, file_id, date, ttl_period, expires_at)
-		       SELECT 7000000 + c, 1000 + m, $1, 'gone', (SELECT id FROM files WHERE file_name = 'gone.txt'),
-		              now() - interval '2 days' - make_interval(secs => p.period + m), p.period, now() - interval '2 days' - make_interval(secs => m)
+		       SELECT 7000000 + c, m, $1, 'gone', (SELECT id FROM files WHERE file_name = 'gone.txt'),
+		              now() - interval '2 days' - make_interval(secs => p.period + 30 - m), p.period, now() - interval '2 days' - make_interval(secs => 30 - m)
 		       FROM generate_series(1, $2::int) AS c CROSS JOIN generate_series(1, 30) AS m
-		       CROSS JOIN LATERAL (SELECT (ARRAY[86400, 604800, 2592000])[1 + m % 3] AS period) AS p`,
+		       CROSS JOIN LATERAL (SELECT (ARRAY[2592000, 604800, 86400])[1 + (m - 1) / 10] AS period) AS p
+		       ORDER BY c, m`,
 			args: []any{peer.ID, channels}},
+		{sql: `INSERT INTO channel_messages (channel_id, local_id, from_id, message, file_id, date)
+		       SELECT 7000000 + c, 100 + p, $1, 'plan post', (SELECT id FROM files WHERE file_name = 'photo.jpg'),
+		              now() - make_interval(secs => 200000 - p * 600)
+		       FROM generate_series(1, $2::int) AS c CROSS JOIN generate_series(1, $3::int) AS p
+		       ORDER BY c, p`,
+			args: []any{peer.ID, channels, postsPerChannel}},
 		{sql: `INSERT INTO messages (owner_id, local_id, peer_type, peer_id, from_id, message, out, file_id, date, ttl_period, expires_at)
 		       SELECT $1, 400000 + n, 1, $2, $2, 'live', false, (SELECT id FROM files WHERE file_name = 'live.ogg'),
 		              now() - make_interval(secs => n), 604800, now() - make_interval(secs => n - 604800)
@@ -292,12 +297,13 @@ func TestSearchGlobalMediaPlansReadOnlyThePage(t *testing.T) {
 	// Rows of the two message tables a page may read. A filter without a live
 	// match reads none, however many expired rows of its kind are waiting for
 	// the sweeper. Each source that has matches reads at most its limit, and the
-	// channels one limit each.
+	// channels one limit each; a channel joined late reads its newest ids and
+	// then the same ones again with their neighbours.
 	maxRows := map[string]float64{
 		// The live voice messages are documents too.
 		"document": liveVoices, "gif": 0, "voice": liveVoices, "music": 0,
 		"link":        links,
-		"photo_video": 2*limit + channels*limit,
+		"photo_video": 2*limit + channels/2*limit + channels/2*(2*limit+1),
 	}
 	names := make([]string, 0, len(queries))
 	for name := range queries {
@@ -359,6 +365,17 @@ func TestSearchGlobalMediaPlansReadOnlyThePage(t *testing.T) {
 				}
 			}
 		}
+	}
+
+	// The words are found above the floor of the channels joined late, too.
+	hits, err := s.SearchGlobalMedia(ctx, caller.ID, store.MediaSearchFilterPhoto, "post", nil, limit)
+	if err != nil {
+		t.Fatalf("search the channels: %v", err)
+	}
+	if !slices.ContainsFunc(hits, func(h store.GlobalSearchHit) bool {
+		return h.PeerType == store.PeerTypeChannel && h.PeerID%2 == 0
+	}) {
+		t.Fatalf("no hit in a channel joined late: %v", keysOf(hits))
 	}
 
 	assertMediaTextPlans(t, ctx, conn, caller.ID, peer.ID, chat.ID, base, paged)
@@ -552,9 +569,10 @@ func mediaPageQueries(ctx context.Context) map[string]func(*db.Queries, db.Searc
 	}
 }
 
-// A member who joins right after a channel filled with files reads none of them:
-// no filter's cost grows with the hidden posts. SQLite's VM steps are counted
-// in the sqlite package; here it only has to seek the visible posts.
+// A member who joins right after a channel filled with files reads none of them,
+// also when a post above the floor is dated before all of them: no filter's cost
+// grows with the hidden posts. SQLite's VM steps are counted in the sqlite
+// package; here it only has to seek the visible posts by id.
 func TestSearchGlobalMediaCostDoesNotGrowWithHiddenHistory(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
@@ -563,14 +581,16 @@ func TestSearchGlobalMediaCostDoesNotGrowWithHiddenHistory(t *testing.T) {
 			"owner_id": int64(1), "has_cursor": false, "tie_lo": time.Unix(0, 0), "tie_hi": time.Now(),
 			"offset_peer_type": int16(0), "offset_peer_id": int64(0), "offset_id": int64(0), "lim": int32(20),
 		})
-		if plan := strings.Join(details, "\n"); !strings.Contains(plan, "SEARCH above USING INDEX sqlite_autoindex_channel_messages_1 (channel_id=? AND local_id=?)") {
-			t.Errorf("the channel ranges do not start from the post after the floor:\n%s", plan)
+		plan := strings.Join(details, "\n")
+		if !strings.Contains(plan, "channel_messages_document_local_idx (channel_id=? AND ttl_period=? AND <expr>>? AND <expr><?)") {
+			t.Errorf("the channels joined late are not read by post id:\n%s", plan)
 		}
 		return
 	}
 
 	// cost seeds a channel with hidden posts that match every filter, then three
-	// visible posts that match none, and explains each filter's first page.
+	// visible posts that match none and one dated before the hidden ones, and
+	// explains each filter's first page.
 	cost := func(hidden int) map[string]int {
 		dsn := pgtest.DSN(t)
 		s := openStore(t, dsn)
@@ -592,15 +612,18 @@ func TestSearchGlobalMediaCostDoesNotGrowWithHiddenHistory(t *testing.T) {
 			              ($1, 2, 1, 'video/mp4', 'all.mp4', true, 'document', NULL, NULL,
 			               ARRAY['send_videos', 'send_gifs', 'send_voices', 'send_audios'])`, args: []any{peer.ID}},
 			{sql: `INSERT INTO channels (id, title, creator_id) VALUES ($1, 'Hidden', $2)`, args: []any{channelID, peer.ID}},
-			{sql: `INSERT INTO channel_state (channel_id, next_local_id) VALUES ($1, $2)`, args: []any{channelID, hidden + 4}},
-			{sql: `INSERT INTO channel_messages (channel_id, local_id, from_id, message, file_id)
+			{sql: `INSERT INTO channel_state (channel_id, next_local_id) VALUES ($1, $2)`, args: []any{channelID, hidden + 5}},
+			{sql: `INSERT INTO channel_messages (channel_id, local_id, from_id, message, file_id, date)
 			       SELECT $1, n, $2, 'see www.example.org',
-			              (SELECT id FROM files WHERE file_name = CASE WHEN n % 2 = 0 THEN 'photo.jpg' ELSE 'all.mp4' END)
+			              (SELECT id FROM files WHERE file_name = CASE WHEN n % 2 = 0 THEN 'photo.jpg' ELSE 'all.mp4' END),
+			              now() - interval '1 hour' + make_interval(secs => n * 0.001)
 			       FROM generate_series(1, $3::int) AS n`, args: []any{channelID, peer.ID, hidden}},
 			{sql: `INSERT INTO channel_participants (channel_id, user_id, available_min_id) VALUES ($1, $2, $3)`,
 				args: []any{channelID, caller.ID, hidden}},
 			{sql: `INSERT INTO channel_messages (channel_id, local_id, from_id, message)
 			       SELECT $1, $3::int + n, $2, 'hello' FROM generate_series(1, 3) AS n`, args: []any{channelID, peer.ID, hidden}},
+			{sql: `INSERT INTO channel_messages (channel_id, local_id, from_id, message, date)
+			       VALUES ($1, $3::int + 4, $2, 'late', now() - interval '2 hours')`, args: []any{channelID, peer.ID, hidden}},
 			{sql: `VACUUM ANALYZE`},
 		} {
 			if _, err := conn.Exec(ctx, seed.sql, seed.args...); err != nil {
@@ -649,6 +672,92 @@ func TestSearchGlobalMediaCostDoesNotGrowWithHiddenHistory(t *testing.T) {
 	for name, blocks := range many {
 		if blocks > few[name]+16 {
 			t.Errorf("%s reads %d shared blocks past 500 hidden posts and %d past 8,000", name, few[name], blocks)
+		}
+	}
+}
+
+// A page of a channel joined late costs the page, not the history above the
+// floor: the newest page and one deep behind a cursor read a page of 8,000
+// files, and no more blocks than of 500. On a small channel the planner may
+// read all its matches and sort them, as it does for a member who sees all.
+func TestSearchGlobalMediaCostDoesNotGrowWithVisibleHistory(t *testing.T) {
+	t.Parallel()
+	if os.Getenv("TG_DIALECT") == "sqlite" {
+		t.Skip("SQLite reads the same ranges; TestSearchGlobalMediaCostDoesNotGrowWithHiddenHistory checks its plan")
+	}
+	ctx := context.Background()
+	const channelID, floor, limit = 7999996, 10, 20
+	cost := func(files int) map[string]int {
+		dsn := pgtest.DSN(t)
+		s := openStore(t, dsn)
+		caller := mustUser(t, s, "+15551348501")
+		peer := mustUser(t, s, "+15551348502")
+		conn, err := pgx.Connect(ctx, dsn)
+		if err != nil {
+			t.Fatalf("connect: %v", err)
+		}
+		t.Cleanup(func() { _ = conn.Close(context.Background()) }) //nolint:errcheck // best-effort close
+		// The posts are one second apart and end now.
+		for _, seed := range []struct {
+			sql  string
+			args []any
+		}{
+			{sql: `ALTER TABLE channel_messages DISABLE TRIGGER channel_messages_summary_maintain`},
+			{sql: `INSERT INTO files (uploader_id, access_hash, size, mime_type, file_name, stored, subtype_rights)
+			       VALUES ($1, 1, 1, 'text/plain', 'doc.txt', true, ARRAY[]::text[])`, args: []any{peer.ID}},
+			{sql: `INSERT INTO channels (id, title, creator_id) VALUES ($1, 'Visible', $2)`, args: []any{channelID, peer.ID}},
+			{sql: `INSERT INTO channel_state (channel_id, next_local_id) VALUES ($1, $2)`, args: []any{channelID, floor + files + 1}},
+			{sql: `INSERT INTO channel_participants (channel_id, user_id, available_min_id) VALUES ($1, $2, $3)`,
+				args: []any{channelID, caller.ID, floor}},
+			{sql: `INSERT INTO channel_messages (channel_id, local_id, from_id, message, file_id, date)
+			       SELECT $1, n, $2, 'post', (SELECT max(id) FROM files), now() - make_interval(secs => $3::int - n)
+			       FROM generate_series(1, $3::int) AS n`, args: []any{channelID, peer.ID, floor + files}},
+			{sql: `VACUUM ANALYZE`},
+		} {
+			if _, err := conn.Exec(ctx, seed.sql, seed.args...); err != nil {
+				t.Fatalf("seed %q: %v", seed.sql, err)
+			}
+		}
+		end := pgtype.Timestamptz{Time: time.Date(9999, 1, 1, 0, 0, 0, 0, time.UTC), Valid: true}
+		// Half way down the history above the floor.
+		deep := pgtype.Timestamptz{Time: time.Now().Add(-time.Duration(files/2) * time.Second), Valid: true}
+		first := db.SearchGlobalDocumentsParams{OwnerID: caller.ID, TieLo: end, TieHi: end, Lim: limit}
+		paged := first
+		paged.HasCursor, paged.TieLo, paged.TieHi, paged.OffsetPeerType = true, deep, deep, 1
+		blocks := map[string]int{}
+		for page, params := range map[string]db.SearchGlobalDocumentsParams{"first": first, "deep": paged} {
+			capture := &statementCapture{}
+			if _, err := db.New(capture).SearchGlobalDocuments(ctx, params); !errors.Is(err, errStatementCaptured) {
+				t.Fatalf("capture: %v", err)
+			}
+			var raw []byte
+			if err := conn.QueryRow(ctx, "EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) "+capture.sql, capture.args...).Scan(&raw); err != nil {
+				t.Fatalf("explain: %v", err)
+			}
+			var plans []struct {
+				Plan mediaPlanNode `json:"Plan"`
+			}
+			if err := json.Unmarshal(raw, &plans); err != nil || len(plans) != 1 {
+				t.Fatalf("decode plan: %v", err)
+			}
+			var rows float64
+			var access []string
+			plans[0].Plan.messageAccess(&rows, &access)
+			// The newest ids, then the same ones again with their neighbours.
+			if plans[0].Plan.Rows != limit || (files > 500 && rows > 3*limit) {
+				t.Errorf("%s page of %d files: %.0f posts read for %.0f rows, want %d rows from at most %d posts\n%s",
+					page, files, rows, plans[0].Plan.Rows, limit, 3*limit, strings.Join(access, "\n"))
+			}
+			blocks[page] = plans[0].Plan.Hit + plans[0].Plan.Read
+		}
+		return blocks
+	}
+
+	few, many := cost(500), cost(8000)
+	t.Logf("shared blocks with 500 and 8,000 files: %v and %v", few, many)
+	for page, blocks := range many {
+		if blocks > few[page]+16 {
+			t.Errorf("the %s page reads %d shared blocks of 500 files and %d of 8,000", page, few[page], blocks)
 		}
 	}
 }

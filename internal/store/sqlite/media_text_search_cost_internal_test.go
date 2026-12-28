@@ -157,8 +157,9 @@ func TestMediaSearchPostingCountsFollowTheMessages(t *testing.T) {
 }
 
 // A member who joins right after a channel filled with files pays nothing for
-// them: no filter's steps grow with the hidden posts, and a text no post has
-// looks up no message.
+// them, also when a post above the floor is dated before all of them: no
+// filter's steps grow with the hidden posts, and a text no post has looks up no
+// message.
 func TestMediaSearchCostDoesNotGrowWithHiddenHistory(t *testing.T) {
 	ctx := t.Context()
 	steps := func(hidden int) map[string]int {
@@ -167,7 +168,8 @@ func TestMediaSearchCostDoesNotGrowWithHiddenHistory(t *testing.T) {
 			t.Fatalf("open database: %v", err)
 		}
 		t.Cleanup(func() { closeTestDB(t, db) })
-		// Hidden posts match every filter; the three visible ones match none.
+		// Hidden posts match every filter; the visible ones match none, and the
+		// last of them is dated before the hidden ones.
 		for _, seed := range []string{
 			`UPDATE server_administration SET election_closed = 1 WHERE singleton_id = 1`,
 			`INSERT INTO users (id, kind) VALUES (1, 'human'), (2, 'human')`,
@@ -178,12 +180,14 @@ func TestMediaSearchCostDoesNotGrowWithHiddenHistory(t *testing.T) {
 			`INSERT INTO channels (id, title, creator_id, megagroup) VALUES (9, 'Hidden', 2, false)`,
 			`INSERT INTO channel_state (channel_id, pts, next_local_id) VALUES (9, 1, 1)`,
 			fmt.Sprintf(`WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < %d)
-			 INSERT INTO channel_messages (channel_id, local_id, from_id, message, file_id)
-			 SELECT 9, i, 2, 'www.example.org', 7 + (i %% 2) FROM n`, hidden),
+			 INSERT INTO channel_messages (channel_id, local_id, from_id, message, file_id, date)
+			 SELECT 9, i, 2, 'www.example.org', 7 + (i %% 2), sqlite_now_unix_micros() - 3600000000 + i FROM n`, hidden),
 			fmt.Sprintf(`INSERT INTO channel_participants (channel_id, user_id, role, join_pts, available_min_id)
 			 VALUES (9, 1, 0, 1, %d)`, hidden),
 			fmt.Sprintf(`INSERT INTO channel_messages (channel_id, local_id, from_id, message)
 			 VALUES (9, %d, 2, 'hello'), (9, %d, 2, 'hello'), (9, %d, 2, 'hello')`, hidden+1, hidden+2, hidden+3),
+			fmt.Sprintf(`INSERT INTO channel_messages (channel_id, local_id, from_id, message, date)
+			 VALUES (9, %d, 2, 'late', sqlite_now_unix_micros() - 7200000000)`, hidden+4),
 		} {
 			if _, err := db.ExecContext(ctx, seed); err != nil {
 				t.Fatalf("seed: %v", err)
@@ -209,11 +213,11 @@ func TestMediaSearchCostDoesNotGrowWithHiddenHistory(t *testing.T) {
 		return out
 	}
 
-	few, many := steps(300), steps(1500)
-	t.Logf("VM steps with 300 and 1,500 hidden posts: %v and %v", few, many)
+	few, many := steps(500), steps(8000)
+	t.Logf("VM steps with 500 and 8,000 hidden posts: %v and %v", few, many)
 	for name, used := range many {
 		if used > few[name]+200 {
-			t.Errorf("%s takes %d VM steps past 300 hidden posts and %d past 1,500", name, few[name], used)
+			t.Errorf("%s takes %d VM steps past 500 hidden posts and %d past 8,000", name, few[name], used)
 		}
 	}
 }

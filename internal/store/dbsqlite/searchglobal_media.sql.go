@@ -17,6 +17,47 @@ WITH lifetimes AS (
     UNION ALL SELECT 86400, sqlite_now_unix_micros() - 86400000000
     UNION ALL SELECT 604800, sqlite_now_unix_micros() - 604800000000
     UNION ALL SELECT 2592000, sqlite_now_unix_micros() - 2592000000000
+), floored_spans AS MATERIALIZED (
+    
+    SELECT member.channel_id AS channel_id,
+           lifetime.ttl_period AS ttl_period,
+           lifetime.live_after AS live_after,
+           coalesce(dated.skew, 0) AS skew,
+           
+           sqlite_greatest(
+               member.available_min_id,
+               coalesce((
+                   SELECT expired.local_id
+                   FROM channel_messages AS expired INDEXED BY channel_messages_history_date_idx
+                   WHERE expired.channel_id = member.channel_id
+                     AND expired.deleted = 0
+                     AND expired.ttl_period = lifetime.ttl_period
+                     AND lifetime.ttl_period <> 0
+                     AND expired.date < lifetime.live_after - coalesce(dated.skew, 0)
+                   ORDER BY expired.date DESC, expired.local_id DESC
+                   LIMIT 1
+               ), 0)
+           ) AS floor_id,
+           
+           coalesce((
+               SELECT newer.local_id
+               FROM channel_messages AS newer INDEXED BY channel_messages_history_date_idx
+               WHERE newer.channel_id = member.channel_id
+                 AND newer.deleted = 0
+                 AND newer.ttl_period = lifetime.ttl_period
+                 AND newer.date > ?3 + coalesce(dated.skew, 0)
+                 AND NOT (?2 = false)
+               ORDER BY newer.date, newer.local_id
+               LIMIT 1
+           ), 9223372036854775807) AS ceiling_id
+    FROM channel_participants AS member
+    JOIN users AS viewer ON viewer.id = member.user_id AND viewer.deleted_at IS NULL
+    JOIN channels AS channel ON channel.id = member.channel_id AND channel.deleted_at IS NULL
+    LEFT JOIN channel_post_date_skews AS dated ON dated.channel_id = member.channel_id
+    CROSS JOIN lifetimes AS lifetime
+    WHERE member.user_id = ?4
+      AND member.available_min_id > 0
+      AND (member.banned_until IS NULL OR member.banned_until <= sqlite_now_unix_micros())
 ), private_hits AS (
     SELECT hit.date AS date,
            1 AS peer_type,
@@ -27,7 +68,7 @@ WITH lifetimes AS (
     WHERE hit.rowid IN (
           SELECT m.rowid
           FROM messages AS m INDEXED BY messages_private_document_idx
-          WHERE m.owner_id = ?2
+          WHERE m.owner_id = ?4
             AND m.peer_type = 1
             AND m.deleted = false
             AND (m.media_kinds & 2) <> 0
@@ -35,7 +76,7 @@ WITH lifetimes AS (
             AND m.date > lifetime.live_after
             AND (m.expires_at IS NULL OR m.expires_at > sqlite_now_unix_micros())
             AND m.date <= ?3
-            AND (?4 = false
+            AND (?2 = false
                  OR m.date < ?5
                  OR (1, m.peer_id, m.local_id)
                      < (?6, ?7,
@@ -53,11 +94,11 @@ WITH lifetimes AS (
     FROM chat_participants AS member
     CROSS JOIN lifetimes AS lifetime
     CROSS JOIN messages AS hit
-    WHERE member.user_id = ?2
+    WHERE member.user_id = ?4
       AND hit.rowid IN (
           SELECT m.rowid
           FROM messages AS m INDEXED BY messages_group_document_idx
-          WHERE m.owner_id = ?2
+          WHERE m.owner_id = ?4
             AND m.peer_type = 2
             AND m.peer_id = member.chat_id
             AND m.deleted = false
@@ -66,7 +107,7 @@ WITH lifetimes AS (
             AND m.date > lifetime.live_after
             AND (m.expires_at IS NULL OR m.expires_at > sqlite_now_unix_micros())
             AND m.date <= ?3
-            AND (?4 = false
+            AND (?2 = false
                  OR m.date < ?5
                  OR (2, m.peer_id, m.local_id)
                      < (?6, ?7,
@@ -86,7 +127,8 @@ WITH lifetimes AS (
     JOIN channels AS channel ON channel.id = member.channel_id AND channel.deleted_at IS NULL
     CROSS JOIN lifetimes AS lifetime
     CROSS JOIN channel_messages AS hit
-    WHERE member.user_id = ?2
+    WHERE member.user_id = ?4
+      AND member.available_min_id = 0
       AND (member.banned_until IS NULL OR member.banned_until <= sqlite_now_unix_micros())
       AND hit.rowid IN (
           SELECT cm.rowid
@@ -96,34 +138,98 @@ WITH lifetimes AS (
             AND cm.action_type = 0
             AND (cm.media_kinds & 2) <> 0
             AND cm.ttl_period = lifetime.ttl_period
-            AND cm.local_id > member.available_min_id
-            AND cm.date >= sqlite_greatest(lifetime.live_after, CASE
-                WHEN member.available_min_id = 0 THEN -9223372036854775808
-                ELSE (
-                    SELECT coalesce(
-                        (
-                            SELECT above.date - coalesce(dated.skew, 0)
-                            FROM channel_messages AS above
-                            LEFT JOIN channel_post_date_skews AS dated ON dated.channel_id = above.channel_id
-                            WHERE above.channel_id = state.channel_id
-                              AND above.local_id = member.available_min_id + 1
-                        ),
-                        CASE
-                            WHEN state.next_local_id > member.available_min_id + 1 THEN -9223372036854775808
-                            ELSE 9223372036854775807
-                        END
-                    )
-                    FROM channel_state AS state
-                    WHERE state.channel_id = member.channel_id
-                )
-            END)
+            AND cm.date >= lifetime.live_after
             AND (cm.expires_at IS NULL OR cm.expires_at > sqlite_now_unix_micros())
             AND cm.date <= ?3
-            AND (?4 = false
+            AND (?2 = false
                  OR cm.date < ?5
                  OR (3, cm.channel_id, cm.local_id)
                      < (?6, ?7,
                         ?8))
+          ORDER BY cm.date DESC, cm.local_id DESC
+          LIMIT ?1
+      )
+    ORDER BY hit.date DESC, hit.channel_id DESC, hit.local_id DESC
+    LIMIT ?1
+), floored_pages AS MATERIALIZED (
+    
+    SELECT span.channel_id,
+           span.ttl_period,
+           span.live_after,
+           span.skew,
+           span.floor_id,
+           span.ceiling_id,
+           (
+               SELECT CASE WHEN count(*) = ?1 THEN min(newest.date) END
+               FROM channel_messages AS newest
+               WHERE newest.rowid IN (
+                   SELECT cm.rowid
+                   FROM channel_messages AS cm INDEXED BY channel_messages_document_local_idx
+                   WHERE cm.channel_id = span.channel_id
+                     AND cm.deleted = false
+                     AND cm.action_type = 0
+                     AND (cm.media_kinds & 2) <> 0
+                     AND cm.ttl_period = span.ttl_period
+                     AND (cm.expires_at IS NULL OR cm.expires_at > sqlite_now_unix_micros())
+                     AND cm.date >= span.live_after
+                     AND cm.date <= ?3
+                     AND (?2 = false
+                          OR cm.date < ?5
+                          OR (3, cm.channel_id, cm.local_id)
+                              < (?6, ?7,
+                                 ?8))
+                     AND cm.local_id + 0 > span.floor_id
+                     AND cm.local_id + 0 <= span.ceiling_id
+                   ORDER BY cm.local_id + 0 DESC
+                   LIMIT ?1
+               )
+           ) AS full_since
+    FROM floored_spans AS span
+), floored_edges AS MATERIALIZED (
+    
+    SELECT page.channel_id,
+           page.ttl_period,
+           page.live_after,
+           page.ceiling_id,
+           CASE
+               WHEN page.full_since IS NULL THEN page.floor_id
+               ELSE sqlite_greatest(page.floor_id, coalesce((
+                   SELECT older.local_id
+                   FROM channel_messages AS older INDEXED BY channel_messages_history_date_idx
+                   WHERE older.channel_id = page.channel_id
+                     AND older.deleted = 0
+                     AND older.ttl_period = page.ttl_period
+                     AND older.date < page.full_since - page.skew
+                   ORDER BY older.date DESC, older.local_id DESC
+                   LIMIT 1
+               ), 0))
+           END AS floor_id
+    FROM floored_pages AS page
+), floored_hits AS (
+    SELECT hit.date AS date,
+           3 AS peer_type,
+           hit.channel_id AS peer_id,
+           hit.local_id AS msg_id
+    FROM floored_edges AS edge
+    CROSS JOIN channel_messages AS hit
+    WHERE hit.rowid IN (
+          SELECT cm.rowid
+          FROM channel_messages AS cm INDEXED BY channel_messages_document_local_idx
+          WHERE cm.channel_id = edge.channel_id
+            AND cm.deleted = false
+            AND cm.action_type = 0
+            AND (cm.media_kinds & 2) <> 0
+            AND cm.ttl_period = edge.ttl_period
+            AND (cm.expires_at IS NULL OR cm.expires_at > sqlite_now_unix_micros())
+            AND cm.date >= edge.live_after
+            AND cm.date <= ?3
+            AND (?2 = false
+                 OR cm.date < ?5
+                 OR (3, cm.channel_id, cm.local_id)
+                     < (?6, ?7,
+                        ?8))
+            AND cm.local_id + 0 > edge.floor_id
+            AND cm.local_id + 0 <= edge.ceiling_id
           ORDER BY cm.date DESC, cm.local_id DESC
           LIMIT ?1
       )
@@ -137,6 +243,8 @@ FROM (
     SELECT * FROM group_hits
     UNION ALL
     SELECT * FROM post_hits
+    UNION ALL
+    SELECT * FROM floored_hits
 ) AS hits
 ORDER BY date DESC, peer_type DESC, peer_id DESC, msg_id DESC
 LIMIT ?1;
@@ -144,9 +252,9 @@ LIMIT ?1;
 
 type SearchGlobalDocumentsParams struct {
 	Lim            int32
-	OwnerID        int64
-	TieHi          pgtype.Timestamptz
 	HasCursor      bool
+	TieHi          pgtype.Timestamptz
+	OwnerID        int64
 	TieLo          pgtype.Timestamptz
 	OffsetPeerType int16
 	OffsetPeerID   int64
@@ -175,20 +283,27 @@ type SearchGlobalDocumentsRow struct {
 // expiry, and they have neither a file nor a text to find.
 //
 // tie_hi is an index bound, not only a tie break: without a cursor the caller
-// passes a date past every row. A channel range of a member whose history starts
-// late also stops at the date of the post after their floor, less the channel's
-// channel_post_date_skews, so hidden history is not walked. A post's date is when its
-// transaction began and its id comes later, so dates run slightly out of id
-// order; the skew is the furthest a post has ever been dated behind an earlier
-// one, so no post above the floor is older than that bound, and only hidden
-// posts dated within it are walked. The post after the floor is read by its id;
-// were there no post with that id but later ones, the bound is dropped.
+// passes a date past every row.
+//
+// A member whose history starts late has hidden posts below their floor, and a
+// date range cannot leave them out: a post's date is when its transaction began
+// and its id comes later, so dates run slightly out of id order. Those channels
+// are read by id above the floor, from partial indexes keyed by id, so no hidden
+// post is read however the dates fall. Those indexes hold local_id + 0, so that
+// the range can come from them only, never from the primary key with the kind
+// filtered afterwards. channel_post_date_skews keeps the
+// furthest a post has ever been dated behind an earlier one. So the newest
+// matching ids are taken first; no id can outrank them once it is older than the
+// oldest date among them by more than that skew; and the ids above that bound
+// are ordered by date. The channel's date index turns each date into an id bound
+// with one row, also above the expired posts and, behind a cursor, below the
+// posts already served.
 func (q *Queries) SearchGlobalDocuments(ctx context.Context, arg SearchGlobalDocumentsParams) ([]SearchGlobalDocumentsRow, error) {
 	rows, err := q.db.QueryContext(ctx, searchGlobalDocuments,
 		arg.Lim,
-		arg.OwnerID,
-		arg.TieHi,
 		arg.HasCursor,
+		arg.TieHi,
+		arg.OwnerID,
 		arg.TieLo,
 		arg.OffsetPeerType,
 		arg.OffsetPeerID,
@@ -223,6 +338,47 @@ WITH lifetimes AS (
     UNION ALL SELECT 86400, sqlite_now_unix_micros() - 86400000000
     UNION ALL SELECT 604800, sqlite_now_unix_micros() - 604800000000
     UNION ALL SELECT 2592000, sqlite_now_unix_micros() - 2592000000000
+), floored_spans AS MATERIALIZED (
+    
+    SELECT member.channel_id AS channel_id,
+           lifetime.ttl_period AS ttl_period,
+           lifetime.live_after AS live_after,
+           coalesce(dated.skew, 0) AS skew,
+           
+           sqlite_greatest(
+               member.available_min_id,
+               coalesce((
+                   SELECT expired.local_id
+                   FROM channel_messages AS expired INDEXED BY channel_messages_history_date_idx
+                   WHERE expired.channel_id = member.channel_id
+                     AND expired.deleted = 0
+                     AND expired.ttl_period = lifetime.ttl_period
+                     AND lifetime.ttl_period <> 0
+                     AND expired.date < lifetime.live_after - coalesce(dated.skew, 0)
+                   ORDER BY expired.date DESC, expired.local_id DESC
+                   LIMIT 1
+               ), 0)
+           ) AS floor_id,
+           
+           coalesce((
+               SELECT newer.local_id
+               FROM channel_messages AS newer INDEXED BY channel_messages_history_date_idx
+               WHERE newer.channel_id = member.channel_id
+                 AND newer.deleted = 0
+                 AND newer.ttl_period = lifetime.ttl_period
+                 AND newer.date > ?3 + coalesce(dated.skew, 0)
+                 AND NOT (?2 = false)
+               ORDER BY newer.date, newer.local_id
+               LIMIT 1
+           ), 9223372036854775807) AS ceiling_id
+    FROM channel_participants AS member
+    JOIN users AS viewer ON viewer.id = member.user_id AND viewer.deleted_at IS NULL
+    JOIN channels AS channel ON channel.id = member.channel_id AND channel.deleted_at IS NULL
+    LEFT JOIN channel_post_date_skews AS dated ON dated.channel_id = member.channel_id
+    CROSS JOIN lifetimes AS lifetime
+    WHERE member.user_id = ?4
+      AND member.available_min_id > 0
+      AND (member.banned_until IS NULL OR member.banned_until <= sqlite_now_unix_micros())
 ), private_hits AS (
     SELECT hit.date AS date,
            1 AS peer_type,
@@ -233,7 +389,7 @@ WITH lifetimes AS (
     WHERE hit.rowid IN (
           SELECT m.rowid
           FROM messages AS m INDEXED BY messages_private_gif_idx
-          WHERE m.owner_id = ?2
+          WHERE m.owner_id = ?4
             AND m.peer_type = 1
             AND m.deleted = false
             AND (m.media_kinds & 8) <> 0
@@ -241,7 +397,7 @@ WITH lifetimes AS (
             AND m.date > lifetime.live_after
             AND (m.expires_at IS NULL OR m.expires_at > sqlite_now_unix_micros())
             AND m.date <= ?3
-            AND (?4 = false
+            AND (?2 = false
                  OR m.date < ?5
                  OR (1, m.peer_id, m.local_id)
                      < (?6, ?7,
@@ -259,11 +415,11 @@ WITH lifetimes AS (
     FROM chat_participants AS member
     CROSS JOIN lifetimes AS lifetime
     CROSS JOIN messages AS hit
-    WHERE member.user_id = ?2
+    WHERE member.user_id = ?4
       AND hit.rowid IN (
           SELECT m.rowid
           FROM messages AS m INDEXED BY messages_group_gif_idx
-          WHERE m.owner_id = ?2
+          WHERE m.owner_id = ?4
             AND m.peer_type = 2
             AND m.peer_id = member.chat_id
             AND m.deleted = false
@@ -272,7 +428,7 @@ WITH lifetimes AS (
             AND m.date > lifetime.live_after
             AND (m.expires_at IS NULL OR m.expires_at > sqlite_now_unix_micros())
             AND m.date <= ?3
-            AND (?4 = false
+            AND (?2 = false
                  OR m.date < ?5
                  OR (2, m.peer_id, m.local_id)
                      < (?6, ?7,
@@ -292,7 +448,8 @@ WITH lifetimes AS (
     JOIN channels AS channel ON channel.id = member.channel_id AND channel.deleted_at IS NULL
     CROSS JOIN lifetimes AS lifetime
     CROSS JOIN channel_messages AS hit
-    WHERE member.user_id = ?2
+    WHERE member.user_id = ?4
+      AND member.available_min_id = 0
       AND (member.banned_until IS NULL OR member.banned_until <= sqlite_now_unix_micros())
       AND hit.rowid IN (
           SELECT cm.rowid
@@ -302,34 +459,98 @@ WITH lifetimes AS (
             AND cm.action_type = 0
             AND (cm.media_kinds & 8) <> 0
             AND cm.ttl_period = lifetime.ttl_period
-            AND cm.local_id > member.available_min_id
-            AND cm.date >= sqlite_greatest(lifetime.live_after, CASE
-                WHEN member.available_min_id = 0 THEN -9223372036854775808
-                ELSE (
-                    SELECT coalesce(
-                        (
-                            SELECT above.date - coalesce(dated.skew, 0)
-                            FROM channel_messages AS above
-                            LEFT JOIN channel_post_date_skews AS dated ON dated.channel_id = above.channel_id
-                            WHERE above.channel_id = state.channel_id
-                              AND above.local_id = member.available_min_id + 1
-                        ),
-                        CASE
-                            WHEN state.next_local_id > member.available_min_id + 1 THEN -9223372036854775808
-                            ELSE 9223372036854775807
-                        END
-                    )
-                    FROM channel_state AS state
-                    WHERE state.channel_id = member.channel_id
-                )
-            END)
+            AND cm.date >= lifetime.live_after
             AND (cm.expires_at IS NULL OR cm.expires_at > sqlite_now_unix_micros())
             AND cm.date <= ?3
-            AND (?4 = false
+            AND (?2 = false
                  OR cm.date < ?5
                  OR (3, cm.channel_id, cm.local_id)
                      < (?6, ?7,
                         ?8))
+          ORDER BY cm.date DESC, cm.local_id DESC
+          LIMIT ?1
+      )
+    ORDER BY hit.date DESC, hit.channel_id DESC, hit.local_id DESC
+    LIMIT ?1
+), floored_pages AS MATERIALIZED (
+    
+    SELECT span.channel_id,
+           span.ttl_period,
+           span.live_after,
+           span.skew,
+           span.floor_id,
+           span.ceiling_id,
+           (
+               SELECT CASE WHEN count(*) = ?1 THEN min(newest.date) END
+               FROM channel_messages AS newest
+               WHERE newest.rowid IN (
+                   SELECT cm.rowid
+                   FROM channel_messages AS cm INDEXED BY channel_messages_gif_local_idx
+                   WHERE cm.channel_id = span.channel_id
+                     AND cm.deleted = false
+                     AND cm.action_type = 0
+                     AND (cm.media_kinds & 8) <> 0
+                     AND cm.ttl_period = span.ttl_period
+                     AND (cm.expires_at IS NULL OR cm.expires_at > sqlite_now_unix_micros())
+                     AND cm.date >= span.live_after
+                     AND cm.date <= ?3
+                     AND (?2 = false
+                          OR cm.date < ?5
+                          OR (3, cm.channel_id, cm.local_id)
+                              < (?6, ?7,
+                                 ?8))
+                     AND cm.local_id + 0 > span.floor_id
+                     AND cm.local_id + 0 <= span.ceiling_id
+                   ORDER BY cm.local_id + 0 DESC
+                   LIMIT ?1
+               )
+           ) AS full_since
+    FROM floored_spans AS span
+), floored_edges AS MATERIALIZED (
+    
+    SELECT page.channel_id,
+           page.ttl_period,
+           page.live_after,
+           page.ceiling_id,
+           CASE
+               WHEN page.full_since IS NULL THEN page.floor_id
+               ELSE sqlite_greatest(page.floor_id, coalesce((
+                   SELECT older.local_id
+                   FROM channel_messages AS older INDEXED BY channel_messages_history_date_idx
+                   WHERE older.channel_id = page.channel_id
+                     AND older.deleted = 0
+                     AND older.ttl_period = page.ttl_period
+                     AND older.date < page.full_since - page.skew
+                   ORDER BY older.date DESC, older.local_id DESC
+                   LIMIT 1
+               ), 0))
+           END AS floor_id
+    FROM floored_pages AS page
+), floored_hits AS (
+    SELECT hit.date AS date,
+           3 AS peer_type,
+           hit.channel_id AS peer_id,
+           hit.local_id AS msg_id
+    FROM floored_edges AS edge
+    CROSS JOIN channel_messages AS hit
+    WHERE hit.rowid IN (
+          SELECT cm.rowid
+          FROM channel_messages AS cm INDEXED BY channel_messages_gif_local_idx
+          WHERE cm.channel_id = edge.channel_id
+            AND cm.deleted = false
+            AND cm.action_type = 0
+            AND (cm.media_kinds & 8) <> 0
+            AND cm.ttl_period = edge.ttl_period
+            AND (cm.expires_at IS NULL OR cm.expires_at > sqlite_now_unix_micros())
+            AND cm.date >= edge.live_after
+            AND cm.date <= ?3
+            AND (?2 = false
+                 OR cm.date < ?5
+                 OR (3, cm.channel_id, cm.local_id)
+                     < (?6, ?7,
+                        ?8))
+            AND cm.local_id + 0 > edge.floor_id
+            AND cm.local_id + 0 <= edge.ceiling_id
           ORDER BY cm.date DESC, cm.local_id DESC
           LIMIT ?1
       )
@@ -343,6 +564,8 @@ FROM (
     SELECT * FROM group_hits
     UNION ALL
     SELECT * FROM post_hits
+    UNION ALL
+    SELECT * FROM floored_hits
 ) AS hits
 ORDER BY date DESC, peer_type DESC, peer_id DESC, msg_id DESC
 LIMIT ?1;
@@ -350,9 +573,9 @@ LIMIT ?1;
 
 type SearchGlobalGifsParams struct {
 	Lim            int32
-	OwnerID        int64
-	TieHi          pgtype.Timestamptz
 	HasCursor      bool
+	TieHi          pgtype.Timestamptz
+	OwnerID        int64
 	TieLo          pgtype.Timestamptz
 	OffsetPeerType int16
 	OffsetPeerID   int64
@@ -369,9 +592,9 @@ type SearchGlobalGifsRow struct {
 func (q *Queries) SearchGlobalGifs(ctx context.Context, arg SearchGlobalGifsParams) ([]SearchGlobalGifsRow, error) {
 	rows, err := q.db.QueryContext(ctx, searchGlobalGifs,
 		arg.Lim,
-		arg.OwnerID,
-		arg.TieHi,
 		arg.HasCursor,
+		arg.TieHi,
+		arg.OwnerID,
 		arg.TieLo,
 		arg.OffsetPeerType,
 		arg.OffsetPeerID,
@@ -406,6 +629,47 @@ WITH lifetimes AS (
     UNION ALL SELECT 86400, sqlite_now_unix_micros() - 86400000000
     UNION ALL SELECT 604800, sqlite_now_unix_micros() - 604800000000
     UNION ALL SELECT 2592000, sqlite_now_unix_micros() - 2592000000000
+), floored_spans AS MATERIALIZED (
+    
+    SELECT member.channel_id AS channel_id,
+           lifetime.ttl_period AS ttl_period,
+           lifetime.live_after AS live_after,
+           coalesce(dated.skew, 0) AS skew,
+           
+           sqlite_greatest(
+               member.available_min_id,
+               coalesce((
+                   SELECT expired.local_id
+                   FROM channel_messages AS expired INDEXED BY channel_messages_history_date_idx
+                   WHERE expired.channel_id = member.channel_id
+                     AND expired.deleted = 0
+                     AND expired.ttl_period = lifetime.ttl_period
+                     AND lifetime.ttl_period <> 0
+                     AND expired.date < lifetime.live_after - coalesce(dated.skew, 0)
+                   ORDER BY expired.date DESC, expired.local_id DESC
+                   LIMIT 1
+               ), 0)
+           ) AS floor_id,
+           
+           coalesce((
+               SELECT newer.local_id
+               FROM channel_messages AS newer INDEXED BY channel_messages_history_date_idx
+               WHERE newer.channel_id = member.channel_id
+                 AND newer.deleted = 0
+                 AND newer.ttl_period = lifetime.ttl_period
+                 AND newer.date > ?3 + coalesce(dated.skew, 0)
+                 AND NOT (?2 = false)
+               ORDER BY newer.date, newer.local_id
+               LIMIT 1
+           ), 9223372036854775807) AS ceiling_id
+    FROM channel_participants AS member
+    JOIN users AS viewer ON viewer.id = member.user_id AND viewer.deleted_at IS NULL
+    JOIN channels AS channel ON channel.id = member.channel_id AND channel.deleted_at IS NULL
+    LEFT JOIN channel_post_date_skews AS dated ON dated.channel_id = member.channel_id
+    CROSS JOIN lifetimes AS lifetime
+    WHERE member.user_id = ?4
+      AND member.available_min_id > 0
+      AND (member.banned_until IS NULL OR member.banned_until <= sqlite_now_unix_micros())
 ), private_hits AS (
     SELECT hit.date AS date,
            1 AS peer_type,
@@ -416,7 +680,7 @@ WITH lifetimes AS (
     WHERE hit.rowid IN (
           SELECT m.rowid
           FROM messages AS m INDEXED BY messages_private_link_idx
-          WHERE m.owner_id = ?2
+          WHERE m.owner_id = ?4
             AND m.peer_type = 1
             AND m.deleted = false
             AND sqlite_message_has_url(m.message)
@@ -424,7 +688,7 @@ WITH lifetimes AS (
             AND m.date > lifetime.live_after
             AND (m.expires_at IS NULL OR m.expires_at > sqlite_now_unix_micros())
             AND m.date <= ?3
-            AND (?4 = false
+            AND (?2 = false
                  OR m.date < ?5
                  OR (1, m.peer_id, m.local_id)
                      < (?6, ?7,
@@ -442,11 +706,11 @@ WITH lifetimes AS (
     FROM chat_participants AS member
     CROSS JOIN lifetimes AS lifetime
     CROSS JOIN messages AS hit
-    WHERE member.user_id = ?2
+    WHERE member.user_id = ?4
       AND hit.rowid IN (
           SELECT m.rowid
           FROM messages AS m INDEXED BY messages_group_link_idx
-          WHERE m.owner_id = ?2
+          WHERE m.owner_id = ?4
             AND m.peer_type = 2
             AND m.peer_id = member.chat_id
             AND m.deleted = false
@@ -455,7 +719,7 @@ WITH lifetimes AS (
             AND m.date > lifetime.live_after
             AND (m.expires_at IS NULL OR m.expires_at > sqlite_now_unix_micros())
             AND m.date <= ?3
-            AND (?4 = false
+            AND (?2 = false
                  OR m.date < ?5
                  OR (2, m.peer_id, m.local_id)
                      < (?6, ?7,
@@ -475,7 +739,8 @@ WITH lifetimes AS (
     JOIN channels AS channel ON channel.id = member.channel_id AND channel.deleted_at IS NULL
     CROSS JOIN lifetimes AS lifetime
     CROSS JOIN channel_messages AS hit
-    WHERE member.user_id = ?2
+    WHERE member.user_id = ?4
+      AND member.available_min_id = 0
       AND (member.banned_until IS NULL OR member.banned_until <= sqlite_now_unix_micros())
       AND hit.rowid IN (
           SELECT cm.rowid
@@ -485,34 +750,98 @@ WITH lifetimes AS (
             AND cm.action_type = 0
             AND sqlite_message_has_url(cm.message)
             AND cm.ttl_period = lifetime.ttl_period
-            AND cm.local_id > member.available_min_id
-            AND cm.date >= sqlite_greatest(lifetime.live_after, CASE
-                WHEN member.available_min_id = 0 THEN -9223372036854775808
-                ELSE (
-                    SELECT coalesce(
-                        (
-                            SELECT above.date - coalesce(dated.skew, 0)
-                            FROM channel_messages AS above
-                            LEFT JOIN channel_post_date_skews AS dated ON dated.channel_id = above.channel_id
-                            WHERE above.channel_id = state.channel_id
-                              AND above.local_id = member.available_min_id + 1
-                        ),
-                        CASE
-                            WHEN state.next_local_id > member.available_min_id + 1 THEN -9223372036854775808
-                            ELSE 9223372036854775807
-                        END
-                    )
-                    FROM channel_state AS state
-                    WHERE state.channel_id = member.channel_id
-                )
-            END)
+            AND cm.date >= lifetime.live_after
             AND (cm.expires_at IS NULL OR cm.expires_at > sqlite_now_unix_micros())
             AND cm.date <= ?3
-            AND (?4 = false
+            AND (?2 = false
                  OR cm.date < ?5
                  OR (3, cm.channel_id, cm.local_id)
                      < (?6, ?7,
                         ?8))
+          ORDER BY cm.date DESC, cm.local_id DESC
+          LIMIT ?1
+      )
+    ORDER BY hit.date DESC, hit.channel_id DESC, hit.local_id DESC
+    LIMIT ?1
+), floored_pages AS MATERIALIZED (
+    
+    SELECT span.channel_id,
+           span.ttl_period,
+           span.live_after,
+           span.skew,
+           span.floor_id,
+           span.ceiling_id,
+           (
+               SELECT CASE WHEN count(*) = ?1 THEN min(newest.date) END
+               FROM channel_messages AS newest
+               WHERE newest.rowid IN (
+                   SELECT cm.rowid
+                   FROM channel_messages AS cm INDEXED BY channel_messages_link_local_idx
+                   WHERE cm.channel_id = span.channel_id
+                     AND cm.deleted = false
+                     AND cm.action_type = 0
+                     AND sqlite_message_has_url(cm.message)
+                     AND cm.ttl_period = span.ttl_period
+                     AND (cm.expires_at IS NULL OR cm.expires_at > sqlite_now_unix_micros())
+                     AND cm.date >= span.live_after
+                     AND cm.date <= ?3
+                     AND (?2 = false
+                          OR cm.date < ?5
+                          OR (3, cm.channel_id, cm.local_id)
+                              < (?6, ?7,
+                                 ?8))
+                     AND cm.local_id + 0 > span.floor_id
+                     AND cm.local_id + 0 <= span.ceiling_id
+                   ORDER BY cm.local_id + 0 DESC
+                   LIMIT ?1
+               )
+           ) AS full_since
+    FROM floored_spans AS span
+), floored_edges AS MATERIALIZED (
+    
+    SELECT page.channel_id,
+           page.ttl_period,
+           page.live_after,
+           page.ceiling_id,
+           CASE
+               WHEN page.full_since IS NULL THEN page.floor_id
+               ELSE sqlite_greatest(page.floor_id, coalesce((
+                   SELECT older.local_id
+                   FROM channel_messages AS older INDEXED BY channel_messages_history_date_idx
+                   WHERE older.channel_id = page.channel_id
+                     AND older.deleted = 0
+                     AND older.ttl_period = page.ttl_period
+                     AND older.date < page.full_since - page.skew
+                   ORDER BY older.date DESC, older.local_id DESC
+                   LIMIT 1
+               ), 0))
+           END AS floor_id
+    FROM floored_pages AS page
+), floored_hits AS (
+    SELECT hit.date AS date,
+           3 AS peer_type,
+           hit.channel_id AS peer_id,
+           hit.local_id AS msg_id
+    FROM floored_edges AS edge
+    CROSS JOIN channel_messages AS hit
+    WHERE hit.rowid IN (
+          SELECT cm.rowid
+          FROM channel_messages AS cm INDEXED BY channel_messages_link_local_idx
+          WHERE cm.channel_id = edge.channel_id
+            AND cm.deleted = false
+            AND cm.action_type = 0
+            AND sqlite_message_has_url(cm.message)
+            AND cm.ttl_period = edge.ttl_period
+            AND (cm.expires_at IS NULL OR cm.expires_at > sqlite_now_unix_micros())
+            AND cm.date >= edge.live_after
+            AND cm.date <= ?3
+            AND (?2 = false
+                 OR cm.date < ?5
+                 OR (3, cm.channel_id, cm.local_id)
+                     < (?6, ?7,
+                        ?8))
+            AND cm.local_id + 0 > edge.floor_id
+            AND cm.local_id + 0 <= edge.ceiling_id
           ORDER BY cm.date DESC, cm.local_id DESC
           LIMIT ?1
       )
@@ -526,6 +855,8 @@ FROM (
     SELECT * FROM group_hits
     UNION ALL
     SELECT * FROM post_hits
+    UNION ALL
+    SELECT * FROM floored_hits
 ) AS hits
 ORDER BY date DESC, peer_type DESC, peer_id DESC, msg_id DESC
 LIMIT ?1;
@@ -533,9 +864,9 @@ LIMIT ?1;
 
 type SearchGlobalLinksParams struct {
 	Lim            int32
-	OwnerID        int64
-	TieHi          pgtype.Timestamptz
 	HasCursor      bool
+	TieHi          pgtype.Timestamptz
+	OwnerID        int64
 	TieLo          pgtype.Timestamptz
 	OffsetPeerType int16
 	OffsetPeerID   int64
@@ -552,9 +883,9 @@ type SearchGlobalLinksRow struct {
 func (q *Queries) SearchGlobalLinks(ctx context.Context, arg SearchGlobalLinksParams) ([]SearchGlobalLinksRow, error) {
 	rows, err := q.db.QueryContext(ctx, searchGlobalLinks,
 		arg.Lim,
-		arg.OwnerID,
-		arg.TieHi,
 		arg.HasCursor,
+		arg.TieHi,
+		arg.OwnerID,
 		arg.TieLo,
 		arg.OffsetPeerType,
 		arg.OffsetPeerID,
@@ -995,6 +1326,47 @@ WITH lifetimes AS (
     UNION ALL SELECT 86400, sqlite_now_unix_micros() - 86400000000
     UNION ALL SELECT 604800, sqlite_now_unix_micros() - 604800000000
     UNION ALL SELECT 2592000, sqlite_now_unix_micros() - 2592000000000
+), floored_spans AS MATERIALIZED (
+    
+    SELECT member.channel_id AS channel_id,
+           lifetime.ttl_period AS ttl_period,
+           lifetime.live_after AS live_after,
+           coalesce(dated.skew, 0) AS skew,
+           
+           sqlite_greatest(
+               member.available_min_id,
+               coalesce((
+                   SELECT expired.local_id
+                   FROM channel_messages AS expired INDEXED BY channel_messages_history_date_idx
+                   WHERE expired.channel_id = member.channel_id
+                     AND expired.deleted = 0
+                     AND expired.ttl_period = lifetime.ttl_period
+                     AND lifetime.ttl_period <> 0
+                     AND expired.date < lifetime.live_after - coalesce(dated.skew, 0)
+                   ORDER BY expired.date DESC, expired.local_id DESC
+                   LIMIT 1
+               ), 0)
+           ) AS floor_id,
+           
+           coalesce((
+               SELECT newer.local_id
+               FROM channel_messages AS newer INDEXED BY channel_messages_history_date_idx
+               WHERE newer.channel_id = member.channel_id
+                 AND newer.deleted = 0
+                 AND newer.ttl_period = lifetime.ttl_period
+                 AND newer.date > ?3 + coalesce(dated.skew, 0)
+                 AND NOT (?2 = false)
+               ORDER BY newer.date, newer.local_id
+               LIMIT 1
+           ), 9223372036854775807) AS ceiling_id
+    FROM channel_participants AS member
+    JOIN users AS viewer ON viewer.id = member.user_id AND viewer.deleted_at IS NULL
+    JOIN channels AS channel ON channel.id = member.channel_id AND channel.deleted_at IS NULL
+    LEFT JOIN channel_post_date_skews AS dated ON dated.channel_id = member.channel_id
+    CROSS JOIN lifetimes AS lifetime
+    WHERE member.user_id = ?4
+      AND member.available_min_id > 0
+      AND (member.banned_until IS NULL OR member.banned_until <= sqlite_now_unix_micros())
 ), private_hits AS (
     SELECT hit.date AS date,
            1 AS peer_type,
@@ -1005,7 +1377,7 @@ WITH lifetimes AS (
     WHERE hit.rowid IN (
           SELECT m.rowid
           FROM messages AS m INDEXED BY messages_private_music_idx
-          WHERE m.owner_id = ?2
+          WHERE m.owner_id = ?4
             AND m.peer_type = 1
             AND m.deleted = false
             AND (m.media_kinds & 64) <> 0
@@ -1013,7 +1385,7 @@ WITH lifetimes AS (
             AND m.date > lifetime.live_after
             AND (m.expires_at IS NULL OR m.expires_at > sqlite_now_unix_micros())
             AND m.date <= ?3
-            AND (?4 = false
+            AND (?2 = false
                  OR m.date < ?5
                  OR (1, m.peer_id, m.local_id)
                      < (?6, ?7,
@@ -1031,11 +1403,11 @@ WITH lifetimes AS (
     FROM chat_participants AS member
     CROSS JOIN lifetimes AS lifetime
     CROSS JOIN messages AS hit
-    WHERE member.user_id = ?2
+    WHERE member.user_id = ?4
       AND hit.rowid IN (
           SELECT m.rowid
           FROM messages AS m INDEXED BY messages_group_music_idx
-          WHERE m.owner_id = ?2
+          WHERE m.owner_id = ?4
             AND m.peer_type = 2
             AND m.peer_id = member.chat_id
             AND m.deleted = false
@@ -1044,7 +1416,7 @@ WITH lifetimes AS (
             AND m.date > lifetime.live_after
             AND (m.expires_at IS NULL OR m.expires_at > sqlite_now_unix_micros())
             AND m.date <= ?3
-            AND (?4 = false
+            AND (?2 = false
                  OR m.date < ?5
                  OR (2, m.peer_id, m.local_id)
                      < (?6, ?7,
@@ -1064,7 +1436,8 @@ WITH lifetimes AS (
     JOIN channels AS channel ON channel.id = member.channel_id AND channel.deleted_at IS NULL
     CROSS JOIN lifetimes AS lifetime
     CROSS JOIN channel_messages AS hit
-    WHERE member.user_id = ?2
+    WHERE member.user_id = ?4
+      AND member.available_min_id = 0
       AND (member.banned_until IS NULL OR member.banned_until <= sqlite_now_unix_micros())
       AND hit.rowid IN (
           SELECT cm.rowid
@@ -1074,34 +1447,98 @@ WITH lifetimes AS (
             AND cm.action_type = 0
             AND (cm.media_kinds & 64) <> 0
             AND cm.ttl_period = lifetime.ttl_period
-            AND cm.local_id > member.available_min_id
-            AND cm.date >= sqlite_greatest(lifetime.live_after, CASE
-                WHEN member.available_min_id = 0 THEN -9223372036854775808
-                ELSE (
-                    SELECT coalesce(
-                        (
-                            SELECT above.date - coalesce(dated.skew, 0)
-                            FROM channel_messages AS above
-                            LEFT JOIN channel_post_date_skews AS dated ON dated.channel_id = above.channel_id
-                            WHERE above.channel_id = state.channel_id
-                              AND above.local_id = member.available_min_id + 1
-                        ),
-                        CASE
-                            WHEN state.next_local_id > member.available_min_id + 1 THEN -9223372036854775808
-                            ELSE 9223372036854775807
-                        END
-                    )
-                    FROM channel_state AS state
-                    WHERE state.channel_id = member.channel_id
-                )
-            END)
+            AND cm.date >= lifetime.live_after
             AND (cm.expires_at IS NULL OR cm.expires_at > sqlite_now_unix_micros())
             AND cm.date <= ?3
-            AND (?4 = false
+            AND (?2 = false
                  OR cm.date < ?5
                  OR (3, cm.channel_id, cm.local_id)
                      < (?6, ?7,
                         ?8))
+          ORDER BY cm.date DESC, cm.local_id DESC
+          LIMIT ?1
+      )
+    ORDER BY hit.date DESC, hit.channel_id DESC, hit.local_id DESC
+    LIMIT ?1
+), floored_pages AS MATERIALIZED (
+    
+    SELECT span.channel_id,
+           span.ttl_period,
+           span.live_after,
+           span.skew,
+           span.floor_id,
+           span.ceiling_id,
+           (
+               SELECT CASE WHEN count(*) = ?1 THEN min(newest.date) END
+               FROM channel_messages AS newest
+               WHERE newest.rowid IN (
+                   SELECT cm.rowid
+                   FROM channel_messages AS cm INDEXED BY channel_messages_music_local_idx
+                   WHERE cm.channel_id = span.channel_id
+                     AND cm.deleted = false
+                     AND cm.action_type = 0
+                     AND (cm.media_kinds & 64) <> 0
+                     AND cm.ttl_period = span.ttl_period
+                     AND (cm.expires_at IS NULL OR cm.expires_at > sqlite_now_unix_micros())
+                     AND cm.date >= span.live_after
+                     AND cm.date <= ?3
+                     AND (?2 = false
+                          OR cm.date < ?5
+                          OR (3, cm.channel_id, cm.local_id)
+                              < (?6, ?7,
+                                 ?8))
+                     AND cm.local_id + 0 > span.floor_id
+                     AND cm.local_id + 0 <= span.ceiling_id
+                   ORDER BY cm.local_id + 0 DESC
+                   LIMIT ?1
+               )
+           ) AS full_since
+    FROM floored_spans AS span
+), floored_edges AS MATERIALIZED (
+    
+    SELECT page.channel_id,
+           page.ttl_period,
+           page.live_after,
+           page.ceiling_id,
+           CASE
+               WHEN page.full_since IS NULL THEN page.floor_id
+               ELSE sqlite_greatest(page.floor_id, coalesce((
+                   SELECT older.local_id
+                   FROM channel_messages AS older INDEXED BY channel_messages_history_date_idx
+                   WHERE older.channel_id = page.channel_id
+                     AND older.deleted = 0
+                     AND older.ttl_period = page.ttl_period
+                     AND older.date < page.full_since - page.skew
+                   ORDER BY older.date DESC, older.local_id DESC
+                   LIMIT 1
+               ), 0))
+           END AS floor_id
+    FROM floored_pages AS page
+), floored_hits AS (
+    SELECT hit.date AS date,
+           3 AS peer_type,
+           hit.channel_id AS peer_id,
+           hit.local_id AS msg_id
+    FROM floored_edges AS edge
+    CROSS JOIN channel_messages AS hit
+    WHERE hit.rowid IN (
+          SELECT cm.rowid
+          FROM channel_messages AS cm INDEXED BY channel_messages_music_local_idx
+          WHERE cm.channel_id = edge.channel_id
+            AND cm.deleted = false
+            AND cm.action_type = 0
+            AND (cm.media_kinds & 64) <> 0
+            AND cm.ttl_period = edge.ttl_period
+            AND (cm.expires_at IS NULL OR cm.expires_at > sqlite_now_unix_micros())
+            AND cm.date >= edge.live_after
+            AND cm.date <= ?3
+            AND (?2 = false
+                 OR cm.date < ?5
+                 OR (3, cm.channel_id, cm.local_id)
+                     < (?6, ?7,
+                        ?8))
+            AND cm.local_id + 0 > edge.floor_id
+            AND cm.local_id + 0 <= edge.ceiling_id
           ORDER BY cm.date DESC, cm.local_id DESC
           LIMIT ?1
       )
@@ -1115,6 +1552,8 @@ FROM (
     SELECT * FROM group_hits
     UNION ALL
     SELECT * FROM post_hits
+    UNION ALL
+    SELECT * FROM floored_hits
 ) AS hits
 ORDER BY date DESC, peer_type DESC, peer_id DESC, msg_id DESC
 LIMIT ?1;
@@ -1122,9 +1561,9 @@ LIMIT ?1;
 
 type SearchGlobalMusicParams struct {
 	Lim            int32
-	OwnerID        int64
-	TieHi          pgtype.Timestamptz
 	HasCursor      bool
+	TieHi          pgtype.Timestamptz
+	OwnerID        int64
 	TieLo          pgtype.Timestamptz
 	OffsetPeerType int16
 	OffsetPeerID   int64
@@ -1141,9 +1580,9 @@ type SearchGlobalMusicRow struct {
 func (q *Queries) SearchGlobalMusic(ctx context.Context, arg SearchGlobalMusicParams) ([]SearchGlobalMusicRow, error) {
 	rows, err := q.db.QueryContext(ctx, searchGlobalMusic,
 		arg.Lim,
-		arg.OwnerID,
-		arg.TieHi,
 		arg.HasCursor,
+		arg.TieHi,
+		arg.OwnerID,
 		arg.TieLo,
 		arg.OffsetPeerType,
 		arg.OffsetPeerID,
@@ -1178,6 +1617,47 @@ WITH lifetimes AS (
     UNION ALL SELECT 86400, sqlite_now_unix_micros() - 86400000000
     UNION ALL SELECT 604800, sqlite_now_unix_micros() - 604800000000
     UNION ALL SELECT 2592000, sqlite_now_unix_micros() - 2592000000000
+), floored_spans AS MATERIALIZED (
+    
+    SELECT member.channel_id AS channel_id,
+           lifetime.ttl_period AS ttl_period,
+           lifetime.live_after AS live_after,
+           coalesce(dated.skew, 0) AS skew,
+           
+           sqlite_greatest(
+               member.available_min_id,
+               coalesce((
+                   SELECT expired.local_id
+                   FROM channel_messages AS expired INDEXED BY channel_messages_history_date_idx
+                   WHERE expired.channel_id = member.channel_id
+                     AND expired.deleted = 0
+                     AND expired.ttl_period = lifetime.ttl_period
+                     AND lifetime.ttl_period <> 0
+                     AND expired.date < lifetime.live_after - coalesce(dated.skew, 0)
+                   ORDER BY expired.date DESC, expired.local_id DESC
+                   LIMIT 1
+               ), 0)
+           ) AS floor_id,
+           
+           coalesce((
+               SELECT newer.local_id
+               FROM channel_messages AS newer INDEXED BY channel_messages_history_date_idx
+               WHERE newer.channel_id = member.channel_id
+                 AND newer.deleted = 0
+                 AND newer.ttl_period = lifetime.ttl_period
+                 AND newer.date > ?3 + coalesce(dated.skew, 0)
+                 AND NOT (?2 = false)
+               ORDER BY newer.date, newer.local_id
+               LIMIT 1
+           ), 9223372036854775807) AS ceiling_id
+    FROM channel_participants AS member
+    JOIN users AS viewer ON viewer.id = member.user_id AND viewer.deleted_at IS NULL
+    JOIN channels AS channel ON channel.id = member.channel_id AND channel.deleted_at IS NULL
+    LEFT JOIN channel_post_date_skews AS dated ON dated.channel_id = member.channel_id
+    CROSS JOIN lifetimes AS lifetime
+    WHERE member.user_id = ?4
+      AND member.available_min_id > 0
+      AND (member.banned_until IS NULL OR member.banned_until <= sqlite_now_unix_micros())
 ), photo_private_hits AS (
     SELECT hit.date AS date,
            1 AS peer_type,
@@ -1188,16 +1668,16 @@ WITH lifetimes AS (
     WHERE hit.rowid IN (
           SELECT m.rowid
           FROM messages AS m INDEXED BY messages_private_photo_idx
-          WHERE m.owner_id = ?2
+          WHERE m.owner_id = ?4
             AND m.peer_type = 1
             AND m.deleted = false
             AND (m.media_kinds & 1) <> 0
             AND m.ttl_period = lifetime.ttl_period
             AND m.date > lifetime.live_after
-            AND ?3
+            AND ?5
             AND (m.expires_at IS NULL OR m.expires_at > sqlite_now_unix_micros())
-            AND m.date <= ?4
-            AND (?5 = false
+            AND m.date <= ?3
+            AND (?2 = false
                  OR m.date < ?6
                  OR (1, m.peer_id, m.local_id)
                      < (?7, ?8,
@@ -1215,21 +1695,21 @@ WITH lifetimes AS (
     FROM chat_participants AS member
     CROSS JOIN lifetimes AS lifetime
     CROSS JOIN messages AS hit
-    WHERE member.user_id = ?2
+    WHERE member.user_id = ?4
       AND hit.rowid IN (
           SELECT m.rowid
           FROM messages AS m INDEXED BY messages_group_photo_idx
-          WHERE m.owner_id = ?2
+          WHERE m.owner_id = ?4
             AND m.peer_type = 2
             AND m.peer_id = member.chat_id
             AND m.deleted = false
             AND (m.media_kinds & 1) <> 0
             AND m.ttl_period = lifetime.ttl_period
             AND m.date > lifetime.live_after
-            AND ?3
+            AND ?5
             AND (m.expires_at IS NULL OR m.expires_at > sqlite_now_unix_micros())
-            AND m.date <= ?4
-            AND (?5 = false
+            AND m.date <= ?3
+            AND (?2 = false
                  OR m.date < ?6
                  OR (2, m.peer_id, m.local_id)
                      < (?7, ?8,
@@ -1249,7 +1729,8 @@ WITH lifetimes AS (
     JOIN channels AS channel ON channel.id = member.channel_id AND channel.deleted_at IS NULL
     CROSS JOIN lifetimes AS lifetime
     CROSS JOIN channel_messages AS hit
-    WHERE member.user_id = ?2
+    WHERE member.user_id = ?4
+      AND member.available_min_id = 0
       AND (member.banned_until IS NULL OR member.banned_until <= sqlite_now_unix_micros())
       AND hit.rowid IN (
           SELECT cm.rowid
@@ -1259,35 +1740,101 @@ WITH lifetimes AS (
             AND cm.action_type = 0
             AND (cm.media_kinds & 1) <> 0
             AND cm.ttl_period = lifetime.ttl_period
-            AND cm.local_id > member.available_min_id
-            AND cm.date >= sqlite_greatest(lifetime.live_after, CASE
-                WHEN member.available_min_id = 0 THEN -9223372036854775808
-                ELSE (
-                    SELECT coalesce(
-                        (
-                            SELECT above.date - coalesce(dated.skew, 0)
-                            FROM channel_messages AS above
-                            LEFT JOIN channel_post_date_skews AS dated ON dated.channel_id = above.channel_id
-                            WHERE above.channel_id = state.channel_id
-                              AND above.local_id = member.available_min_id + 1
-                        ),
-                        CASE
-                            WHEN state.next_local_id > member.available_min_id + 1 THEN -9223372036854775808
-                            ELSE 9223372036854775807
-                        END
-                    )
-                    FROM channel_state AS state
-                    WHERE state.channel_id = member.channel_id
-                )
-            END)
-            AND ?3
+            AND cm.date >= lifetime.live_after
+            AND ?5
             AND (cm.expires_at IS NULL OR cm.expires_at > sqlite_now_unix_micros())
-            AND cm.date <= ?4
-            AND (?5 = false
+            AND cm.date <= ?3
+            AND (?2 = false
                  OR cm.date < ?6
                  OR (3, cm.channel_id, cm.local_id)
                      < (?7, ?8,
                         ?9))
+          ORDER BY cm.date DESC, cm.local_id DESC
+          LIMIT ?1
+      )
+    ORDER BY hit.date DESC, hit.channel_id DESC, hit.local_id DESC
+    LIMIT ?1
+), photo_floored_pages AS MATERIALIZED (
+    
+    SELECT span.channel_id,
+           span.ttl_period,
+           span.live_after,
+           span.skew,
+           span.floor_id,
+           span.ceiling_id,
+           (
+               SELECT CASE WHEN count(*) = ?1 THEN min(newest.date) END
+               FROM channel_messages AS newest
+               WHERE newest.rowid IN (
+                   SELECT cm.rowid
+                   FROM channel_messages AS cm INDEXED BY channel_messages_photo_local_idx
+                   WHERE cm.channel_id = span.channel_id
+                     AND cm.deleted = false
+                     AND cm.action_type = 0
+                     AND (cm.media_kinds & 1) <> 0
+                     AND cm.ttl_period = span.ttl_period
+                     AND ?5
+                     AND (cm.expires_at IS NULL OR cm.expires_at > sqlite_now_unix_micros())
+                     AND cm.date >= span.live_after
+                     AND cm.date <= ?3
+                     AND (?2 = false
+                          OR cm.date < ?6
+                          OR (3, cm.channel_id, cm.local_id)
+                              < (?7, ?8,
+                                 ?9))
+                     AND cm.local_id + 0 > span.floor_id
+                     AND cm.local_id + 0 <= span.ceiling_id
+                   ORDER BY cm.local_id + 0 DESC
+                   LIMIT ?1
+               )
+           ) AS full_since
+    FROM floored_spans AS span
+), photo_floored_edges AS MATERIALIZED (
+    
+    SELECT page.channel_id,
+           page.ttl_period,
+           page.live_after,
+           page.ceiling_id,
+           CASE
+               WHEN page.full_since IS NULL THEN page.floor_id
+               ELSE sqlite_greatest(page.floor_id, coalesce((
+                   SELECT older.local_id
+                   FROM channel_messages AS older INDEXED BY channel_messages_history_date_idx
+                   WHERE older.channel_id = page.channel_id
+                     AND older.deleted = 0
+                     AND older.ttl_period = page.ttl_period
+                     AND older.date < page.full_since - page.skew
+                   ORDER BY older.date DESC, older.local_id DESC
+                   LIMIT 1
+               ), 0))
+           END AS floor_id
+    FROM photo_floored_pages AS page
+), photo_floored_hits AS (
+    SELECT hit.date AS date,
+           3 AS peer_type,
+           hit.channel_id AS peer_id,
+           hit.local_id AS msg_id
+    FROM photo_floored_edges AS edge
+    CROSS JOIN channel_messages AS hit
+    WHERE hit.rowid IN (
+          SELECT cm.rowid
+          FROM channel_messages AS cm INDEXED BY channel_messages_photo_local_idx
+          WHERE cm.channel_id = edge.channel_id
+            AND cm.deleted = false
+            AND cm.action_type = 0
+            AND (cm.media_kinds & 1) <> 0
+            AND cm.ttl_period = edge.ttl_period
+            AND ?5
+            AND (cm.expires_at IS NULL OR cm.expires_at > sqlite_now_unix_micros())
+            AND cm.date >= edge.live_after
+            AND cm.date <= ?3
+            AND (?2 = false
+                 OR cm.date < ?6
+                 OR (3, cm.channel_id, cm.local_id)
+                     < (?7, ?8,
+                        ?9))
+            AND cm.local_id + 0 > edge.floor_id
+            AND cm.local_id + 0 <= edge.ceiling_id
           ORDER BY cm.date DESC, cm.local_id DESC
           LIMIT ?1
       )
@@ -1303,17 +1850,17 @@ WITH lifetimes AS (
     WHERE hit.rowid IN (
           SELECT m.rowid
           FROM messages AS m INDEXED BY messages_private_video_idx
-          WHERE m.owner_id = ?2
+          WHERE m.owner_id = ?4
             AND m.peer_type = 1
             AND m.deleted = false
             AND (m.media_kinds & 4) <> 0
             AND m.ttl_period = lifetime.ttl_period
             AND m.date > lifetime.live_after
             AND ?10
-            AND (?3 = false OR (m.media_kinds & 1) = 0)
+            AND (?5 = false OR (m.media_kinds & 1) = 0)
             AND (m.expires_at IS NULL OR m.expires_at > sqlite_now_unix_micros())
-            AND m.date <= ?4
-            AND (?5 = false
+            AND m.date <= ?3
+            AND (?2 = false
                  OR m.date < ?6
                  OR (1, m.peer_id, m.local_id)
                      < (?7, ?8,
@@ -1331,11 +1878,11 @@ WITH lifetimes AS (
     FROM chat_participants AS member
     CROSS JOIN lifetimes AS lifetime
     CROSS JOIN messages AS hit
-    WHERE member.user_id = ?2
+    WHERE member.user_id = ?4
       AND hit.rowid IN (
           SELECT m.rowid
           FROM messages AS m INDEXED BY messages_group_video_idx
-          WHERE m.owner_id = ?2
+          WHERE m.owner_id = ?4
             AND m.peer_type = 2
             AND m.peer_id = member.chat_id
             AND m.deleted = false
@@ -1343,10 +1890,10 @@ WITH lifetimes AS (
             AND m.ttl_period = lifetime.ttl_period
             AND m.date > lifetime.live_after
             AND ?10
-            AND (?3 = false OR (m.media_kinds & 1) = 0)
+            AND (?5 = false OR (m.media_kinds & 1) = 0)
             AND (m.expires_at IS NULL OR m.expires_at > sqlite_now_unix_micros())
-            AND m.date <= ?4
-            AND (?5 = false
+            AND m.date <= ?3
+            AND (?2 = false
                  OR m.date < ?6
                  OR (2, m.peer_id, m.local_id)
                      < (?7, ?8,
@@ -1366,7 +1913,8 @@ WITH lifetimes AS (
     JOIN channels AS channel ON channel.id = member.channel_id AND channel.deleted_at IS NULL
     CROSS JOIN lifetimes AS lifetime
     CROSS JOIN channel_messages AS hit
-    WHERE member.user_id = ?2
+    WHERE member.user_id = ?4
+      AND member.available_min_id = 0
       AND (member.banned_until IS NULL OR member.banned_until <= sqlite_now_unix_micros())
       AND hit.rowid IN (
           SELECT cm.rowid
@@ -1376,36 +1924,104 @@ WITH lifetimes AS (
             AND cm.action_type = 0
             AND (cm.media_kinds & 4) <> 0
             AND cm.ttl_period = lifetime.ttl_period
-            AND cm.local_id > member.available_min_id
-            AND cm.date >= sqlite_greatest(lifetime.live_after, CASE
-                WHEN member.available_min_id = 0 THEN -9223372036854775808
-                ELSE (
-                    SELECT coalesce(
-                        (
-                            SELECT above.date - coalesce(dated.skew, 0)
-                            FROM channel_messages AS above
-                            LEFT JOIN channel_post_date_skews AS dated ON dated.channel_id = above.channel_id
-                            WHERE above.channel_id = state.channel_id
-                              AND above.local_id = member.available_min_id + 1
-                        ),
-                        CASE
-                            WHEN state.next_local_id > member.available_min_id + 1 THEN -9223372036854775808
-                            ELSE 9223372036854775807
-                        END
-                    )
-                    FROM channel_state AS state
-                    WHERE state.channel_id = member.channel_id
-                )
-            END)
+            AND cm.date >= lifetime.live_after
             AND ?10
-            AND (?3 = false OR (cm.media_kinds & 1) = 0)
+            AND (?5 = false OR (cm.media_kinds & 1) = 0)
             AND (cm.expires_at IS NULL OR cm.expires_at > sqlite_now_unix_micros())
-            AND cm.date <= ?4
-            AND (?5 = false
+            AND cm.date <= ?3
+            AND (?2 = false
                  OR cm.date < ?6
                  OR (3, cm.channel_id, cm.local_id)
                      < (?7, ?8,
                         ?9))
+          ORDER BY cm.date DESC, cm.local_id DESC
+          LIMIT ?1
+      )
+    ORDER BY hit.date DESC, hit.channel_id DESC, hit.local_id DESC
+    LIMIT ?1
+), video_floored_pages AS MATERIALIZED (
+    
+    SELECT span.channel_id,
+           span.ttl_period,
+           span.live_after,
+           span.skew,
+           span.floor_id,
+           span.ceiling_id,
+           (
+               SELECT CASE WHEN count(*) = ?1 THEN min(newest.date) END
+               FROM channel_messages AS newest
+               WHERE newest.rowid IN (
+                   SELECT cm.rowid
+                   FROM channel_messages AS cm INDEXED BY channel_messages_video_local_idx
+                   WHERE cm.channel_id = span.channel_id
+                     AND cm.deleted = false
+                     AND cm.action_type = 0
+                     AND (cm.media_kinds & 4) <> 0
+                     AND cm.ttl_period = span.ttl_period
+                     AND ?10
+                     AND (?5 = false OR (cm.media_kinds & 1) = 0)
+                     AND (cm.expires_at IS NULL OR cm.expires_at > sqlite_now_unix_micros())
+                     AND cm.date >= span.live_after
+                     AND cm.date <= ?3
+                     AND (?2 = false
+                          OR cm.date < ?6
+                          OR (3, cm.channel_id, cm.local_id)
+                              < (?7, ?8,
+                                 ?9))
+                     AND cm.local_id + 0 > span.floor_id
+                     AND cm.local_id + 0 <= span.ceiling_id
+                   ORDER BY cm.local_id + 0 DESC
+                   LIMIT ?1
+               )
+           ) AS full_since
+    FROM floored_spans AS span
+), video_floored_edges AS MATERIALIZED (
+    
+    SELECT page.channel_id,
+           page.ttl_period,
+           page.live_after,
+           page.ceiling_id,
+           CASE
+               WHEN page.full_since IS NULL THEN page.floor_id
+               ELSE sqlite_greatest(page.floor_id, coalesce((
+                   SELECT older.local_id
+                   FROM channel_messages AS older INDEXED BY channel_messages_history_date_idx
+                   WHERE older.channel_id = page.channel_id
+                     AND older.deleted = 0
+                     AND older.ttl_period = page.ttl_period
+                     AND older.date < page.full_since - page.skew
+                   ORDER BY older.date DESC, older.local_id DESC
+                   LIMIT 1
+               ), 0))
+           END AS floor_id
+    FROM video_floored_pages AS page
+), video_floored_hits AS (
+    SELECT hit.date AS date,
+           3 AS peer_type,
+           hit.channel_id AS peer_id,
+           hit.local_id AS msg_id
+    FROM video_floored_edges AS edge
+    CROSS JOIN channel_messages AS hit
+    WHERE hit.rowid IN (
+          SELECT cm.rowid
+          FROM channel_messages AS cm INDEXED BY channel_messages_video_local_idx
+          WHERE cm.channel_id = edge.channel_id
+            AND cm.deleted = false
+            AND cm.action_type = 0
+            AND (cm.media_kinds & 4) <> 0
+            AND cm.ttl_period = edge.ttl_period
+            AND ?10
+            AND (?5 = false OR (cm.media_kinds & 1) = 0)
+            AND (cm.expires_at IS NULL OR cm.expires_at > sqlite_now_unix_micros())
+            AND cm.date >= edge.live_after
+            AND cm.date <= ?3
+            AND (?2 = false
+                 OR cm.date < ?6
+                 OR (3, cm.channel_id, cm.local_id)
+                     < (?7, ?8,
+                        ?9))
+            AND cm.local_id + 0 > edge.floor_id
+            AND cm.local_id + 0 <= edge.ceiling_id
           ORDER BY cm.date DESC, cm.local_id DESC
           LIMIT ?1
       )
@@ -1420,11 +2036,15 @@ FROM (
     UNION ALL
     SELECT * FROM photo_post_hits
     UNION ALL
+    SELECT * FROM photo_floored_hits
+    UNION ALL
     SELECT * FROM video_private_hits
     UNION ALL
     SELECT * FROM video_group_hits
     UNION ALL
     SELECT * FROM video_post_hits
+    UNION ALL
+    SELECT * FROM video_floored_hits
 ) AS hits
 ORDER BY date DESC, peer_type DESC, peer_id DESC, msg_id DESC
 LIMIT ?1;
@@ -1432,10 +2052,10 @@ LIMIT ?1;
 
 type SearchGlobalPhotoVideosParams struct {
 	Lim            int32
+	HasCursor      bool
+	TieHi          pgtype.Timestamptz
 	OwnerID        int64
 	WantPhoto      bool
-	TieHi          pgtype.Timestamptz
-	HasCursor      bool
 	TieLo          pgtype.Timestamptz
 	OffsetPeerType int16
 	OffsetPeerID   int64
@@ -1453,10 +2073,10 @@ type SearchGlobalPhotoVideosRow struct {
 func (q *Queries) SearchGlobalPhotoVideos(ctx context.Context, arg SearchGlobalPhotoVideosParams) ([]SearchGlobalPhotoVideosRow, error) {
 	rows, err := q.db.QueryContext(ctx, searchGlobalPhotoVideos,
 		arg.Lim,
+		arg.HasCursor,
+		arg.TieHi,
 		arg.OwnerID,
 		arg.WantPhoto,
-		arg.TieHi,
-		arg.HasCursor,
 		arg.TieLo,
 		arg.OffsetPeerType,
 		arg.OffsetPeerID,
@@ -1492,6 +2112,47 @@ WITH lifetimes AS (
     UNION ALL SELECT 86400, sqlite_now_unix_micros() - 86400000000
     UNION ALL SELECT 604800, sqlite_now_unix_micros() - 604800000000
     UNION ALL SELECT 2592000, sqlite_now_unix_micros() - 2592000000000
+), floored_spans AS MATERIALIZED (
+    
+    SELECT member.channel_id AS channel_id,
+           lifetime.ttl_period AS ttl_period,
+           lifetime.live_after AS live_after,
+           coalesce(dated.skew, 0) AS skew,
+           
+           sqlite_greatest(
+               member.available_min_id,
+               coalesce((
+                   SELECT expired.local_id
+                   FROM channel_messages AS expired INDEXED BY channel_messages_history_date_idx
+                   WHERE expired.channel_id = member.channel_id
+                     AND expired.deleted = 0
+                     AND expired.ttl_period = lifetime.ttl_period
+                     AND lifetime.ttl_period <> 0
+                     AND expired.date < lifetime.live_after - coalesce(dated.skew, 0)
+                   ORDER BY expired.date DESC, expired.local_id DESC
+                   LIMIT 1
+               ), 0)
+           ) AS floor_id,
+           
+           coalesce((
+               SELECT newer.local_id
+               FROM channel_messages AS newer INDEXED BY channel_messages_history_date_idx
+               WHERE newer.channel_id = member.channel_id
+                 AND newer.deleted = 0
+                 AND newer.ttl_period = lifetime.ttl_period
+                 AND newer.date > ?3 + coalesce(dated.skew, 0)
+                 AND NOT (?2 = false)
+               ORDER BY newer.date, newer.local_id
+               LIMIT 1
+           ), 9223372036854775807) AS ceiling_id
+    FROM channel_participants AS member
+    JOIN users AS viewer ON viewer.id = member.user_id AND viewer.deleted_at IS NULL
+    JOIN channels AS channel ON channel.id = member.channel_id AND channel.deleted_at IS NULL
+    LEFT JOIN channel_post_date_skews AS dated ON dated.channel_id = member.channel_id
+    CROSS JOIN lifetimes AS lifetime
+    WHERE member.user_id = ?4
+      AND member.available_min_id > 0
+      AND (member.banned_until IS NULL OR member.banned_until <= sqlite_now_unix_micros())
 ), private_hits AS (
     SELECT hit.date AS date,
            1 AS peer_type,
@@ -1502,7 +2163,7 @@ WITH lifetimes AS (
     WHERE hit.rowid IN (
           SELECT m.rowid
           FROM messages AS m INDEXED BY messages_private_voice_idx
-          WHERE m.owner_id = ?2
+          WHERE m.owner_id = ?4
             AND m.peer_type = 1
             AND m.deleted = false
             AND (m.media_kinds & 48) <> 0
@@ -1510,7 +2171,7 @@ WITH lifetimes AS (
             AND m.date > lifetime.live_after
             AND (m.expires_at IS NULL OR m.expires_at > sqlite_now_unix_micros())
             AND m.date <= ?3
-            AND (?4 = false
+            AND (?2 = false
                  OR m.date < ?5
                  OR (1, m.peer_id, m.local_id)
                      < (?6, ?7,
@@ -1528,11 +2189,11 @@ WITH lifetimes AS (
     FROM chat_participants AS member
     CROSS JOIN lifetimes AS lifetime
     CROSS JOIN messages AS hit
-    WHERE member.user_id = ?2
+    WHERE member.user_id = ?4
       AND hit.rowid IN (
           SELECT m.rowid
           FROM messages AS m INDEXED BY messages_group_voice_idx
-          WHERE m.owner_id = ?2
+          WHERE m.owner_id = ?4
             AND m.peer_type = 2
             AND m.peer_id = member.chat_id
             AND m.deleted = false
@@ -1541,7 +2202,7 @@ WITH lifetimes AS (
             AND m.date > lifetime.live_after
             AND (m.expires_at IS NULL OR m.expires_at > sqlite_now_unix_micros())
             AND m.date <= ?3
-            AND (?4 = false
+            AND (?2 = false
                  OR m.date < ?5
                  OR (2, m.peer_id, m.local_id)
                      < (?6, ?7,
@@ -1561,7 +2222,8 @@ WITH lifetimes AS (
     JOIN channels AS channel ON channel.id = member.channel_id AND channel.deleted_at IS NULL
     CROSS JOIN lifetimes AS lifetime
     CROSS JOIN channel_messages AS hit
-    WHERE member.user_id = ?2
+    WHERE member.user_id = ?4
+      AND member.available_min_id = 0
       AND (member.banned_until IS NULL OR member.banned_until <= sqlite_now_unix_micros())
       AND hit.rowid IN (
           SELECT cm.rowid
@@ -1571,34 +2233,98 @@ WITH lifetimes AS (
             AND cm.action_type = 0
             AND (cm.media_kinds & 48) <> 0
             AND cm.ttl_period = lifetime.ttl_period
-            AND cm.local_id > member.available_min_id
-            AND cm.date >= sqlite_greatest(lifetime.live_after, CASE
-                WHEN member.available_min_id = 0 THEN -9223372036854775808
-                ELSE (
-                    SELECT coalesce(
-                        (
-                            SELECT above.date - coalesce(dated.skew, 0)
-                            FROM channel_messages AS above
-                            LEFT JOIN channel_post_date_skews AS dated ON dated.channel_id = above.channel_id
-                            WHERE above.channel_id = state.channel_id
-                              AND above.local_id = member.available_min_id + 1
-                        ),
-                        CASE
-                            WHEN state.next_local_id > member.available_min_id + 1 THEN -9223372036854775808
-                            ELSE 9223372036854775807
-                        END
-                    )
-                    FROM channel_state AS state
-                    WHERE state.channel_id = member.channel_id
-                )
-            END)
+            AND cm.date >= lifetime.live_after
             AND (cm.expires_at IS NULL OR cm.expires_at > sqlite_now_unix_micros())
             AND cm.date <= ?3
-            AND (?4 = false
+            AND (?2 = false
                  OR cm.date < ?5
                  OR (3, cm.channel_id, cm.local_id)
                      < (?6, ?7,
                         ?8))
+          ORDER BY cm.date DESC, cm.local_id DESC
+          LIMIT ?1
+      )
+    ORDER BY hit.date DESC, hit.channel_id DESC, hit.local_id DESC
+    LIMIT ?1
+), floored_pages AS MATERIALIZED (
+    
+    SELECT span.channel_id,
+           span.ttl_period,
+           span.live_after,
+           span.skew,
+           span.floor_id,
+           span.ceiling_id,
+           (
+               SELECT CASE WHEN count(*) = ?1 THEN min(newest.date) END
+               FROM channel_messages AS newest
+               WHERE newest.rowid IN (
+                   SELECT cm.rowid
+                   FROM channel_messages AS cm INDEXED BY channel_messages_voice_local_idx
+                   WHERE cm.channel_id = span.channel_id
+                     AND cm.deleted = false
+                     AND cm.action_type = 0
+                     AND (cm.media_kinds & 48) <> 0
+                     AND cm.ttl_period = span.ttl_period
+                     AND (cm.expires_at IS NULL OR cm.expires_at > sqlite_now_unix_micros())
+                     AND cm.date >= span.live_after
+                     AND cm.date <= ?3
+                     AND (?2 = false
+                          OR cm.date < ?5
+                          OR (3, cm.channel_id, cm.local_id)
+                              < (?6, ?7,
+                                 ?8))
+                     AND cm.local_id + 0 > span.floor_id
+                     AND cm.local_id + 0 <= span.ceiling_id
+                   ORDER BY cm.local_id + 0 DESC
+                   LIMIT ?1
+               )
+           ) AS full_since
+    FROM floored_spans AS span
+), floored_edges AS MATERIALIZED (
+    
+    SELECT page.channel_id,
+           page.ttl_period,
+           page.live_after,
+           page.ceiling_id,
+           CASE
+               WHEN page.full_since IS NULL THEN page.floor_id
+               ELSE sqlite_greatest(page.floor_id, coalesce((
+                   SELECT older.local_id
+                   FROM channel_messages AS older INDEXED BY channel_messages_history_date_idx
+                   WHERE older.channel_id = page.channel_id
+                     AND older.deleted = 0
+                     AND older.ttl_period = page.ttl_period
+                     AND older.date < page.full_since - page.skew
+                   ORDER BY older.date DESC, older.local_id DESC
+                   LIMIT 1
+               ), 0))
+           END AS floor_id
+    FROM floored_pages AS page
+), floored_hits AS (
+    SELECT hit.date AS date,
+           3 AS peer_type,
+           hit.channel_id AS peer_id,
+           hit.local_id AS msg_id
+    FROM floored_edges AS edge
+    CROSS JOIN channel_messages AS hit
+    WHERE hit.rowid IN (
+          SELECT cm.rowid
+          FROM channel_messages AS cm INDEXED BY channel_messages_voice_local_idx
+          WHERE cm.channel_id = edge.channel_id
+            AND cm.deleted = false
+            AND cm.action_type = 0
+            AND (cm.media_kinds & 48) <> 0
+            AND cm.ttl_period = edge.ttl_period
+            AND (cm.expires_at IS NULL OR cm.expires_at > sqlite_now_unix_micros())
+            AND cm.date >= edge.live_after
+            AND cm.date <= ?3
+            AND (?2 = false
+                 OR cm.date < ?5
+                 OR (3, cm.channel_id, cm.local_id)
+                     < (?6, ?7,
+                        ?8))
+            AND cm.local_id + 0 > edge.floor_id
+            AND cm.local_id + 0 <= edge.ceiling_id
           ORDER BY cm.date DESC, cm.local_id DESC
           LIMIT ?1
       )
@@ -1612,6 +2338,8 @@ FROM (
     SELECT * FROM group_hits
     UNION ALL
     SELECT * FROM post_hits
+    UNION ALL
+    SELECT * FROM floored_hits
 ) AS hits
 ORDER BY date DESC, peer_type DESC, peer_id DESC, msg_id DESC
 LIMIT ?1;
@@ -1619,9 +2347,9 @@ LIMIT ?1;
 
 type SearchGlobalVoicesParams struct {
 	Lim            int32
-	OwnerID        int64
-	TieHi          pgtype.Timestamptz
 	HasCursor      bool
+	TieHi          pgtype.Timestamptz
+	OwnerID        int64
 	TieLo          pgtype.Timestamptz
 	OffsetPeerType int16
 	OffsetPeerID   int64
@@ -1638,9 +2366,9 @@ type SearchGlobalVoicesRow struct {
 func (q *Queries) SearchGlobalVoices(ctx context.Context, arg SearchGlobalVoicesParams) ([]SearchGlobalVoicesRow, error) {
 	rows, err := q.db.QueryContext(ctx, searchGlobalVoices,
 		arg.Lim,
-		arg.OwnerID,
-		arg.TieHi,
 		arg.HasCursor,
+		arg.TieHi,
+		arg.OwnerID,
 		arg.TieLo,
 		arg.OffsetPeerType,
 		arg.OffsetPeerID,

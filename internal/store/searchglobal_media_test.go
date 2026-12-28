@@ -17,17 +17,19 @@ import (
 var globalMediaFilters = []struct {
 	name   string
 	filter store.MediaSearchFilter
+	// kind is a mediaWorld message the filter matches.
+	kind string
 	// hits is how many of mediaWorld's messages of each chat the filter matches.
 	hits int
 }{
-	{name: "document", filter: store.MediaSearchFilterDocument, hits: 6},
-	{name: "photo", filter: store.MediaSearchFilterPhoto, hits: 1},
-	{name: "video", filter: store.MediaSearchFilterVideo, hits: 2},
-	{name: "gif", filter: store.MediaSearchFilterGif, hits: 1},
-	{name: "round_voice", filter: store.MediaSearchFilterRoundVoice, hits: 2},
-	{name: "music", filter: store.MediaSearchFilterMusic, hits: 1},
-	{name: "photo_video", filter: store.MediaSearchFilterPhotoVideo, hits: 3},
-	{name: "url", filter: store.MediaSearchFilterURL, hits: 1},
+	{name: "document", filter: store.MediaSearchFilterDocument, kind: "doc", hits: 6},
+	{name: "photo", filter: store.MediaSearchFilterPhoto, kind: "photo", hits: 1},
+	{name: "video", filter: store.MediaSearchFilterVideo, kind: "video", hits: 2},
+	{name: "gif", filter: store.MediaSearchFilterGif, kind: "gifvideo", hits: 1},
+	{name: "round_voice", filter: store.MediaSearchFilterRoundVoice, kind: "voice", hits: 2},
+	{name: "music", filter: store.MediaSearchFilterMusic, kind: "music", hits: 1},
+	{name: "photo_video", filter: store.MediaSearchFilterPhotoVideo, kind: "photo", hits: 3},
+	{name: "url", filter: store.MediaSearchFilterURL, kind: "link", hits: 1},
 }
 
 // mediaWorld is a caller with a private chat, a basic group and a channel, each
@@ -294,67 +296,58 @@ func TestSearchGlobalMediaHidesWhatTheCallerCanNoLongerRead(t *testing.T) {
 	}
 	cases := []struct {
 		name string
-		// lose removes access and returns the peer kind that must disappear.
-		lose func(t *testing.T, w *mediaWorld) store.PeerType
+		// lose removes access to the chat of kind lost.
+		lost store.PeerType
+		lose func(t *testing.T, w *mediaWorld)
 	}{
-		{name: "channel left", lose: func(t *testing.T, w *mediaWorld) store.PeerType {
+		{name: "channel left", lost: store.PeerTypeChannel, lose: func(t *testing.T, w *mediaWorld) {
 			t.Helper()
 			if _, err := w.s.LeaveChannel(context.Background(), w.channel.ID, w.caller.ID); err != nil {
 				t.Fatalf("leave: %v", err)
 			}
-			return store.PeerTypeChannel
 		}},
-		{name: "channel banned", lose: func(t *testing.T, w *mediaWorld) store.PeerType {
+		{name: "channel banned", lost: store.PeerTypeChannel, lose: func(t *testing.T, w *mediaWorld) {
 			t.Helper()
 			if err := w.s.SetChannelBan(context.Background(), w.channel.ID, w.other.ID, w.caller.ID, nil, true); err != nil {
 				t.Fatalf("ban: %v", err)
 			}
-			return store.PeerTypeChannel
 		}},
-		{name: "below the readable start", lose: func(t *testing.T, w *mediaWorld) store.PeerType {
+		{name: "below the readable start", lost: store.PeerTypeChannel, lose: func(t *testing.T, w *mediaWorld) {
 			t.Helper()
 			exec(t, w, `UPDATE channel_participants SET available_min_id = 1000 WHERE channel_id = $1 AND user_id = $2`,
 				w.channel.ID, w.caller.ID)
-			return store.PeerTypeChannel
 		}},
-		{name: "channel deleted", lose: func(t *testing.T, w *mediaWorld) store.PeerType {
+		{name: "channel deleted", lost: store.PeerTypeChannel, lose: func(t *testing.T, w *mediaWorld) {
 			t.Helper()
 			exec(t, w, `UPDATE channels SET deleted_at = $2 WHERE id = $1`, w.channel.ID, past)
-			return store.PeerTypeChannel
 		}},
-		{name: "post deleted", lose: func(t *testing.T, w *mediaWorld) store.PeerType {
+		{name: "post deleted", lost: store.PeerTypeChannel, lose: func(t *testing.T, w *mediaWorld) {
 			t.Helper()
 			exec(t, w, `UPDATE channel_messages SET deleted = true WHERE channel_id = $1`, w.channel.ID)
-			return store.PeerTypeChannel
 		}},
-		{name: "post expired", lose: func(t *testing.T, w *mediaWorld) store.PeerType {
+		{name: "post expired", lost: store.PeerTypeChannel, lose: func(t *testing.T, w *mediaWorld) {
 			t.Helper()
 			exec(t, w, `UPDATE channel_messages SET expires_at = $2 WHERE channel_id = $1`, w.channel.ID, past)
-			return store.PeerTypeChannel
 		}},
 		// Own copies of a deleted account are kept from it by session revocation
 		// and erasure; the shared posts are gated by the search itself.
-		{name: "account deleted", lose: func(t *testing.T, w *mediaWorld) store.PeerType {
+		{name: "account deleted", lost: store.PeerTypeChannel, lose: func(t *testing.T, w *mediaWorld) {
 			t.Helper()
 			exec(t, w, `UPDATE users SET deleted_at = $2 WHERE id = $1`, w.caller.ID, past)
-			return store.PeerTypeChannel
 		}},
-		{name: "removed from the group", lose: func(t *testing.T, w *mediaWorld) store.PeerType {
+		{name: "removed from the group", lost: store.PeerTypeChat, lose: func(t *testing.T, w *mediaWorld) {
 			t.Helper()
 			if _, _, _, err := w.s.RemoveChatUser(context.Background(), w.chat.ID, w.caller.ID, w.other.ID); err != nil {
 				t.Fatalf("remove: %v", err)
 			}
-			return store.PeerTypeChat
 		}},
-		{name: "message deleted", lose: func(t *testing.T, w *mediaWorld) store.PeerType {
+		{name: "message deleted", lost: store.PeerTypeUser, lose: func(t *testing.T, w *mediaWorld) {
 			t.Helper()
 			exec(t, w, `UPDATE messages SET deleted = true WHERE owner_id = $1 AND peer_type = 1`, w.caller.ID)
-			return store.PeerTypeUser
 		}},
-		{name: "message expired", lose: func(t *testing.T, w *mediaWorld) store.PeerType {
+		{name: "message expired", lost: store.PeerTypeUser, lose: func(t *testing.T, w *mediaWorld) {
 			t.Helper()
 			exec(t, w, `UPDATE messages SET expires_at = $2 WHERE owner_id = $1 AND peer_type = 1`, w.caller.ID, past)
-			return store.PeerTypeUser
 		}},
 	}
 	for _, test := range cases {
@@ -363,40 +356,71 @@ func TestSearchGlobalMediaHidesWhatTheCallerCanNoLongerRead(t *testing.T) {
 				t.Parallel()
 				w := newMediaWorld(t)
 				ctx := context.Background()
+				// The cursor is a newer hit in a chat the caller keeps, so the
+				// hits about to be lost are all on the page behind it.
+				retained := store.PeerTypeUser
+				if test.lost == store.PeerTypeUser {
+					retained = store.PeerTypeChat
+				}
 				cursors := make([]*store.GlobalSearchCursor, len(globalMediaFilters))
 				for i, media := range globalMediaFilters {
-					before := w.pages(t, media.filter, query, 100)
-					if len(before) != 3*media.hits {
-						t.Fatalf("%s before: %d hits, want %d", media.name, len(before), 3*media.hits)
+					text, fileID := media.name+" item", int64(0)
+					if media.kind == "link" {
+						text = "see https://example.org/page item"
+					} else {
+						fileID = w.file(t, media.kind)
 					}
-					newest := before[0]
+					if retained == store.PeerTypeUser {
+						w.private(t, text, fileID)
+					} else {
+						w.group(t, text, fileID)
+					}
+					newest := w.pages(t, media.filter, query, 100)[0]
+					if newest.PeerType != retained {
+						t.Fatalf("%s: the newest hit is of kind %d, want %d", media.name, newest.PeerType, retained)
+					}
 					cursors[i] = &store.GlobalSearchCursor{Rate: newest.Rate, PeerType: newest.PeerType, PeerID: newest.PeerID, MsgID: hitID(newest)}
 				}
+				behind := func(i int) []store.GlobalSearchHit {
+					t.Helper()
+					hits, err := w.s.SearchGlobalMedia(ctx, w.caller.ID, globalMediaFilters[i].filter, query, cursors[i], 100)
+					if err != nil {
+						t.Fatalf("%s page by cursor: %v", globalMediaFilters[i].name, err)
+					}
+					return hits
+				}
+				kept := func(hits []store.GlobalSearchHit) []globalKey {
+					var out []globalKey
+					for _, hit := range hits {
+						if hit.PeerType != test.lost {
+							out = append(out, keysOf([]store.GlobalSearchHit{hit})...)
+						}
+					}
+					return out
+				}
+				wantFirst := make([][]globalKey, len(globalMediaFilters))
+				wantNext := make([][]globalKey, len(globalMediaFilters))
+				for i, media := range globalMediaFilters {
+					first, next := w.pages(t, media.filter, query, 100), behind(i)
+					wantFirst[i], wantNext[i] = kept(first), kept(next)
+					if len(wantFirst[i]) == len(first) || len(wantNext[i]) == len(next) || len(wantNext[i]) == 0 {
+						t.Fatalf("%s before: %d of %d and %d of %d hits are kept, want both pages to hold some of each",
+							media.name, len(wantFirst[i]), len(first), len(wantNext[i]), len(next))
+					}
+				}
 
-				lost := test.lose(t, w)
+				test.lose(t, w)
 
 				for i, media := range globalMediaFilters {
-					first := w.pages(t, media.filter, query, 100)
-					next, err := w.s.SearchGlobalMedia(ctx, w.caller.ID, media.filter, query, cursors[i], 100)
-					if err != nil {
-						t.Fatalf("%s page by cursor: %v", media.name, err)
+					if got := keysOf(w.pages(t, media.filter, query, 100)); !slices.Equal(got, wantFirst[i]) {
+						t.Fatalf("%s first page = %v, want %v", media.name, got, wantFirst[i])
 					}
-					for page, hits := range map[string][]store.GlobalSearchHit{"first page": first, "cursor page": next} {
-						if len(hits) == 0 {
-							t.Fatalf("%s %s is empty, want the other chats", media.name, page)
-						}
-						for _, hit := range hits {
-							if hit.PeerType == lost {
-								t.Fatalf("%s %s serves %+v after access was lost", media.name, page, keysOf([]store.GlobalSearchHit{hit}))
-							}
-						}
-					}
-					want := 2 * media.hits
-					if len(first) != want {
-						t.Fatalf("%s first page = %d hits, want the %d of the other chats", media.name, len(first), want)
+					if got := keysOf(behind(i)); !slices.Equal(got, wantNext[i]) {
+						t.Fatalf("%s page behind the cursor = %v, want %v", media.name, got, wantNext[i])
 					}
 					// The page query itself leaves the lost rows out: were it to pick them
 					// and leave the body read to drop them, this page would come up short.
+					want := len(wantFirst[i])
 					full, err := w.s.SearchGlobalMedia(ctx, w.caller.ID, media.filter, query, nil, want)
 					if err != nil || len(full) != want {
 						t.Fatalf("%s page of %d = %d hits, err %v, want it full", media.name, want, len(full), err)
@@ -748,6 +772,96 @@ func TestSearchGlobalMediaFindsALatePostDatedBeforeItsNeighbours(t *testing.T) {
 		slices.Sort(got)
 		if !slices.Equal(got, want) {
 			t.Fatalf("query %q: %d posts, last %v, want %d with the late one %d", query, len(got), got[max(0, len(got)-3):], len(want), late)
+		}
+	}
+}
+
+// A member who joins late pages every post above the floor once, newest first,
+// however far its dates have run out of id order and with expired posts among
+// them.
+func TestSearchGlobalMediaPagesScrambledDatesAboveTheFloor(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	w := newMediaWorld(t)
+	const first, posts, floor = 1000, 96, 1020
+	kinds := []string{"doc", "photo", "video", "gifvideo", "voice", "round", "music", "link"}
+	files := make(map[string]int64, len(kinds))
+	for _, kind := range kinds[:len(kinds)-1] {
+		files[kind] = w.file(t, kind)
+	}
+	now := time.Now().Truncate(time.Second)
+	for n := range posts {
+		kind := kinds[n%len(kinds)]
+		var fileID any
+		message := "scrambled"
+		if kind == "link" {
+			message = "see https://example.org/page"
+		} else {
+			fileID = files[kind]
+		}
+		// Neighbouring ids are dated far apart, and some share a second.
+		date := now.Add(-time.Duration((n*37)%61) * time.Minute)
+		ttl, expires := 0, any(nil)
+		switch n % 11 {
+		case 3: // a disappearing post the sweeper has not reached
+			date = date.Add(-25 * time.Hour)
+			ttl, expires = 86400, date.Add(24*time.Hour)
+		case 7: // a disappearing post still alive
+			ttl, expires = 86400, date.Add(24*time.Hour)
+		}
+		if err := store.ExecStoreSQLForTest(ctx, w.s,
+			`INSERT INTO channel_messages (channel_id, local_id, from_id, date, message, file_id, ttl_period, expires_at)
+			 VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+			w.channel.ID, first+n, w.other.ID, date, message, fileID, ttl, expires); err != nil {
+			t.Fatalf("post %d: %v", first+n, err)
+		}
+	}
+	for _, change := range []struct {
+		sql  string
+		args []any
+	}{
+		{sql: `UPDATE channel_state SET next_local_id = $1 WHERE channel_id = $2`, args: []any{first + posts, w.channel.ID}},
+		{sql: `UPDATE channel_participants SET available_min_id = $1 WHERE channel_id = $2 AND user_id = $3`,
+			args: []any{floor, w.channel.ID, w.caller.ID}},
+	} {
+		if err := store.ExecStoreSQLForTest(ctx, w.s, change.sql, change.args...); err != nil {
+			t.Fatalf("change state: %v", err)
+		}
+	}
+	for _, media := range globalMediaFilters {
+		var want []int64
+		for _, key := range w.perChat(t, media.filter, "") {
+			if key.peerType == store.PeerTypeChannel {
+				want = append(want, key.msgID)
+			}
+		}
+		slices.Sort(want)
+		if len(want) == 0 || want[0] <= floor {
+			t.Fatalf("%s: messages.search finds %v, want posts above %d", media.name, want, floor)
+		}
+		for _, limit := range []int{1, 3, 7, 100} {
+			var hits []store.GlobalSearchHit
+			for _, hit := range w.pages(t, media.filter, "", limit) {
+				if hit.PeerType == store.PeerTypeChannel {
+					hits = append(hits, hit)
+				}
+			}
+			got := make([]int64, len(hits))
+			for i, hit := range hits {
+				got[i] = hitID(hit)
+			}
+			slices.Sort(got)
+			if !slices.Equal(got, want) {
+				t.Fatalf("%s limit %d: posts %v, want %v", media.name, limit, got, want)
+			}
+			if !slices.IsSortedFunc(hits, func(a, b store.GlobalSearchHit) int {
+				if order := hitDate(b).Compare(hitDate(a)); order != 0 {
+					return order
+				}
+				return int(hitID(b) - hitID(a))
+			}) {
+				t.Fatalf("%s limit %d: posts are not newest first", media.name, limit)
+			}
 		}
 	}
 }
