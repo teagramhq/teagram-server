@@ -2550,6 +2550,28 @@ func (q *sqliteQuerier) ChannelReactionCountsByMessageIDs(ctx context.Context, a
 	return convertedResult, nil
 }
 
+func (q *sqliteQuerier) ChannelReactionsByPosts(ctx context.Context, arg db.ChannelReactionsByPostsParams) ([]db.ChannelReactionsByPostsRow, error) {
+	sqliteArg0, err := sqliteConvert[dbsqlite.ChannelReactionsByPostsParams](arg)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []db.ChannelReactionsByPostsRow
+		return zero, err
+	}
+	sqliteResult, err := q.queries.ChannelReactionsByPosts(ctx, sqliteArg0)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []db.ChannelReactionsByPostsRow
+		return zero, err
+	}
+	convertedResult, err := sqliteConvert[[]db.ChannelReactionsByPostsRow](sqliteResult)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []db.ChannelReactionsByPostsRow
+		return zero, err
+	}
+	return convertedResult, nil
+}
+
 func (q *sqliteQuerier) ChannelReactionMessageForShare(ctx context.Context, arg db.ChannelReactionMessageForShareParams) (int64, error) {
 	sqliteArg0, err := sqliteConvert[dbsqlite.ChannelReactionMessageForShareParams](arg)
 	if err != nil {

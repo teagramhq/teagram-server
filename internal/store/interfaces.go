@@ -186,6 +186,7 @@ type Querier interface {
 	ChannelPostsForTombstone(ctx context.Context, arg db.ChannelPostsForTombstoneParams) ([]int64, error)
 	ChannelReactionChoicesByReactors(ctx context.Context, arg db.ChannelReactionChoicesByReactorsParams) ([]db.ChannelReactionChoicesByReactorsRow, error)
 	ChannelReactionCountsByMessageIDs(ctx context.Context, arg db.ChannelReactionCountsByMessageIDsParams) ([]db.ChannelReactionCountsByMessageIDsRow, error)
+	ChannelReactionsByPosts(ctx context.Context, arg db.ChannelReactionsByPostsParams) ([]db.ChannelReactionsByPostsRow, error)
 	ChannelReactionMessageForShare(ctx context.Context, arg db.ChannelReactionMessageForShareParams) (int64, error)
 	ChannelReactionParticipantForShare(ctx context.Context, arg db.ChannelReactionParticipantForShareParams) (db.ChannelParticipant, error)
 	ChannelReadMarkerForMember(ctx context.Context, arg db.ChannelReadMarkerForMemberParams) (int64, error)

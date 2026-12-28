@@ -176,6 +176,14 @@ func reactionsToTL(reactions []store.Reaction, viewerID int64, canSeeList bool) 
 	return mr
 }
 
+// setPostReactions gives a rendered channel post the reactions read for it. A
+// service message or a tombstone has none to carry.
+func setPostReactions(message tg.MessageClass, reactions []store.ChannelReactionCount, canSeeList bool) {
+	if post, ok := message.(*tg.Message); ok {
+		post.SetReactions(channelReactionsToTL(reactions, canSeeList))
+	}
+}
+
 func channelReactionsToTL(reactions []store.ChannelReactionCount, canSeeList bool) tg.MessageReactions {
 	mr := tg.MessageReactions{Results: make([]tg.ReactionCount, len(reactions))}
 	if canSeeList {

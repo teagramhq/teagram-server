@@ -495,9 +495,7 @@ func (h *handlers) handleClosePollAfterReplyOnConn(
 			h.log.Error("load closed channel poll reactions", "channel_id", peerID, "local_id", localID, "err", reactionErr)
 			return nil, nil, nil, errInternal
 		}
-		if rendered, isMessage := messageTL.(*tg.Message); isMessage {
-			rendered.SetReactions(channelReactionsToTL(reactions[localID], !broadcast))
-		}
+		setPostReactions(messageTL, reactions[localID], !broadcast)
 		h.notifyChannelPost(r.Ctx, peerID)
 		return &tg.Updates{
 			Updates: []tg.UpdateClass{&tg.UpdateEditChannelMessage{

@@ -145,3 +145,97 @@ func TestEditChannelPostReactionsShapeForPublicReader(t *testing.T) {
 	_, edited := editedChannelMessage(t, difference.OtherUpdates)
 	sameReactions(t, "public reader", posted, edited)
 }
+
+// The top post of a dialog list and a global search hit are what an open app
+// holds for a chat it has not opened, so they carry what an edit will.
+func TestChannelTopAndSearchPostsCarryTheirReactions(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	f := newChannelEditFixture(t, true, "top_post_reactions")
+	post := f.post(t, f.creator.ID, "shapeword", 5649019)
+	// A second channel whose top post has the same message id, to show that
+	// each post gets its own reactions and no other channel's.
+	other, err := f.s.CreateChannel(ctx, f.member.ID, "Other channel", "", false)
+	if err != nil {
+		t.Fatalf("create channel: %v", err)
+	}
+	otherPost, _, _, err := f.s.PostChannelMessage(ctx, other.ID, f.member.ID, "shapeword", 5649020, nil, 0)
+	if err != nil {
+		t.Fatalf("post: %v", err)
+	}
+	if otherPost.LocalID != post.LocalID {
+		t.Fatalf("post ids = %d and %d, want equal", post.LocalID, otherPost.LocalID)
+	}
+	for _, r := range []struct {
+		userID, channelID int64
+		emoji             string
+	}{{f.member.ID, f.channel.ID, "👍"}, {f.admin.ID, f.channel.ID, "❤"}, {f.member.ID, other.ID, "🔥"}} {
+		if _, err = f.s.SetChannelMessageReaction(ctx, r.channelID, r.userID, post.LocalID, r.emoji); err != nil {
+			t.Fatalf("react: %v", err)
+		}
+	}
+
+	topPosts := func(name string, messages []tg.MessageClass) map[int64]*tg.Message {
+		t.Helper()
+		byChannel := map[int64]*tg.Message{}
+		for _, m := range messages {
+			if message, ok := m.(*tg.Message); ok {
+				if peer, ok := message.PeerID.(*tg.PeerChannel); ok {
+					byChannel[peer.ChannelID] = message
+				}
+			}
+		}
+		if byChannel[f.channel.ID] == nil || byChannel[other.ID] == nil {
+			t.Fatalf("%s: posts = %#v, want one of each channel", name, messages)
+		}
+		return byChannel
+	}
+	enc, err := api.GetDialogsForTest(f.s, f.member.ID)
+	if err != nil {
+		t.Fatalf("get dialogs: %v", err)
+	}
+	dialogs, ok := enc.(*tg.MessagesDialogs)
+	if !ok {
+		t.Fatalf("dialogs = %T", enc)
+	}
+	enc, err = api.GetPeerDialogsForTest(f.s, f.member.ID, &tg.MessagesGetPeerDialogsRequest{Peers: []tg.InputDialogPeerClass{
+		&tg.InputDialogPeer{Peer: api.InputPeerChannel(f.member.ID, f.channel.ID)},
+		&tg.InputDialogPeer{Peer: api.InputPeerChannel(f.member.ID, other.ID)},
+	}})
+	if err != nil {
+		t.Fatalf("get peer dialogs: %v", err)
+	}
+	peerDialogs, ok := enc.(*tg.MessagesPeerDialogs)
+	if !ok {
+		t.Fatalf("peer dialogs = %T", enc)
+	}
+	enc, err = api.SearchGlobalForTest(f.s, f.member.ID, &tg.MessagesSearchGlobalRequest{
+		Q: "shapeword", Filter: &tg.InputMessagesFilterEmpty{}, OffsetPeer: &tg.InputPeerEmpty{}, Limit: 10,
+	})
+	if err != nil {
+		t.Fatalf("search global: %v", err)
+	}
+	found := globalSlice(t, enc)
+	shown := map[string]map[int64]*tg.Message{
+		"getDialogs":     topPosts("getDialogs", dialogs.Messages),
+		"getPeerDialogs": topPosts("getPeerDialogs", peerDialogs.Messages),
+		"searchGlobal":   topPosts("searchGlobal", found.Messages),
+	}
+
+	pts := f.state(t)
+	if _, err = f.edit(f.creator.ID, post.LocalID, "shapeword edited"); err != nil {
+		t.Fatalf("edit: %v", err)
+	}
+	_, edited := editedChannelMessage(t, f.difference(t, f.member.ID, pts))
+	for name, byChannel := range shown {
+		sameReactions(t, name, byChannel[f.channel.ID], edited)
+		reactions, ok := byChannel[other.ID].GetReactions()
+		if !ok || len(reactions.Results) != 1 || reactions.CanSeeList {
+			t.Errorf("%s other channel reactions = %v (%+v), want its own one and no list", name, ok, reactions)
+			continue
+		}
+		if _, chosen := reactions.Results[0].GetChosenOrder(); !chosen {
+			t.Errorf("%s other channel reaction is not marked as the viewer's", name)
+		}
+	}
+}
