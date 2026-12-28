@@ -3,7 +3,7 @@ WITH clock AS MATERIALIZED (
     SELECT sqlite_now_unix_micros() AS now
 )
 SELECT COUNT(*)
-FROM messages AS m
+FROM messages AS m INDEXED BY messages_owner_peer_media_idx
 WHERE m.owner_id = sqlc.arg(owner_id)
   AND m.peer_type = sqlc.arg(peer_type)
   AND m.peer_id = sqlc.arg(peer_id)

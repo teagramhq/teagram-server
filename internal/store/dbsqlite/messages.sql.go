@@ -2021,7 +2021,7 @@ WITH clock AS MATERIALIZED (
     SELECT sqlite_now_unix_micros() AS now
 )
 SELECT COUNT(*)
-FROM messages AS m
+FROM messages AS m INDEXED BY messages_owner_peer_media_idx
 WHERE m.owner_id = ?1
   AND m.peer_type = ?2
   AND m.peer_id = ?3
@@ -2063,62 +2063,83 @@ WITH RECURSIVE clock AS MATERIALIZED (
 ), bound AS MATERIALIZED (
     SELECT CASE WHEN ?4 = 0 THEN 9223372036854775807
                 ELSE ?4 * 1000000 END AS date
-), race(skip_date, skip_id, seek_id) AS (
+), race(skip_date, skip_id, seek_id, found) AS (
     
     
     SELECT skip.date, skip.local_id, (
-        SELECT local_id FROM messages INDEXED BY messages_owner_peer_idx
+        SELECT local_id FROM messages INDEXED BY messages_owner_peer_media_idx
         WHERE owner_id = ?1
           AND peer_type = ?2
           AND peer_id = ?3
+          AND file_id <> 0
           AND local_id < ?5
         ORDER BY local_id DESC LIMIT 1
-    )
+    ), CASE WHEN skip.local_id < ?5
+                 AND skip.deleted = false
+                 AND (skip.expires_at IS NULL OR skip.expires_at > (SELECT now FROM clock))
+                 AND EXISTS (
+                     SELECT 1 FROM files f
+                     WHERE f.id = skip.file_id AND f.stored = true
+                       AND (f.media_kind = 'photo' OR sqlite_text_array_contains(f.subtype_rights, 'send_videos'))
+                 )
+            THEN 1 ELSE 0 END
     FROM bound
     LEFT JOIN messages AS skip ON skip.owner_id = ?1 AND skip.local_id = (
-        SELECT local_id FROM messages INDEXED BY messages_owner_peer_date_idx
+        SELECT local_id FROM messages INDEXED BY messages_owner_peer_media_date_idx
         WHERE owner_id = ?1
           AND peer_type = ?2
           AND peer_id = ?3
+          AND file_id <> 0
           AND date <= bound.date
         ORDER BY date DESC, local_id DESC LIMIT 1
     )
     WHERE ?5 <> 0
     UNION ALL
     SELECT skip.date, skip.local_id, (
-        SELECT local_id FROM messages INDEXED BY messages_owner_peer_idx
+        SELECT local_id FROM messages INDEXED BY messages_owner_peer_media_idx
         WHERE owner_id = ?1
           AND peer_type = ?2
           AND peer_id = ?3
+          AND file_id <> 0
           AND local_id < race.seek_id
         ORDER BY local_id DESC LIMIT 1
-    )
+    ), race.found + CASE WHEN skip.local_id < ?5
+                 AND skip.deleted = false
+                 AND (skip.expires_at IS NULL OR skip.expires_at > (SELECT now FROM clock))
+                 AND EXISTS (
+                     SELECT 1 FROM files f
+                     WHERE f.id = skip.file_id AND f.stored = true
+                       AND (f.media_kind = 'photo' OR sqlite_text_array_contains(f.subtype_rights, 'send_videos'))
+                 )
+            THEN 1 ELSE 0 END
     FROM race
     LEFT JOIN messages AS skip ON skip.owner_id = ?1 AND skip.local_id = COALESCE((
         
         
-        SELECT local_id FROM messages INDEXED BY messages_owner_peer_date_idx
+        SELECT local_id FROM messages INDEXED BY messages_owner_peer_media_date_idx
         WHERE owner_id = ?1
           AND peer_type = ?2
           AND peer_id = ?3
+          AND file_id <> 0
           AND date = race.skip_date AND local_id < race.skip_id
         ORDER BY local_id DESC LIMIT 1
     ), (
-        SELECT local_id FROM messages INDEXED BY messages_owner_peer_date_idx
+        SELECT local_id FROM messages INDEXED BY messages_owner_peer_media_date_idx
         WHERE owner_id = ?1
           AND peer_type = ?2
           AND peer_id = ?3
+          AND file_id <> 0
           AND date < race.skip_date
         ORDER BY date DESC, local_id DESC LIMIT 1
     ))
-    WHERE race.seek_id IS NOT NULL
+    WHERE race.seek_id IS NOT NULL AND race.skip_id IS NOT NULL
       
-      AND race.skip_id >= ?5
+      AND race.found < ?6
 ), plan AS MATERIALIZED (
     SELECT EXISTS (SELECT 1 FROM race WHERE seek_id IS NULL) AS by_id
 )
 SELECT m.owner_id, m.local_id, m.peer_id, m.from_id, m.date, m.message, m.out, m.edit_date, m.deleted, m.random_id, m.peer_local_id, m.peer_type, m.fanout_id, m.action_type, m.action_user_id, m.file_id, m.reply_to_msg_id, m.fwd_from_id, m.fwd_date, m.fwd_channel_id, m.fwd_channel_post, m.message_tsv, m.reply_to_trusted, m.grouped_id, m.fwd_post_author, m.ttl_period, m.expires_at, m.entities, m.sticker_document_id, m.quote_text, m.quote_entities, m.quote_offset
-FROM messages AS m INDEXED BY messages_owner_peer_date_idx
+FROM messages AS m INDEXED BY messages_owner_peer_media_date_idx
 WHERE m.owner_id = ?1
   AND m.peer_type = ?2
   AND m.peer_id = ?3
@@ -2140,7 +2161,7 @@ WHERE m.owner_id = ?1
   )
 UNION ALL
 SELECT m.owner_id, m.local_id, m.peer_id, m.from_id, m.date, m.message, m.out, m.edit_date, m.deleted, m.random_id, m.peer_local_id, m.peer_type, m.fanout_id, m.action_type, m.action_user_id, m.file_id, m.reply_to_msg_id, m.fwd_from_id, m.fwd_date, m.fwd_channel_id, m.fwd_channel_post, m.message_tsv, m.reply_to_trusted, m.grouped_id, m.fwd_post_author, m.ttl_period, m.expires_at, m.entities, m.sticker_document_id, m.quote_text, m.quote_entities, m.quote_offset
-FROM messages AS m INDEXED BY messages_owner_peer_idx
+FROM messages AS m INDEXED BY messages_owner_peer_media_idx
 WHERE m.owner_id = ?1
   AND m.peer_type = ?2
   AND m.peer_id = ?3
@@ -2243,19 +2264,21 @@ WITH RECURSIVE clock AS MATERIALIZED (
     
     
     SELECT skip.date, skip.local_id, (
-        SELECT local_id FROM messages INDEXED BY messages_owner_peer_idx
+        SELECT local_id FROM messages INDEXED BY messages_owner_peer_media_idx
         WHERE owner_id = ?1
           AND peer_type = ?2
           AND peer_id = ?3
+          AND file_id <> 0
           AND local_id < ?5
         ORDER BY local_id DESC LIMIT 1
     )
     FROM bound
     LEFT JOIN messages AS skip ON skip.owner_id = ?1 AND skip.local_id = (
-        SELECT local_id FROM messages INDEXED BY messages_owner_peer_date_idx
+        SELECT local_id FROM messages INDEXED BY messages_owner_peer_media_date_idx
         WHERE owner_id = ?1
           AND peer_type = ?2
           AND peer_id = ?3
+          AND file_id <> 0
           AND date <= bound.date
         ORDER BY date DESC, local_id DESC LIMIT 1
     )
@@ -2264,10 +2287,11 @@ WITH RECURSIVE clock AS MATERIALIZED (
       AND ?4 <> 0
     UNION ALL
     SELECT skip.date, skip.local_id, (
-        SELECT local_id FROM messages INDEXED BY messages_owner_peer_idx
+        SELECT local_id FROM messages INDEXED BY messages_owner_peer_media_idx
         WHERE owner_id = ?1
           AND peer_type = ?2
           AND peer_id = ?3
+          AND file_id <> 0
           AND local_id < race.seek_id
         ORDER BY local_id DESC LIMIT 1
     )
@@ -2275,17 +2299,19 @@ WITH RECURSIVE clock AS MATERIALIZED (
     LEFT JOIN messages AS skip ON skip.owner_id = ?1 AND skip.local_id = COALESCE((
         
         
-        SELECT local_id FROM messages INDEXED BY messages_owner_peer_date_idx
+        SELECT local_id FROM messages INDEXED BY messages_owner_peer_media_date_idx
         WHERE owner_id = ?1
           AND peer_type = ?2
           AND peer_id = ?3
+          AND file_id <> 0
           AND date = race.skip_date AND local_id < race.skip_id
         ORDER BY local_id DESC LIMIT 1
     ), (
-        SELECT local_id FROM messages INDEXED BY messages_owner_peer_date_idx
+        SELECT local_id FROM messages INDEXED BY messages_owner_peer_media_date_idx
         WHERE owner_id = ?1
           AND peer_type = ?2
           AND peer_id = ?3
+          AND file_id <> 0
           AND date < race.skip_date
         ORDER BY date DESC, local_id DESC LIMIT 1
     ))
@@ -2296,7 +2322,7 @@ WITH RECURSIVE clock AS MATERIALIZED (
     ) AS by_id
 ), matched AS (
     SELECT m.date / 86400000000 AS day, m.local_id
-    FROM messages AS m INDEXED BY messages_owner_peer_date_idx
+    FROM messages AS m INDEXED BY messages_owner_peer_media_date_idx
     WHERE m.owner_id = ?1
       AND m.peer_type = ?2
       AND m.peer_id = ?3
@@ -2318,7 +2344,7 @@ WITH RECURSIVE clock AS MATERIALIZED (
       )
     UNION ALL
     SELECT m.date / 86400000000 AS day, m.local_id
-    FROM messages AS m INDEXED BY messages_owner_peer_idx
+    FROM messages AS m INDEXED BY messages_owner_peer_media_idx
     WHERE m.owner_id = ?1
       AND m.peer_type = ?2
       AND m.peer_id = ?3

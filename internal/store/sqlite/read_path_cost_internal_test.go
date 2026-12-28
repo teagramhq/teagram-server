@@ -295,3 +295,125 @@ func TestCalendarCursorCostWithSharedDates(t *testing.T) {
 		t.Errorf("VM steps grew from %d to %d for four times the messages of one date", small, grown)
 	}
 }
+
+// calendarCostStore holds the messages between users 1 and 2 that the statements
+// add, on top of one stored photo, file 1.
+func calendarCostStore(t *testing.T, statements ...string) *DB {
+	t.Helper()
+	store, err := Open(filepath.Join(t.TempDir(), "calendar-cost.db"), make([]byte, 32), Options{})
+	if err != nil {
+		t.Fatalf("open SQLite store: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := store.Close(); err != nil {
+			t.Errorf("close SQLite store: %v", err)
+		}
+	})
+	for _, statement := range append([]string{
+		`INSERT INTO users (id, kind) VALUES (1, 'bot'), (2, 'bot')`,
+		`INSERT INTO files (id, uploader_id, access_hash, size, mime_type, file_name, stored, media_kind, width, height, subtype_rights)
+			VALUES (1, 1, 1, 1, 'image/jpeg', 'photo', 1, 'photo', 10, 10, '["send_photos"]')`,
+	}, statements...) {
+		if _, err := store.ExecContext(t.Context(), statement); err != nil {
+			t.Fatalf("seed calendar fixture %q: %v", statement, err)
+		}
+	}
+	return store
+}
+
+// calendarMessages inserts the messages with local ids from first to last, each
+// dated by the date expression of its id n.
+func calendarMessages(first, last int, date string, fileID int) string {
+	return fmt.Sprintf(`WITH RECURSIVE seq(n) AS (SELECT %d UNION ALL SELECT n + 1 FROM seq WHERE n < %d)
+		INSERT INTO messages (owner_id, local_id, peer_type, peer_id, from_id, date, message, "out", file_id)
+		SELECT 1, n, 1, 2, 1, (%s) * 1000000, 'm', 1, %d FROM seq`, first, last, date, fileID)
+}
+
+// The calendar reads media only, so the text around it must not cost anything.
+func TestCalendarCostIgnoresTextHistory(t *testing.T) {
+	history := func(text int) *DB {
+		return calendarCostStore(t,
+			calendarMessages(1, text, "n", 0),
+			calendarMessages(10001, 10020, "n", 1),
+			calendarMessages(20001, 20000+text, "n", 0),
+		)
+	}
+	small, grown := history(100), history(1600)
+	cursors := []struct {
+		name                 string
+		offsetID, offsetDate int64
+	}{
+		{"first request", 0, 0},
+		{"date", 0, 10015},
+		{"low id", 10005, 0},
+		{"high id", 10019, 0},
+		{"low id and later date", 10005, 1_000_000},
+		{"high id and date", 10019, 10015},
+	}
+	for _, query := range []struct {
+		name string
+		sql  string
+	}{
+		{"SearchResultsCalendarCount", calendarCountSQL},
+		{"SearchResultsCalendarPage", calendarPageSQL},
+		{"SearchResultsCalendarPeriods", calendarPeriodsSQL},
+	} {
+		for _, cursor := range cursors {
+			t.Run(query.name+" "+cursor.name, func(t *testing.T) {
+				args := map[string]any{
+					"owner_id": int64(1), "peer_type": int64(1), "peer_id": int64(2),
+					"offset_date": cursor.offsetDate, "offset_id": cursor.offsetID, "lim": int64(10),
+				}
+				wantRows, before := pairingSteps(t, small, query.sql, args)
+				rows, after := pairingSteps(t, grown, query.sql, args)
+				if rows != wantRows || rows == 0 {
+					t.Fatalf("rows = %d and %d, want the same media", wantRows, rows)
+				}
+				if after > before+before/4+10 {
+					t.Errorf("VM steps grew from %d to %d for sixteen times the text", before, after)
+				}
+			})
+		}
+	}
+}
+
+// A page below an ID cursor must not stop choosing the ID index at the first
+// match by date: the rest of the page can lie past every newer ID.
+func TestCalendarPageCostWithLateDatesBelowCursor(t *testing.T) {
+	for _, fixture := range []struct {
+		name     string
+		offsetID int64
+		seed     func(newer int) []string
+	}{
+		{"one late photo", 11, func(newer int) []string {
+			return []string{
+				calendarMessages(1, 10+newer, "n", 1),
+				`UPDATE messages SET date = 1000000000000 WHERE local_id = 10`,
+			}
+		}},
+		// Late rows the page does not show must not count towards filling it.
+		{"late deleted photos", 21, func(newer int) []string {
+			return []string{
+				calendarMessages(1, 20+newer, "n", 1),
+				`UPDATE messages SET date = 1000000000000 + local_id, deleted = 1 WHERE local_id BETWEEN 11 AND 20`,
+			}
+		}},
+	} {
+		t.Run(fixture.name, func(t *testing.T) {
+			measure := func(newer int) int {
+				rows, steps := pairingSteps(t, calendarCostStore(t, fixture.seed(newer)...), calendarPageSQL, map[string]any{
+					"owner_id": int64(1), "peer_type": int64(1), "peer_id": int64(2),
+					"offset_date": int64(0), "offset_id": fixture.offsetID, "lim": int64(10),
+				})
+				if rows != 10 {
+					t.Fatalf("rows = %d, want 10", rows)
+				}
+				return steps
+			}
+			small, grown := measure(100), measure(1600)
+			if grown > small+small/4+10 {
+				t.Errorf("VM steps grew from %d to %d for sixteen times the newer photos", small, grown)
+			}
+		})
+	}
+}

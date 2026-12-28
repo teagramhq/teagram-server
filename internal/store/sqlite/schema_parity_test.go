@@ -77,12 +77,14 @@ var postgresOnlyIndexes = map[string]string{
 	"users_name_tsv_idx":                                              "PostgreSQL GIN full-text index is replaced by the SQLite FTS5 index and triggers",
 }
 
-// SQLite-only indexes keep the SQLite dialog-preview plan bounded without
-// changing the PostgreSQL schema or queries.
+// SQLite-only indexes keep the SQLite dialog-preview and calendar plans bounded
+// without changing the PostgreSQL schema or queries.
 var sqliteOnlyIndexes = map[string]string{
 	"channel_messages_visible_local_idx":     "SQLite dialog-preview index for never-expiring posts",
 	"channel_messages_visible_expiry_idx":    "SQLite dialog-preview index for unexpired TTL existence checks",
 	"channel_messages_visible_ttl_local_idx": "SQLite dialog-preview index for local-ID ordered TTL lookups",
+	"messages_owner_peer_media_idx":          "SQLite calendar index for one dialog's media by ID",
+	"messages_owner_peer_media_date_idx":     "SQLite calendar index for one dialog's media by date",
 }
 
 // SQLite-only tables maintain the bounded per-local-ID TTL expiry lookup.
