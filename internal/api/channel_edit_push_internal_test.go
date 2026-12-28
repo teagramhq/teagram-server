@@ -15,14 +15,26 @@ import (
 	"github.com/teagramhq/teagram-server/internal/store"
 )
 
-type reactionQueryCounter struct{ n atomic.Int64 }
+// reactionQueryCounter counts the runs of each sqlc query that reads reactions.
+type reactionQueryCounter struct{ counts, choices, own atomic.Int64 }
 
 func (c *reactionQueryCounter) TraceQueryStart(ctx context.Context, _ *pgx.Conn, data pgx.TraceQueryStartData) context.Context {
-	if strings.Contains(data.SQL, "channel_message_reactions") {
-		c.n.Add(1)
+	switch {
+	case strings.HasPrefix(data.SQL, "-- name: ChannelReactionCountsByMessageIDs "):
+		c.counts.Add(1)
+	case strings.HasPrefix(data.SQL, "-- name: ChannelReactionChoicesByReactors "):
+		c.choices.Add(1)
+	case strings.HasPrefix(data.SQL, "-- name: ChannelOwnReactionsByMessageIDs "):
+		c.own.Add(1)
 	}
 	return ctx
 }
+
+func (c *reactionQueryCounter) read() reactionQueries {
+	return reactionQueries{counts: c.counts.Load(), choices: c.choices.Load(), own: c.own.Load()}
+}
+
+type reactionQueries struct{ counts, choices, own int64 }
 
 func (*reactionQueryCounter) TraceQueryEnd(context.Context, *pgx.Conn, pgx.TraceQueryEndData) {}
 
@@ -147,11 +159,14 @@ func TestDeliverChannelEditReadsReactionsOncePerDelivery(t *testing.T) {
 	}
 	f.edit(t, "edited")
 
-	queries := map[int]int64{}
 	for _, recipients := range []int{1, 100} {
-		before := counter.n.Load()
+		before := counter.read()
 		conns := f.deliver(f.members[:recipients])
-		queries[recipients] = counter.n.Load() - before
+		after := counter.read()
+		got := reactionQueries{after.counts - before.counts, after.choices - before.choices, after.own - before.own}
+		if want := (reactionQueries{counts: 1, choices: 1}); got != want {
+			t.Fatalf("reaction queries for %d recipients = %+v, want %+v", recipients, got, want)
+		}
 		for i, member := range f.members[:recipients] {
 			_, message := pushedEdit(t, conns[member])
 			reactions, ok := message.GetReactions()
@@ -162,8 +177,5 @@ func TestDeliverChannelEditReadsReactionsOncePerDelivery(t *testing.T) {
 				t.Fatalf("member %d chosen = %v, want %v", i, chosen, i < 2)
 			}
 		}
-	}
-	if queries[1] != 2 || queries[100] != 2 {
-		t.Fatalf("reaction queries for 1 and 100 recipients = %d and %d, want 2 and 2", queries[1], queries[100])
 	}
 }

@@ -54,7 +54,8 @@ func (h *handlers) editChannelMessage(r *mtproto.Request, channelID int64, req *
 		return nil, err
 	}
 
-	edit, err := h.store.EditChannelMessage(r.Ctx, channelID, r.UserID, int64(req.ID), text, entities, limits, newTextCharges...)
+	localID := int64(req.ID)
+	edit, err := h.store.EditChannelMessage(r.Ctx, channelID, r.UserID, localID, text, entities, limits, newTextCharges...)
 	if mapped, ok := h.demoGeneralChatRateLimitError(r, err); ok {
 		return nil, mapped
 	}
@@ -76,7 +77,7 @@ func (h *handlers) editChannelMessage(r *mtproto.Request, channelID int64, req *
 	case errors.Is(err, store.ErrMediaInvalid):
 		return nil, errInputRequestInvalid
 	case err != nil:
-		h.log.Error("edit channel message", "user_id", r.UserID, "channel_id", channelID, "err", err)
+		h.log.Error("edit channel message", "user_id", r.UserID, "channel_id", channelID, "local_id", localID, "err", err)
 		return nil, errInternal
 	}
 	if h.channelEditAfterCommitHook != nil {
@@ -90,7 +91,7 @@ func (h *handlers) editChannelMessage(r *mtproto.Request, channelID int64, req *
 	if err != nil {
 		// The edit is saved, so it must not be reported as failed. The push and
 		// getChannelDifference carry it.
-		h.log.Error("render channel edit", "user_id", r.UserID, "channel_id", channelID, "err", err)
+		h.log.Error("render channel edit", "user_id", r.UserID, "channel_id", channelID, "local_id", localID, "err", err)
 		return &tg.Updates{Date: int(h.now().Unix())}, nil
 	}
 	return &tg.Updates{Updates: batch.ups, Users: batch.users, Chats: batch.chats, Date: int(h.now().Unix())}, nil

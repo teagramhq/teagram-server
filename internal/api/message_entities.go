@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"errors"
 	"regexp"
 	"strings"
 	"unicode"
@@ -40,9 +41,14 @@ func (h *handlers) completeMessageEntities(viewerID int64, text string, entities
 		return nil, err
 	}
 	// Checked after marking: the added URLs count towards the size limit.
-	if _, err = store.EncodeMessageEntities(merged); err != nil {
+	_, err = store.EncodeMessageEntities(merged)
+	switch {
+	case errors.Is(err, store.ErrPollInvalid):
 		h.log.Debug("refuse message entities", "user_id", viewerID, "err", err)
 		return nil, errInputRequestInvalid
+	case err != nil:
+		h.log.Error("encode message entities", "user_id", viewerID, "err", err)
+		return nil, errInternal
 	}
 	return merged, nil
 }

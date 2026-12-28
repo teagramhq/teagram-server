@@ -428,3 +428,11 @@ func TestReadChannelUpdatesMarksEachViewersReactions(t *testing.T) {
 		t.Fatalf("events after the head = %#v", got)
 	}
 }
+
+func TestZeroChannelEditHasNoPts(t *testing.T) {
+	t.Parallel()
+	var edit store.ChannelEdit
+	if got := edit.Pts(); got != 0 {
+		t.Fatalf("zero edit pts = %d, want 0", got)
+	}
+}

@@ -38,11 +38,12 @@ type ChannelEdit struct {
 	// Log holds the edit's own event, the post as this edit wrote it and its
 	// reactions as the editor sees them.
 	Log ChannelLog
+	pts int
 }
 
 // Pts is the channel pts of the edit's event.
 func (e ChannelEdit) Pts() int {
-	return e.Log.events[0].Pts
+	return e.pts
 }
 
 // EditChannelMessage replaces the text and formatting of one live post and
@@ -194,6 +195,7 @@ func (s *Store) EditChannelMessage(
 	}
 	return ChannelEdit{
 		Broadcast: !channel.Megagroup,
+		pts:       int(pts),
 		Log: ChannelLog{
 			events:    []ChannelEvent{{Pts: int(pts), Type: EventEdit, LocalID: localID}},
 			messages:  map[int64]ChannelMessage{localID: channelMessageFromFields(channelMsgFields(written))},
