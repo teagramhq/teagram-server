@@ -1,4 +1,4 @@
--- SQLite form of PostgreSQL migration 20261227000027: how far behind an earlier
+-- SQLite form of PostgreSQL migration 20261228000028: how far behind an earlier
 -- post any post of a channel has been dated, in microseconds.
 
 CREATE TABLE channel_post_date_skews (

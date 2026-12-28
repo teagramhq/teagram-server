@@ -1,4 +1,4 @@
--- SQLite form of PostgreSQL migration 20261227000015.
+-- SQLite form of PostgreSQL migration 20261228000016.
 
 CREATE INDEX messages_private_voice_idx
     ON messages (owner_id, ttl_period, date DESC, peer_id DESC, local_id DESC)

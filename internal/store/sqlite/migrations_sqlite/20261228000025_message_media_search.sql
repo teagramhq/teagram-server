@@ -1,4 +1,4 @@
--- SQLite form of PostgreSQL migrations 20261227000024 to 20261227000026: one
+-- SQLite form of PostgreSQL migrations 20261228000025 to 20261228000027: one
 -- row per message, media filter and word, ordered so that a media search with a
 -- text reads only the words' live rows, and the number of rows each word has in
 -- a chat or channel, so that the search walks the rarest one. SQLite applies

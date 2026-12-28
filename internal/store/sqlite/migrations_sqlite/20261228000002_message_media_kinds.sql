@@ -1,5 +1,5 @@
 -- The media kind of each message that carries a file, as PostgreSQL migration
--- 20261227000001 stores it: 1 photo, 2 document, 4 video, 8 GIF,
+-- 20261228000002 stores it: 1 photo, 2 document, 4 video, 8 GIF,
 -- 16 round video, 32 voice, 64 music. NULL means the row carries no file.
 
 ALTER TABLE messages ADD COLUMN media_kinds INTEGER;

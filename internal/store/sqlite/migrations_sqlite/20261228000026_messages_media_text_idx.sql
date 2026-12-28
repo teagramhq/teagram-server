@@ -1,4 +1,4 @@
--- SQLite form of PostgreSQL migration 20261227000025: the postings are
+-- SQLite form of PostgreSQL migration 20261228000026: the postings are
 -- ordered by their primary key; this finds a message's rows to replace.
 
 CREATE INDEX _sqlite_messages_media_text_idx

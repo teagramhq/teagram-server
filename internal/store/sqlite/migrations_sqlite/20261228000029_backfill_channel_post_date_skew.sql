@@ -1,4 +1,4 @@
--- SQLite form of PostgreSQL migration 20261227000028.
+-- SQLite form of PostgreSQL migration 20261228000029.
 
 WITH run AS (
     SELECT channel_id, date, max(date) OVER (PARTITION BY channel_id ORDER BY local_id) AS high

@@ -1,5 +1,5 @@
 -- Give existing messages their media kind, as PostgreSQL migration
--- 20261227000002 does in batches. SQLite applies migrations before the store
+-- 20261228000003 does in batches. SQLite applies migrations before the store
 -- serves anything, so one statement per table is enough.
 
 UPDATE messages

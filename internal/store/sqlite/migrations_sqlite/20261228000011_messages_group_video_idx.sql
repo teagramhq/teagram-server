@@ -1,4 +1,4 @@
--- SQLite form of PostgreSQL migration 20261227000010.
+-- SQLite form of PostgreSQL migration 20261228000011.
 
 CREATE INDEX messages_group_video_idx
     ON messages (owner_id, peer_id, ttl_period, date DESC, local_id DESC)

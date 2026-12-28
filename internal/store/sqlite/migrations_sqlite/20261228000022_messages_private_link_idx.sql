@@ -1,4 +1,4 @@
--- SQLite form of PostgreSQL migration 20261227000021.
+-- SQLite form of PostgreSQL migration 20261228000022.
 
 CREATE INDEX messages_private_link_idx
     ON messages (owner_id, ttl_period, date DESC, peer_id DESC, local_id DESC)

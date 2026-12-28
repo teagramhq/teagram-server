@@ -13,8 +13,8 @@ import (
 )
 
 const (
-	mediaKindsMigration         = "20261227000001_message_media_kinds.sql"
-	mediaKindsBackfillMigration = "20261227000002_backfill_message_media_kinds.sql"
+	mediaKindsMigration         = "20261228000002_message_media_kinds.sql"
+	mediaKindsBackfillMigration = "20261228000003_backfill_message_media_kinds.sql"
 )
 
 // Messages written before the update are found like new ones, a row the previous
@@ -147,7 +147,7 @@ func TestMessageMediaKindsMigrationFillsOlderMessages(t *testing.T) {
 	if _, err := conn.Exec(ctx, profilePhotoReadMigration(t, mediaKindsBackfillMigration)); err != nil {
 		t.Fatalf("run the fill again: %v", err)
 	}
-	if _, err := conn.Exec(ctx, profilePhotoReadMigration(t, "20261227000028_backfill_channel_post_date_skew.sql")); err != nil {
+	if _, err := conn.Exec(ctx, profilePhotoReadMigration(t, "20261228000029_backfill_channel_post_date_skew.sql")); err != nil {
 		t.Fatalf("run the date skew fill again: %v", err)
 	}
 	if !slices.Equal(before, versions()) {

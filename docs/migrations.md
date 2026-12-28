@@ -238,35 +238,31 @@ database, with the same retention and access boundaries described in the
 
 ### Media kinds for global search
 
-The SQLite forms of `20261227000001` to `20261227000035` are numbered
-`20261228000002` to `20261228000036`: the SQLite migrator refuses a version
-below one a database already applied, and `20261228000001` was there first.
-
-`20261227000001` adds `media_kinds` to `messages` and `channel_messages` with
+`20261228000002` adds `media_kinds` to `messages` and `channel_messages` with
 triggers that set it from the file, so writes by the previous binary get it too.
-`20261227000002` fills existing rows in primary-key batches of 500 that each
-commit; it can be run again and then rewrites nothing. `20261227000003` to
-`20261227000023` build one partial index each, concurrently, one per
+`20261228000003` fills existing rows in primary-key batches of 500 that each
+commit; it can be run again and then rewrites nothing. `20261228000004` to
+`20261228000024` build one partial index each, concurrently, one per
 `messages.searchGlobal` media filter and row source. The fill scans both message
 tables once and rewrites the rows that carry a file, so its duration grows with
 the table sizes. The change only adds: rolling the server back needs no data
 change. A concurrent build that fails leaves an invalid index, which the server
 refuses at startup; drop it and apply again.
 
-`20261227000024` adds the key functions of a media search with a text, and
-`20261227000025` and `20261227000026` build one GIN index per message table on
+`20261228000025` adds the key functions of a media search with a text, and
+`20261228000026` and `20261228000027` build one GIN index per message table on
 them, concurrently. The indexes hold only messages with media or a link. SQLite
 keeps the same keys in two posting tables with a count of rows per word, filled
 when the database is opened;
 they hold words of those messages in plain text inside the encrypted database,
 with the same retention and access boundaries as its other search postings.
 
-`20261227000027` adds `channel_post_date_skews` and a trigger that records in it
+`20261228000028` adds `channel_post_date_skews` and a trigger that records in it
 how far behind an earlier post any post of a channel is dated, and
-`20261227000028` fills it for existing posts, one channel per committed
+`20261228000029` fills it for existing posts, one channel per committed
 transaction. It reads each channel's posts once.
 
-`20261227000029` to `20261227000035` add, concurrently, one more partial index
+`20261228000030` to `20261228000036` add, concurrently, one more partial index
 per filter on channel posts, keyed by post id. A member whose history starts
 late is read from these, so no hidden post is read.
 

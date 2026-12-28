@@ -1,4 +1,4 @@
--- SQLite form of PostgreSQL migration 20261227000008.
+-- SQLite form of PostgreSQL migration 20261228000009.
 
 CREATE INDEX channel_messages_photo_idx
     ON channel_messages (channel_id, ttl_period, date DESC, local_id DESC)
