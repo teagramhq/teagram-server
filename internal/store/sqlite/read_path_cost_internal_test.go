@@ -171,6 +171,18 @@ func TestReadPathQueryCostFollowsOwnRows(t *testing.T) {
 			}
 		}
 	}
+	idCursor := func(offsetID func(n int) int, offsetDate int64) func(int) map[string]any {
+		return func(n int) map[string]any {
+			args := calendar(n)
+			args["offset_id"] = int64(offsetID(n))
+			args["offset_date"] = offsetDate
+			return args
+		}
+	}
+	low := func(int) int { return 11 }
+	high := func(n int) int { return n - 5 }
+	// Later than every message, so only the ID cursor narrows the range.
+	const laterDate = int64(1_000_000)
 	one := func(int) int { return 1 }
 	ten := func(int) int { return 10 }
 	each := func(n int) int { return n }
@@ -193,6 +205,16 @@ func TestReadPathQueryCostFollowsOwnRows(t *testing.T) {
 		// An old cursor must not walk the history newer than it.
 		{"SearchResultsCalendarPageOldCursor", calendarPageSQL, oldCursor, ten, true},
 		{"SearchResultsCalendarPeriodsOldCursor", calendarPeriodsSQL, oldCursor, one, true},
+		// An ID cursor must not walk the history newer than it, with or without
+		// a date bound that admits everything.
+		{"SearchResultsCalendarPageLowID", calendarPageSQL, idCursor(low, 0), ten, true},
+		{"SearchResultsCalendarPeriodsLowID", calendarPeriodsSQL, idCursor(low, 0), one, true},
+		{"SearchResultsCalendarPageLowIDLaterDate", calendarPageSQL, idCursor(low, laterDate), ten, true},
+		{"SearchResultsCalendarPeriodsLowIDLaterDate", calendarPeriodsSQL, idCursor(low, laterDate), one, true},
+		// A cursor near the top must not sort the history older than it.
+		{"SearchResultsCalendarPageHighID", calendarPageSQL, idCursor(high, 0), ten, true},
+		{"SearchResultsCalendarPageHighIDLaterDate", calendarPageSQL, idCursor(high, laterDate), ten, true},
+		{"SearchResultsCalendarPeriodsHighIDOldDate", calendarPeriodsSQL, idCursor(high, 10), one, true},
 		{"ChannelHistoryUsersForViewer", channelHistoryUsersSQL, func(n int) map[string]any {
 			return map[string]any{
 				"viewer_id": int64(1), "ids": pairingArray(1001, n),
@@ -245,5 +267,31 @@ func TestReadPathQueryCostFollowsOwnRows(t *testing.T) {
 				t.Errorf("VM steps grew from %d to %d for sixteen times the unrelated rows", small, crowded)
 			}
 		})
+	}
+}
+
+// Messages of one batch share a date. Walking them by date must not reread the
+// ones already passed.
+func TestCalendarCursorCostWithSharedDates(t *testing.T) {
+	measure := func(t *testing.T, own int) int {
+		t.Helper()
+		store := readPathCostStore(t, own, 1)
+		if _, err := store.ExecContext(t.Context(), `UPDATE messages SET date = 1000000 WHERE owner_id = 1`); err != nil {
+			t.Fatalf("share one date: %v", err)
+		}
+		// A cursor in the middle keeps both ranges long.
+		rows, steps := pairingSteps(t, store, calendarPageSQL, map[string]any{
+			"owner_id": int64(1), "peer_type": int64(1), "peer_id": int64(2),
+			"offset_date": int64(0), "offset_id": int64(own / 2), "lim": int64(10),
+		})
+		if rows != 10 {
+			t.Fatalf("rows = %d, want 10", rows)
+		}
+		return steps
+	}
+	small := measure(t, 200)
+	grown := measure(t, 800)
+	if grown >= 6*small {
+		t.Errorf("VM steps grew from %d to %d for four times the messages of one date", small, grown)
 	}
 }

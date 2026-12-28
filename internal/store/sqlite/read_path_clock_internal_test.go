@@ -53,6 +53,8 @@ func advancingClockRows(t *testing.T, store *DB, start int64, column int, sqlTex
 		}()
 		for i, arg := range args {
 			switch v := arg.(type) {
+			case nil:
+				err = stmt.BindNull(i + 1)
 			case int64:
 				err = stmt.BindInt64(i+1, v)
 			case string:
@@ -103,6 +105,7 @@ func TestReadPathStatementsReadOneInstant(t *testing.T) {
 		fmt.Sprintf(`INSERT INTO channel_participants (channel_id, user_id, banned_until) VALUES (1, 1, %d)`, expiry),
 		`INSERT INTO channel_messages (channel_id, local_id, from_id, message) VALUES (1, 1, 1, 'post')`,
 		fmt.Sprintf(`UPDATE channel_messages SET expires_at = %d`, expiry),
+		`INSERT INTO cloud_drafts (owner_id, peer_type, peer_id, message, reply_to_msg_id, updated_at) VALUES (1, 3, 1, 'd', 1, 1)`,
 	} {
 		if _, err := store.ExecContext(t.Context(), statement); err != nil {
 			t.Fatalf("seed clock fixture %q: %v", statement, err)
@@ -127,6 +130,12 @@ func TestReadPathStatementsReadOneInstant(t *testing.T) {
 			"user_id": int64(1), "channel_id": int64(1), "local_id": int64(1),
 			"reaction": "", "offset_reactor_id": int64(0), "page_size": int64(10),
 		}, 0, []int64{0}, []int64{0}}, // message_visible
+		// The ban and the replied post end together: a draft that is listed has
+		// no reply target.
+		{"CloudDraftsForPeers", cloudDraftsForPeersSQL, map[string]any{
+			"owner_id": int64(1), "peer_types": "[3]", "peer_ids": "[1]",
+			"test_transaction_at_unix_micros": nil,
+		}, 4, nil, []int64{0}}, // reply_to_msg_id
 	} {
 		t.Run(query.name, func(t *testing.T) {
 			// The clock reaches the expiry on its second read.

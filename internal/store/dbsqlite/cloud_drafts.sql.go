@@ -358,9 +358,12 @@ func (q *Queries) CloudDraftsForOwner(ctx context.Context, ownerID int64) ([]Clo
 
 const cloudDraftsForPeers = `-- name: CloudDraftsForPeers :many
 
-WITH clock AS MATERIALIZED (
-    SELECT sqlite_now_unix_micros() AS now,
-           COALESCE(?4, sqlite_now_unix_micros()) AS transaction_at
+WITH statement AS MATERIALIZED (
+    SELECT sqlite_now_unix_micros() AS now
+), clock AS MATERIALIZED (
+    
+    SELECT now, COALESCE(?4, now) AS transaction_at
+    FROM statement
 ), selected AS MATERIALIZED (
     
     

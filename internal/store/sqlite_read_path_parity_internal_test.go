@@ -247,6 +247,8 @@ func TestSQLiteSearchResultsCalendarQueriesMatchPostgres(t *testing.T) {
 			return readPathMessage{owner: owner, localID: localID, peerType: PeerTypeUser, peerID: peer, date: date, fileID: fileID}
 		}
 		rows := []readPathMessage{
+			// The lowest ID with a late date: an ID cursor must still page by date.
+			dm(9, midnight.Add(2*time.Hour), photo),
 			dm(10, midnight.Add(-48*time.Hour), photo),
 			dm(11, midnight.Add(-time.Microsecond), video),
 			dm(12, midnight, photo),
@@ -259,8 +261,8 @@ func TestSQLiteSearchResultsCalendarQueriesMatchPostgres(t *testing.T) {
 			dm(19, midnight.Add(24*time.Hour), photo),
 			dm(20, midnight.Add(25*time.Hour), photo),
 		}
-		rows[8].deleted = true
-		rows[9].expired = true
+		rows[9].deleted = true
+		rows[10].expired = true
 		rows = slices.Concat(rows, []readPathMessage{
 			{owner: owner, localID: 30, peerType: PeerTypeChat, peerID: member.ID, date: midnight, fileID: photo},
 			{owner: owner, localID: 31, peerType: PeerTypeChat, peerID: left.ID, date: midnight, fileID: photo},
@@ -297,6 +299,11 @@ func TestSQLiteSearchResultsCalendarQueriesMatchPostgres(t *testing.T) {
 				{"date on midnight", 0, midnight.Unix(), 100},
 				{"date before midnight", 0, midnight.Unix() - 1, 100},
 				{"date and id", 13, midnight.Unix(), 100},
+				// Few rows below the cursor, then few above it: each index is read.
+				{"low id", 11, 0, 100},
+				{"low id and later date", 12, midnight.Add(48 * time.Hour).Unix(), 100},
+				{"high id", 20, 0, 2},
+				{"high id and date", 20, midnight.Unix(), 100},
 				{"before everything", 0, midnight.Add(-72 * time.Hour).Unix(), 100},
 				{"empty page", 0, 0, 0},
 			} {
@@ -322,11 +329,14 @@ func TestSQLiteSearchResultsCalendarQueriesMatchPostgres(t *testing.T) {
 		return out
 	})
 	whole := got["direct whole history"]
-	if ids, want := readPathLocalIDs(whole.Page), []int64{20, 13, 12, 11, 10}; whole.Count != 5 || !reflect.DeepEqual(ids, want) {
-		t.Errorf("direct calendar = count %d ids %v, want count 5 ids %v", whole.Count, ids, want)
+	if ids, want := readPathLocalIDs(whole.Page), []int64{20, 9, 13, 12, 11, 10}; whole.Count != 6 || !reflect.DeepEqual(ids, want) {
+		t.Errorf("direct calendar = count %d ids %v, want count 6 ids %v", whole.Count, ids, want)
 	}
 	if len(whole.Periods) != 4 {
 		t.Errorf("direct calendar periods = %+v, want four UTC days", whole.Periods)
+	}
+	if ids, want := readPathLocalIDs(got["direct low id and later date"].Page), []int64{9, 11, 10}; !reflect.DeepEqual(ids, want) {
+		t.Errorf("direct calendar below an ID = %v, want %v", ids, want)
 	}
 	if count := got["left chat whole history"].Count; count != 0 {
 		t.Errorf("left chat count = %d, want 0", count)

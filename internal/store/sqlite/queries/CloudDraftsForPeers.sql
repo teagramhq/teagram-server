@@ -1,8 +1,11 @@
 -- name: CloudDraftsForPeers :many
 -- Message expiry uses statement time; channel bans use transaction time.
-WITH clock AS MATERIALIZED (
-    SELECT sqlite_now_unix_micros() AS now,
-           COALESCE(sqlc.narg(test_transaction_at_unix_micros), sqlite_now_unix_micros()) AS transaction_at
+WITH statement AS MATERIALIZED (
+    SELECT sqlite_now_unix_micros() AS now
+), clock AS MATERIALIZED (
+    -- Outside a transaction both times are one instant, so one clock read.
+    SELECT now, COALESCE(sqlc.narg(test_transaction_at_unix_micros), now) AS transaction_at
+    FROM statement
 ), selected AS MATERIALIZED (
     -- One grouping pass pairs the arrays by position. Joining two json_each
     -- scans is quadratic because their keys are not indexed.
