@@ -2510,3 +2510,19 @@ func ForwardMessagesForTestWithDemoGeneralChat(s *store.Store, userID int64, req
 	h.demoGeneralChatEnabled = true
 	return h.handleForwardMessages(&mtproto.Request{Ctx: context.Background(), UserID: userID, Buf: &buf})
 }
+
+// ForwardMessagesForTestWithDemoGeneralChatFromTailnet is the same forward over
+// the tailnet listener, which General's limits do not apply to.
+func ForwardMessagesForTestWithDemoGeneralChatFromTailnet(
+	s *store.Store, userID int64, req *tg.MessagesForwardMessagesRequest, blobs blob.Store,
+) (bin.Encoder, error) {
+	var buf bin.Buffer
+	if err := req.Encode(&buf); err != nil {
+		return nil, err
+	}
+	h := testHandlers(s)
+	h.blobs, h.demoGeneralChatEnabled = blobs, true
+	r := &mtproto.Request{Ctx: context.Background(), UserID: userID, Buf: &buf}
+	mtproto.MarkRequestTailnetForTesting(r)
+	return h.handleForwardMessages(r)
+}

@@ -136,10 +136,10 @@ func demoGeneralForwardAdmit(
 	}
 }
 
-// forwardPhotoDigests hashes the photos among sources whose file rows carry no
-// content digest and records it, so each is read once. It runs ahead of the
-// write, which holds the destination's lock. It reads nothing when a fresh item
-// is a file, which the write refuses.
+// forwardPhotoDigests hashes the photos among the fresh sources whose file rows
+// carry no content digest and records it, so each is read once. It runs ahead of
+// the write, which holds the destination's lock. It reads nothing when a fresh
+// item is a file, which the write refuses.
 func (h *handlers) forwardPhotoDigests(
 	r *mtproto.Request, sources []store.ForwardSource, fresh []int,
 ) (map[int64][]byte, error) {
@@ -149,9 +149,9 @@ func (h *handlers) forwardPhotoDigests(
 		return digests, nil
 	}
 	var fileIDs []int64
-	for _, src := range sources {
-		if src.FileID != 0 {
-			fileIDs = append(fileIDs, src.FileID)
+	for _, i := range fresh {
+		if id := sources[i].FileID; id != 0 {
+			fileIDs = append(fileIDs, id)
 		}
 	}
 	if len(fileIDs) == 0 {
@@ -162,14 +162,12 @@ func (h *handlers) forwardPhotoDigests(
 		h.log.Error("load forwarded photos", "user_id", r.UserID, "err", err)
 		return nil, errInternal
 	}
-	for _, i := range fresh {
-		if file, ok := files[sources[i].FileID]; ok && file.Kind != store.FileKindPhoto {
-			return digests, nil
-		}
-	}
 	var missing []store.File
 	for _, file := range files {
-		if file.Kind == store.FileKindPhoto && len(file.ContentSHA256) != sha256.Size {
+		if file.Kind != store.FileKindPhoto {
+			return digests, nil
+		}
+		if len(file.ContentSHA256) != sha256.Size {
 			missing = append(missing, file)
 		}
 	}
@@ -217,7 +215,7 @@ func (h *handlers) channelForwardError(r *mtproto.Request, channelID int64, err 
 	case errors.Is(err, store.ErrMessageInvalid), errors.Is(err, store.ErrFileMissing):
 		return errMessageIDInvalid
 	case errors.Is(err, store.ErrMediaInvalid):
-		return errInputRequestInvalid
+		return errMediaInvalid
 	}
 	h.log.Error("forward to channel", "user_id", r.UserID, "channel_id", channelID, "err", err)
 	return errInternal

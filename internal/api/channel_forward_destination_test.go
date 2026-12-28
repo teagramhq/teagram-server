@@ -537,7 +537,12 @@ func TestForwardIntoChannelRefusesDeletedStickerSet(t *testing.T) {
 		t.Fatalf("delete sticker set: %v", err)
 	}
 
-	c.assertRefused(t, c.admin.ID, c.request(c.admin.ID, from, history[len(history)-1].ID), "INPUT_REQUEST_INVALID")
+	req := c.request(c.admin.ID, from, history[len(history)-1].ID)
+	c.assertRefused(t, c.admin.ID, req, "MEDIA_INVALID")
+	_, err := api.SendMediaForTest(s, c.admin.ID, blobs, api.TestMaxUserStorageBytes, &tg.MessagesSendMediaRequest{
+		Peer: req.ToPeer, Media: &tg.InputMediaDocument{ID: sticker.AsInput()}, RandomID: req.RandomID[0],
+	})
+	rpcError(t, err, "MEDIA_INVALID")
 }
 
 func TestForwardIntoChannelRefusesUnreadableSource(t *testing.T) {
@@ -1570,5 +1575,48 @@ func TestForwardFileAndPhotoIntoDemoGeneralChatReadsNoBlob(t *testing.T) {
 	}
 	if after := pts(); after != before+1 {
 		t.Fatalf("retry with a new photo moved pts %d to %d, want one step", before, after)
+	}
+}
+
+// Posts a retry already holds are not hashed, so they neither read a blob nor
+// count against General's minute limit.
+func TestForwardRetryIntoDemoGeneralChatHashesOnlyNewItems(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	s := openStore(t)
+	general := createGeneralChat(t, s)
+	other := mustUser(t, s, "+15555662029")
+	member := mustUser(t, s, "+15555662030")
+	if _, _, err := s.JoinChannelByUsername(ctx, general.ID, member.ID); err != nil {
+		t.Fatalf("join General: %v", err)
+	}
+	// No photo has bytes in the blob store, so any read of one fails.
+	ids := make([]int, 0, 7)
+	for i := range int64(6) {
+		ids = append(ids, chatText(t, s, member.ID, other.ID, i+1, "", photoWithoutDigest(t, s, other.ID, 10).ID))
+	}
+	req := &tg.MessagesForwardMessagesRequest{
+		FromPeer: api.InputPeerUser(member.ID, other.ID), ToPeer: api.InputPeerChannel(member.ID, general.ID),
+		ID: ids, RandomID: []int64{9101, 9102, 9103, 9104, 9105, 9106},
+	}
+	blobs := &readCountingBlobs{Store: newBlobs(t)}
+	if _, err := api.ForwardMessagesForTestWithDemoGeneralChatFromTailnet(s, member.ID, req, blobs); err != nil {
+		t.Fatalf("forward over the tailnet: %v", err)
+	}
+	before, err := s.ChannelState(ctx, general.ID)
+	if err != nil {
+		t.Fatalf("General pts: %v", err)
+	}
+
+	req.ID = append(req.ID, chatText(t, s, member.ID, other.ID, 7, "one new text", 0))
+	req.RandomID = append(req.RandomID, 9107)
+	if _, err = api.ForwardMessagesForTestWithDemoGeneralChat(s, member.ID, req, blobs); err != nil {
+		t.Fatalf("retry with one new text: %v", err)
+	}
+	if got := blobs.reads.Load(); got != 0 {
+		t.Errorf("blob reads = %d, want 0", got)
+	}
+	if after, err := s.ChannelState(ctx, general.ID); err != nil || after != before+1 {
+		t.Fatalf("retry moved pts %d to %d, want one step: %v", before, after, err)
 	}
 }
