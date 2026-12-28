@@ -1497,7 +1497,7 @@ func (u *Updater) pushTypingToUsers(ctx context.Context, userIDs []int64, fromID
 // callback for StartListener (part 2 of MAIN-96 / MAIN-114).
 //
 // The registry supplies locally connected candidates; the database still
-// checks membership and the event ceiling in one statement snapshot.
+// checks membership and reads the events, once for all of them, in one snapshot.
 // The per-connection channel-pts watermark does not exist on Conn. The window is
 // anchored one step below that ceiling, or where a batch notification says its
 // posts start (or at JoinPts if that is higher), so the triggering events are
@@ -1527,11 +1527,26 @@ func (u *Updater) DeliverChannelPost(ctx context.Context, channelID int64) {
 }
 
 func (u *Updater) deliverChannelPost(ctx context.Context, channelID int64, userIDs []int64, connsFor func(int64) []pushConn) {
-	members, currentPts, err := u.h.store.ChannelDeliverySnapshotForUsers(ctx, channelID, userIDs)
+	// Read once for every recipient: the window's events, posts and reactions.
+	now := time.Now()
+	read, err := u.h.store.ReadChannelUpdates(ctx, channelID, userIDs, now,
+		func(_ []store.ChannelMember, pts int) (int, int) {
+			floor := pts - 1
+			if afterPts, ok := store.ChannelPostBatchFromContext(ctx); ok {
+				floor = min(floor, afterPts)
+			}
+			if last, ok := u.channelPushedPts(channelID); ok {
+				// The newest event is repeated when nothing is new.
+				floor = min(last, pts-1)
+			}
+			// Anything older than one window the client pulls over the pts gap.
+			return max(floor, pts-maxDiffEvents), maxDiffEvents + 1
+		})
 	if err != nil {
 		u.log.Error("deliver channel post snapshot", "channel_id", channelID, "err", err)
 		return
 	}
+	members, currentPts := read.Members, read.Pts
 	if len(members) == 0 {
 		return
 	}
@@ -1548,19 +1563,9 @@ func (u *Updater) deliverChannelPost(ctx context.Context, channelID int64, userI
 		availableMinIDs[member.UserID] = member.AvailableMinID
 	}
 
-	floor := currentPts - 1
-	if afterPts, ok := store.ChannelPostBatchFromContext(ctx); ok {
-		floor = min(floor, afterPts)
-	}
-	if last, ok := u.channelPushedPts(channelID); ok {
-		// The newest event is repeated when nothing is new.
-		floor = min(last, currentPts-1)
-	}
-	// Anything older than one window the client pulls over the pts gap.
-	floor = max(floor, currentPts-maxDiffEvents)
-	u.deliverChannel(ctx, members, time.Now(), connsFor,
+	u.deliverChannel(ctx, members, now, connsFor,
 		func(memberID int64, fromPts int) (channelBatch, error) {
-			return u.h.buildChannelUpdates(ctx, channelID, memberID, max(fromPts, floor), maxDiffEvents, currentPts, broadcast, availableMinIDs[memberID])
+			return u.h.buildChannelUpdates(ctx, channelID, memberID, read.Log.After(fromPts), maxDiffEvents, currentPts, broadcast, availableMinIDs[memberID])
 		},
 	)
 	u.rememberChannelPushed(channelID, currentPts)

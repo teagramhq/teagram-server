@@ -87,6 +87,34 @@ WHERE channel_id = sqlc.arg(channel_id)::bigint
 UPDATE channel_messages SET edit_date = now()
 WHERE channel_id = $1 AND local_id = $2 AND deleted = false;
 
+-- ChannelMessageForEdit locks the post an edit rewrites. Callers first hold
+-- channel_state and the caller participant SHARE lock.
+-- name: ChannelMessageForEdit :one
+SELECT channel_id, local_id, from_id, date, message, edit_date, deleted,
+       random_id, grouped_id, file_id, sticker_document_id, reply_to_msg_id,
+       action_type, ttl_period, post_author, entities, quote_text, quote_entities, quote_offset,
+       fwd_from_id, fwd_date, fwd_channel_id, fwd_channel_post, fwd_post_author
+FROM channel_messages
+WHERE channel_id = $1 AND local_id = $2
+  AND (expires_at IS NULL OR expires_at > statement_timestamp())
+FOR UPDATE;
+
+-- UpdateChannelMessageText replaces a live post's text and formatting and
+-- returns the row as written. The post may have expired since it was locked.
+-- name: UpdateChannelMessageText :one
+UPDATE channel_messages
+SET message = sqlc.arg(message),
+    entities = NULLIF(sqlc.arg(entities)::text, '')::jsonb,
+    edit_date = now()
+WHERE channel_id = sqlc.arg(channel_id)::bigint
+  AND local_id = sqlc.arg(local_id)::bigint
+  AND deleted = false
+  AND (expires_at IS NULL OR expires_at > statement_timestamp())
+RETURNING channel_id, local_id, from_id, date, message, edit_date, deleted,
+          random_id, grouped_id, file_id, sticker_document_id, reply_to_msg_id,
+          action_type, ttl_period, post_author, entities, quote_text, quote_entities, quote_offset,
+       fwd_from_id, fwd_date, fwd_channel_id, fwd_channel_post, fwd_post_author;
+
 -- name: InsertChannelCreateMessage :exec
 INSERT INTO channel_messages (channel_id, local_id, from_id, message, action_type)
 VALUES ($1, $2, $3, $4, 1);

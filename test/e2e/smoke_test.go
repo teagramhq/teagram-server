@@ -272,6 +272,10 @@ func TestSmoke(t *testing.T) {
 		t.Parallel()
 		testSmokeChannel(t)
 	})
+	t.Run("channel-edit-post", func(t *testing.T) {
+		t.Parallel()
+		testSmokeChannelEditPost(t)
+	})
 	t.Run("channel-delete", func(t *testing.T) {
 		t.Parallel()
 		testSmokeChannelDelete(t)
@@ -1270,6 +1274,22 @@ func testSmokeCloudDrafts(t *testing.T) {
 		t.Fatalf("getDialogs with cloud draft: %v", err)
 	}
 	assertCloudDraftInDialogs(t, listed, b.ID, "smoke cloud draft", false, 0)
+
+	if err := a1.call(f.ctx, func(ctx context.Context, api *tg.Client) error {
+		_, err := api.MessagesSendMessage(ctx, &tg.MessagesSendMessageRequest{
+			Peer: peerUser(a1.id, b.ID), Message: "smoke cloud draft", RandomID: 1049122, ClearDraft: true,
+		})
+		return err
+	}); err != nil {
+		t.Fatalf("send with clear_draft: %v", err)
+	}
+	cleared := recvOrCtx(t, f.ctx, a2.push.drafts, "same-owner draft clear after send")
+	if _, ok := cleared.Draft.(*tg.DraftMessageEmpty); !ok {
+		t.Fatalf("draft after send = %T, want *tg.DraftMessageEmpty", cleared.Draft)
+	}
+	if message, ok := allDraftMessage(t, f.ctx, a2, &tg.PeerUser{UserID: b.ID}); ok {
+		t.Fatalf("getAllDrafts after send still returns %q", message)
+	}
 }
 
 func testSmokeGetAllDrafts(t *testing.T) {
@@ -3682,6 +3702,22 @@ func testSmokeChannel(t *testing.T) {
 		}
 		if len(roles) != 2 || roles[creator.id] != "creator" || roles[subscriber.id] != "member" {
 			return fmt.Errorf("getParticipants roles = %v, want creator %d and subscriber %d", roles, creator.id, subscriber.id)
+		}
+		searchResult, err := api.ChannelsGetParticipants(ctx, &tg.ChannelsGetParticipantsRequest{
+			Channel: inputChannel(creator.id, channelID),
+			Filter:  &tg.ChannelParticipantsSearch{},
+			Limit:   10,
+		})
+		if err != nil {
+			return fmt.Errorf("getParticipants empty search: %w", err)
+		}
+		searched, ok := searchResult.(*tg.ChannelsChannelParticipants)
+		if !ok {
+			return fmt.Errorf("getParticipants empty search response = %T, want *tg.ChannelsChannelParticipants", searchResult)
+		}
+		if searched.Count != participants.Count || !reflect.DeepEqual(searched.Participants, participants.Participants) {
+			return fmt.Errorf("getParticipants empty search = %d %v, want %d %v",
+				searched.Count, searched.Participants, participants.Count, participants.Participants)
 		}
 		return nil
 	}); err != nil {

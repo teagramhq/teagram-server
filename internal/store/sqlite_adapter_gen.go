@@ -1791,6 +1791,28 @@ func (q *sqliteQuerier) ChannelMessageByRandomID(ctx context.Context, arg db.Cha
 	return convertedResult, nil
 }
 
+func (q *sqliteQuerier) ChannelMessageForEdit(ctx context.Context, arg db.ChannelMessageForEditParams) (db.ChannelMessageForEditRow, error) {
+	sqliteArg0, err := sqliteConvert[dbsqlite.ChannelMessageForEditParams](arg)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero db.ChannelMessageForEditRow
+		return zero, err
+	}
+	sqliteResult, err := q.queries.ChannelMessageForEdit(ctx, sqliteArg0)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero db.ChannelMessageForEditRow
+		return zero, err
+	}
+	convertedResult, err := sqliteConvert[db.ChannelMessageForEditRow](sqliteResult)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero db.ChannelMessageForEditRow
+		return zero, err
+	}
+	return convertedResult, nil
+}
+
 func (q *sqliteQuerier) ChannelMessageRandomIDExpired(ctx context.Context, arg db.ChannelMessageRandomIDExpiredParams) (bool, error) {
 	sqliteArg0, err := sqliteConvert[dbsqlite.ChannelMessageRandomIDExpiredParams](arg)
 	if err != nil {
@@ -2477,6 +2499,28 @@ func (q *sqliteQuerier) ChannelPostsForTombstone(ctx context.Context, arg db.Cha
 	if err != nil {
 		err = normalizeSQLiteQueryError(err)
 		var zero []int64
+		return zero, err
+	}
+	return convertedResult, nil
+}
+
+func (q *sqliteQuerier) ChannelReactionChoicesByReactors(ctx context.Context, arg db.ChannelReactionChoicesByReactorsParams) ([]db.ChannelReactionChoicesByReactorsRow, error) {
+	sqliteArg0, err := sqliteConvert[dbsqlite.ChannelReactionChoicesByReactorsParams](arg)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []db.ChannelReactionChoicesByReactorsRow
+		return zero, err
+	}
+	sqliteResult, err := q.queries.ChannelReactionChoicesByReactors(ctx, sqliteArg0)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []db.ChannelReactionChoicesByReactorsRow
+		return zero, err
+	}
+	convertedResult, err := sqliteConvert[[]db.ChannelReactionChoicesByReactorsRow](sqliteResult)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []db.ChannelReactionChoicesByReactorsRow
 		return zero, err
 	}
 	return convertedResult, nil
@@ -13911,6 +13955,28 @@ func (q *sqliteQuerier) UpdateAdminSessionActivity(ctx context.Context, arg db.U
 	if err != nil {
 		err = normalizeSQLiteQueryError(err)
 		var zero int64
+		return zero, err
+	}
+	return convertedResult, nil
+}
+
+func (q *sqliteQuerier) UpdateChannelMessageText(ctx context.Context, arg db.UpdateChannelMessageTextParams) (db.UpdateChannelMessageTextRow, error) {
+	sqliteArg0, err := sqliteConvert[dbsqlite.UpdateChannelMessageTextParams](arg)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero db.UpdateChannelMessageTextRow
+		return zero, err
+	}
+	sqliteResult, err := q.queries.UpdateChannelMessageText(ctx, sqliteArg0)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero db.UpdateChannelMessageTextRow
+		return zero, err
+	}
+	convertedResult, err := sqliteConvert[db.UpdateChannelMessageTextRow](sqliteResult)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero db.UpdateChannelMessageTextRow
 		return zero, err
 	}
 	return convertedResult, nil

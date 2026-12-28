@@ -1527,6 +1527,18 @@ func EditMessageForTest(s *store.Store, userID int64, req *tg.MessagesEditMessag
 	return testHandlers(s).handleEditMessage(&mtproto.Request{Ctx: context.Background(), UserID: userID, Buf: &buf})
 }
 
+// EditMessageForTestWithDemoGeneralChat invokes messages.editMessage with the
+// demo General policies enabled.
+func EditMessageForTestWithDemoGeneralChat(s *store.Store, userID int64, req *tg.MessagesEditMessageRequest) (bin.Encoder, error) {
+	var buf bin.Buffer
+	if err := req.Encode(&buf); err != nil {
+		return nil, err
+	}
+	h := testHandlers(s)
+	h.demoGeneralChatEnabled = true
+	return h.handleEditMessage(&mtproto.Request{Ctx: context.Background(), UserID: userID, Buf: &buf})
+}
+
 // SendVoteForTest invokes messages.sendVote for the caller.
 func SendVoteForTest(s *store.Store, userID int64, req *tg.MessagesSendVoteRequest) (bin.Encoder, error) {
 	return SendVoteForTestWithLimits(s, userID, store.RateLimitConfig{}, req)

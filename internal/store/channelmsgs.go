@@ -750,15 +750,9 @@ func (s *Store) checkChannelPhotoPostPermission(ctx context.Context, channelID, 
 		}
 		return nil
 	}
-	restriction := checkDefaultMessageRestriction
-	if allowDemoGeneralSticker && hasChatRight(channel.DefaultBannedRights, "send_docs") && hasChatRight(mediaRights, "send_stickers") {
-		isGeneral, generalErr := isDemoGeneralChatChannel(ctx, s.q, channelID)
-		if generalErr != nil {
-			return generalErr
-		}
-		if isGeneral {
-			restriction = checkDemoGeneralChatStickerRestriction
-		}
+	restriction, err := megagroupMessageRestriction(ctx, s.q, channelID, channel.DefaultBannedRights, mediaRights, allowDemoGeneralSticker)
+	if err != nil {
+		return err
 	}
 	if err = restriction(channel.DefaultBannedRights, member.Role >= channelRoleAdmin, true, mediaRights); err != nil {
 		return err
@@ -1051,16 +1045,10 @@ func (s *Store) postChannelMessage(
 				}
 				mediaRights = media.SubtypeRights
 			}
-			restriction := checkDefaultMessageRestriction
-			if allowDemoGeneralSticker && stickerDocumentID != nil &&
-				hasChatRight(channel.DefaultBannedRights, "send_docs") && hasChatRight(mediaRights, "send_stickers") {
-				isGeneral, generalErr := isDemoGeneralChatChannel(ctx, qtx, channelID)
-				if generalErr != nil {
-					return ChannelMessage{}, 0, false, generalErr
-				}
-				if isGeneral {
-					restriction = checkDemoGeneralChatStickerRestriction
-				}
+			restriction, restrictionErr := megagroupMessageRestriction(ctx, qtx, channelID, channel.DefaultBannedRights, mediaRights,
+				allowDemoGeneralSticker && stickerDocumentID != nil)
+			if restrictionErr != nil {
+				return ChannelMessage{}, 0, false, restrictionErr
 			}
 			if err = restriction(channel.DefaultBannedRights, role >= channelRoleAdmin, fileID != nil || stickerDocumentID != nil || pollDraft != nil, mediaRights); err != nil {
 				return ChannelMessage{}, 0, false, err

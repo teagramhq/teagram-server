@@ -479,11 +479,12 @@ func channelFromPeerDialogRow(row db.PeerChannelDialogsForOwnerRow) Channel {
 
 func channelMemberFromPeerDialogRow(row db.PeerChannelDialogsForOwnerRow, ownerID int64) ChannelMember {
 	return channelMemberFromRow(db.ChannelParticipant{
-		ChannelID:   row.ChannelID,
-		UserID:      ownerID,
-		Role:        row.MemberRole,
-		BannedUntil: row.MemberBannedUntil,
-		JoinPts:     row.MemberJoinPts,
+		ChannelID:       row.ChannelID,
+		UserID:          ownerID,
+		Role:            row.MemberRole,
+		AdminChangeInfo: row.MemberAdminChangeInfo,
+		BannedUntil:     row.MemberBannedUntil,
+		JoinPts:         row.MemberJoinPts,
 	})
 }
 
