@@ -6,6 +6,10 @@
 -- A table of its own, so that channel_state is written no differently than
 -- before. A trigger fills it, so posts of the previous binary are counted too.
 -- The change only adds.
+--
+-- Lock order: channel_state, then the channel's row here. A post takes this row
+-- lock through the trigger while it holds channel_state, so any other writer
+-- must lock channel_state first or it can deadlock against a post.
 
 CREATE TABLE channel_post_date_skews (
     channel_id BIGINT PRIMARY KEY,

@@ -61,7 +61,7 @@ func newMediaWorld(t *testing.T) *mediaWorld {
 	for _, kind := range []string{"doc", "photo", "video", "gifvideo", "voice", "round", "music", "link", "plain"} {
 		text := kind + " item"
 		if kind == "link" {
-			text = "see https://example.org/page"
+			text = "see https://example.org/page item"
 		}
 		w.private(t, text, w.file(t, kind))
 		w.group(t, text, w.file(t, kind))
@@ -363,38 +363,44 @@ func TestSearchGlobalMediaHidesWhatTheCallerCanNoLongerRead(t *testing.T) {
 				t.Parallel()
 				w := newMediaWorld(t)
 				ctx := context.Background()
-				before := w.pages(t, store.MediaSearchFilterDocument, query, 100)
-				if len(before) != 18 {
-					t.Fatalf("before: %d hits, want 18", len(before))
+				cursors := make([]*store.GlobalSearchCursor, len(globalMediaFilters))
+				for i, media := range globalMediaFilters {
+					before := w.pages(t, media.filter, query, 100)
+					if len(before) != 3*media.hits {
+						t.Fatalf("%s before: %d hits, want %d", media.name, len(before), 3*media.hits)
+					}
+					newest := before[0]
+					cursors[i] = &store.GlobalSearchCursor{Rate: newest.Rate, PeerType: newest.PeerType, PeerID: newest.PeerID, MsgID: hitID(newest)}
 				}
-				newest := before[0]
-				cursor := &store.GlobalSearchCursor{Rate: newest.Rate, PeerType: newest.PeerType, PeerID: newest.PeerID, MsgID: hitID(newest)}
 
 				lost := test.lose(t, w)
 
-				first := w.pages(t, store.MediaSearchFilterDocument, query, 100)
-				next, err := w.s.SearchGlobalMedia(ctx, w.caller.ID, store.MediaSearchFilterDocument, query, cursor, 100)
-				if err != nil {
-					t.Fatalf("page by cursor: %v", err)
-				}
-				for name, hits := range map[string][]store.GlobalSearchHit{"first page": first, "cursor page": next} {
-					if len(hits) == 0 {
-						t.Fatalf("%s is empty, want the other chats", name)
+				for i, media := range globalMediaFilters {
+					first := w.pages(t, media.filter, query, 100)
+					next, err := w.s.SearchGlobalMedia(ctx, w.caller.ID, media.filter, query, cursors[i], 100)
+					if err != nil {
+						t.Fatalf("%s page by cursor: %v", media.name, err)
 					}
-					for _, hit := range hits {
-						if hit.PeerType == lost {
-							t.Fatalf("%s serves %+v after access was lost", name, keysOf([]store.GlobalSearchHit{hit}))
+					for page, hits := range map[string][]store.GlobalSearchHit{"first page": first, "cursor page": next} {
+						if len(hits) == 0 {
+							t.Fatalf("%s %s is empty, want the other chats", media.name, page)
+						}
+						for _, hit := range hits {
+							if hit.PeerType == lost {
+								t.Fatalf("%s %s serves %+v after access was lost", media.name, page, keysOf([]store.GlobalSearchHit{hit}))
+							}
 						}
 					}
-				}
-				if len(first) != 12 {
-					t.Fatalf("first page = %d hits, want the 12 of the other chats", len(first))
-				}
-				// The page query itself leaves the lost rows out: were it to pick them
-				// and leave the body read to drop them, this page would come up short.
-				full, err := w.s.SearchGlobalMedia(ctx, w.caller.ID, store.MediaSearchFilterDocument, query, nil, 12)
-				if err != nil || len(full) != 12 {
-					t.Fatalf("page of 12 = %d hits, err %v, want it full", len(full), err)
+					want := 2 * media.hits
+					if len(first) != want {
+						t.Fatalf("%s first page = %d hits, want the %d of the other chats", media.name, len(first), want)
+					}
+					// The page query itself leaves the lost rows out: were it to pick them
+					// and leave the body read to drop them, this page would come up short.
+					full, err := w.s.SearchGlobalMedia(ctx, w.caller.ID, media.filter, query, nil, want)
+					if err != nil || len(full) != want {
+						t.Fatalf("%s page of %d = %d hits, err %v, want it full", media.name, want, len(full), err)
+					}
 				}
 			})
 		}
@@ -419,30 +425,32 @@ func TestSearchGlobalMediaRechecksAccessWhenReadingBodies(t *testing.T) {
 			return err
 		}},
 	} {
-		t.Run(test.name, func(t *testing.T) {
-			t.Parallel()
-			w := newMediaWorld(t)
-			var once sync.Once
-			store.SetSearchPageHook(w.s, func() {
-				once.Do(func() {
-					if err := test.lose(w); err != nil {
-						t.Errorf("lose access: %v", err)
-					}
+		for _, media := range globalMediaFilters {
+			t.Run(test.name+"/"+media.name, func(t *testing.T) {
+				t.Parallel()
+				w := newMediaWorld(t)
+				var once sync.Once
+				store.SetSearchPageHook(w.s, func() {
+					once.Do(func() {
+						if err := test.lose(w); err != nil {
+							t.Errorf("lose access: %v", err)
+						}
+					})
 				})
-			})
-			hits, err := w.s.SearchGlobalMedia(ctx, w.caller.ID, store.MediaSearchFilterDocument, "", nil, 100)
-			if err != nil && !errors.Is(err, store.ErrSearchContended) {
-				t.Fatalf("search: %v", err)
-			}
-			if len(hits) != 12 {
-				t.Fatalf("hits = %d, want the 12 the caller can still read", len(hits))
-			}
-			for _, hit := range hits {
-				if hit.PeerType == test.lost {
-					t.Fatalf("served %+v after access was lost", keysOf([]store.GlobalSearchHit{hit}))
+				hits, err := w.s.SearchGlobalMedia(ctx, w.caller.ID, media.filter, "", nil, 100)
+				if err != nil && !errors.Is(err, store.ErrSearchContended) {
+					t.Fatalf("search: %v", err)
 				}
-			}
-		})
+				if len(hits) != 2*media.hits {
+					t.Fatalf("hits = %d, want the %d the caller can still read", len(hits), 2*media.hits)
+				}
+				for _, hit := range hits {
+					if hit.PeerType == test.lost {
+						t.Fatalf("served %+v after access was lost", keysOf([]store.GlobalSearchHit{hit}))
+					}
+				}
+			})
+		}
 	}
 }
 
