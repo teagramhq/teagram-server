@@ -489,6 +489,15 @@ func (h *handlers) handleClosePollAfterReplyOnConn(
 			h.log.Error("render closed channel poll message", "channel_id", peerID, "local_id", localID, "err", renderErr)
 			return nil, nil, nil, errInternal
 		}
+		// The edit replaces the post on the caller's screen, reactions included.
+		reactions, reactionErr := h.store.ChannelMessageReactionsByMessageIDs(r.Ctx, peerID, r.UserID, []int64{localID})
+		if reactionErr != nil {
+			h.log.Error("load closed channel poll reactions", "channel_id", peerID, "local_id", localID, "err", reactionErr)
+			return nil, nil, nil, errInternal
+		}
+		if rendered, isMessage := messageTL.(*tg.Message); isMessage {
+			rendered.SetReactions(channelReactionsToTL(reactions[localID], !broadcast))
+		}
 		h.notifyChannelPost(r.Ctx, peerID)
 		return &tg.Updates{
 			Updates: []tg.UpdateClass{&tg.UpdateEditChannelMessage{

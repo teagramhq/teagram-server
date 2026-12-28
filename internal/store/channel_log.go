@@ -42,7 +42,8 @@ func (l ChannelLog) After(pts int) ChannelLog {
 	return l
 }
 
-// ReactionsFor returns the reactions of the edited posts as viewerID sees them.
+// ReactionsFor returns the reactions of the new and edited posts as viewerID
+// sees them.
 func (l ChannelLog) ReactionsFor(viewerID int64) map[int64][]ChannelReactionCount {
 	seen := make(map[int64][]ChannelReactionCount, len(l.reactions.counts))
 	for localID, counts := range l.reactions.counts {
@@ -148,13 +149,9 @@ func readChannelLog(
 	if err != nil {
 		return ChannelLog{}, err
 	}
-	var postIDs, editedIDs []int64
+	var postIDs []int64
 	for _, ev := range events {
-		switch ev.Type {
-		case EventEdit:
-			editedIDs = append(editedIDs, ev.LocalID)
-			postIDs = append(postIDs, ev.LocalID)
-		case EventNewMessage:
+		if ev.Type == EventNewMessage || ev.Type == EventEdit {
 			postIDs = append(postIDs, ev.LocalID)
 		}
 	}
@@ -162,7 +159,7 @@ func readChannelLog(
 	if err != nil {
 		return ChannelLog{}, err
 	}
-	reactions, err := readChannelReactions(ctx, qtx, channelID, viewerIDs, editedIDs)
+	reactions, err := readChannelReactions(ctx, qtx, channelID, viewerIDs, postIDs)
 	if err != nil {
 		return ChannelLog{}, err
 	}
