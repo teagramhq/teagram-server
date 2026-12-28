@@ -52,6 +52,7 @@ SMOKE_SCENARIOS=(
   delete-history
   channel
   channel-edit-photo
+  channel-edit-post
   channel-delete
   public-channel-read
   channel-membership-revocation
