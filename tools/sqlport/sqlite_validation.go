@@ -75,6 +75,7 @@ func registerSQLiteValidationFunctions(conn *sqlite3.Conn) error {
 		"sqlite_unicode_lower":                          1,
 		"sqlite_unescape_like":                          1,
 		"sqlite_blob_byte":                              2,
+		"sqlite_base64":                                 1,
 		"sqlite_fts5_query":                             1,
 		"sqlite_message_has_url":                        1,
 	}

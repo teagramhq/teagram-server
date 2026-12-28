@@ -1497,6 +1497,34 @@ func (q *Queries) SetChatAbout(ctx context.Context, arg SetChatAboutParams) erro
 	return err
 }
 
+const setChatAvailableReactions = `-- name: SetChatAvailableReactions :exec
+INSERT INTO chat_available_reactions (chat_id, mode, reactions, allow_custom, custom_emoji_ids)
+VALUES (?1, ?2, ?3,
+        ?4, ?5)
+ON CONFLICT (chat_id)
+DO UPDATE SET mode = EXCLUDED.mode, reactions = EXCLUDED.reactions,
+              allow_custom = EXCLUDED.allow_custom, custom_emoji_ids = EXCLUDED.custom_emoji_ids;
+`
+
+type SetChatAvailableReactionsParams struct {
+	ChatID         int64
+	Mode           string
+	Reactions      []string
+	AllowCustom    bool
+	CustomEmojiIds []int64
+}
+
+func (q *Queries) SetChatAvailableReactions(ctx context.Context, arg SetChatAvailableReactionsParams) error {
+	_, err := q.db.ExecContext(ctx, setChatAvailableReactions,
+		arg.ChatID,
+		arg.Mode,
+		arg.Reactions,
+		arg.AllowCustom,
+		arg.CustomEmojiIds,
+	)
+	return err
+}
+
 const setChatCurrentPhoto = `-- name: SetChatCurrentPhoto :one
 UPDATE chats
 SET current_photo_file_id = ?2,
