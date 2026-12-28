@@ -2511,6 +2511,32 @@ func ForwardMessagesForTestWithDemoGeneralChat(s *store.Store, userID int64, req
 	return h.handleForwardMessages(&mtproto.Request{Ctx: context.Background(), UserID: userID, Buf: &buf})
 }
 
+// SharedDemoGeneralHandlersForTest is SharedHandlersForTest with the demo
+// General chat's limits on, so successive requests share one General lookup.
+func SharedDemoGeneralHandlersForTest(s *store.Store, blobs blob.Store) *handlers {
+	h := testHandlers(s)
+	h.blobs, h.maxUserStorageBytes, h.demoGeneralChatEnabled = blobs, TestMaxUserStorageBytes, true
+	return h
+}
+
+// HandleSendMedia invokes handleSendMedia on the given handler.
+func HandleSendMedia(h *handlers, userID int64, req *tg.MessagesSendMediaRequest) (bin.Encoder, error) {
+	var buf bin.Buffer
+	if err := req.Encode(&buf); err != nil {
+		return nil, err
+	}
+	return h.handleSendMedia(&mtproto.Request{Ctx: context.Background(), UserID: userID, Buf: &buf})
+}
+
+// HandleForwardMessages invokes handleForwardMessages on the given handler.
+func HandleForwardMessages(h *handlers, userID int64, req *tg.MessagesForwardMessagesRequest) (bin.Encoder, error) {
+	var buf bin.Buffer
+	if err := req.Encode(&buf); err != nil {
+		return nil, err
+	}
+	return h.handleForwardMessages(&mtproto.Request{Ctx: context.Background(), UserID: userID, Buf: &buf})
+}
+
 // ForwardMessagesForTestWithDemoGeneralChatFromTailnet is the same forward over
 // the tailnet listener, which General's limits do not apply to.
 func ForwardMessagesForTestWithDemoGeneralChatFromTailnet(

@@ -1620,3 +1620,58 @@ func TestForwardRetryIntoDemoGeneralChatHashesOnlyNewItems(t *testing.T) {
 		t.Fatalf("retry moved pts %d to %d, want one step: %v", before, after, err)
 	}
 }
+
+// General's sticker exception goes with its reserved handle, for a forward as
+// for a send, while the replica still takes the channel for General.
+func TestForwardStickerAfterGeneralLosesItsHandle(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	s, blobs, creator, member, _ := downloadFixture(t, "+15555662101", "+15555662102")
+	set := getStickerSet(t, fullChannelDispatcher(s), member.ID, &tg.InputStickerSetShortName{ShortName: "twemoji_reactions"}, 0)
+	general := createGeneralChat(t, s)
+	if _, _, err := s.JoinChannelByUsername(ctx, general.ID, member.ID); err != nil {
+		t.Fatalf("join General: %v", err)
+	}
+	// One sticker each, so no refusal below is the duplicate limit's.
+	documents, sources := make([]*tg.Document, 0, 3), make([]int, 0, 3)
+	for i := range 3 {
+		document, ok := set.Documents[i].(*tg.Document)
+		if !ok {
+			t.Fatalf("sticker document = %T", set.Documents[i])
+		}
+		if _, _, _, _, err := s.SendStickerMessageWithEntities(ctx, member.ID, creator.ID, "", int64(1+i), document.ID, 0, nil, store.QuoteRequest{}); err != nil {
+			t.Fatalf("send private sticker: %v", err)
+		}
+		history := oldestFirstHistory(t, s, member.ID, api.InputPeerUser(member.ID, creator.ID))
+		documents, sources = append(documents, document), append(sources, history[len(history)-1].ID)
+	}
+	h := api.SharedDemoGeneralHandlersForTest(s, blobs)
+	forward := func(source int, randomID int64) error {
+		_, err := api.HandleForwardMessages(h, member.ID, &tg.MessagesForwardMessagesRequest{
+			FromPeer: api.InputPeerUser(member.ID, creator.ID), ToPeer: api.InputPeerChannel(member.ID, general.ID),
+			ID: []int{source}, RandomID: []int64{randomID},
+		})
+		return err
+	}
+	if err := forward(sources[0], 9101); err != nil {
+		t.Fatalf("forward a sticker into General: %v", err)
+	}
+
+	if err := s.EditChannelUsername(ctx, general.ID, general.CreatorID, "not_general_any_more"); err != nil {
+		t.Fatalf("move General off its reserved handle: %v", err)
+	}
+	before, err := s.ChannelState(ctx, general.ID)
+	if err != nil {
+		t.Fatalf("General pts: %v", err)
+	}
+	rpcError(t, forward(sources[1], 9102), "CHAT_WRITE_FORBIDDEN")
+	_, err = api.HandleSendMedia(h, member.ID, &tg.MessagesSendMediaRequest{
+		Peer:     api.InputPeerChannel(member.ID, general.ID),
+		Media:    &tg.InputMediaDocument{ID: &tg.InputDocument{ID: documents[2].ID, AccessHash: documents[2].AccessHash}},
+		RandomID: 9103,
+	})
+	rpcError(t, err, "CHAT_WRITE_FORBIDDEN")
+	if after, err := s.ChannelState(ctx, general.ID); err != nil || after != before {
+		t.Fatalf("refused requests moved pts %d to %d: %v", before, after, err)
+	}
+}

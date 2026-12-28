@@ -12,6 +12,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
+	"github.com/teagramhq/teagram-server/internal/demo"
 	"github.com/teagramhq/teagram-server/internal/pgtest"
 	"github.com/teagramhq/teagram-server/internal/store"
 )
@@ -653,11 +654,17 @@ func TestForwardChannelMessagesDemoGeneralPolicy(t *testing.T) {
 	ctx := context.Background()
 	owner := mustUser(t, s, "+15559320061")
 	member := mustUser(t, s, "+15559320062")
-	group, err := s.CreateChannel(ctx, owner.ID, "general", "", true)
+	group, err := s.CreateChannel(ctx, owner.ID, "General", "", true)
 	if err != nil {
 		t.Fatalf("create supergroup: %v", err)
 	}
 	seat(t, s, group, owner.ID, member.ID, 0)
+	if err = s.ClaimUsername(ctx, owner.ID, demo.SeedOwnerUsername); err != nil {
+		t.Fatalf("claim demo seed owner username: %v", err)
+	}
+	if err = s.ClaimChannelUsername(ctx, group.ID, demo.GeneralChatHandle); err != nil {
+		t.Fatalf("claim General handle: %v", err)
+	}
 	data := []byte("hello world")
 	sticker := stickerSetFileWithBytes(t, s, owner, data)
 	if _, err = createOneFileStickerSet(ctx, s, owner, sticker, "Set", "forward_general", data); err != nil {

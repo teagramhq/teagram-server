@@ -41,8 +41,9 @@ type ChannelForwardOptions struct {
 	// DemoGeneralAdmit is set if and only if the destination is the demo
 	// General chat. A forward there refuses a file that is not a photo or a
 	// sticker from a set with ErrNotMember, ahead of what the channel's
-	// permissions say, and lets a sticker through a send_docs ban, as a sticker
-	// send does. The function decides the whole batch before anything is
+	// permissions say, and lets a sticker through a send_docs ban while the
+	// write still finds the reserved handle on the channel, as a sticker send
+	// does. The function decides the whole batch before anything is
 	// written and returns the rate limit charges to commit with it. It runs
 	// inside the write transaction, so it must not query the store. Its error
 	// is returned as is.
@@ -309,6 +310,13 @@ func (s *Store) ForwardChannelMessages(
 			}
 		}
 	}
+	// One answer for the batch. The write reads General's handle itself, as a
+	// sticker send does: the caller's answer may be older than a handle change.
+	restriction, err := megagroupMessageRestriction(ctx, qtx, channelID, channel.DefaultBannedRights,
+		[]string{"send_stickers"}, demoGeneral)
+	if err != nil {
+		return nil, err
+	}
 	items := make([]ChannelForwardItem, 0, len(fresh))
 	for _, i := range fresh {
 		src := resolved[i].source
@@ -326,8 +334,8 @@ func (s *Store) ForwardChannelMessages(
 			mediaRights = []string{"send_stickers"}
 		}
 		if channel.Megagroup {
-			if err = checkChannelForwardRestriction(channel.DefaultBannedRights,
-				role >= channelRoleAdmin, src, mediaRights, demoGeneral); err != nil {
+			if err = restriction(channel.DefaultBannedRights, role >= channelRoleAdmin,
+				src.FileID != 0 || src.StickerDocumentID != 0, mediaRights); err != nil {
 				return nil, err
 			}
 		}
@@ -392,18 +400,6 @@ func (s *Store) ForwardChannelMessages(
 		return nil, fmt.Errorf("commit channel forward: %w", err)
 	}
 	return posts, nil
-}
-
-// checkChannelForwardRestriction applies a supergroup's default restrictions to
-// one forwarded item as to a send of it.
-func checkChannelForwardRestriction(
-	banned []string, exempt bool, src ForwardSource, mediaRights []string, demoGeneral bool,
-) error {
-	restriction := checkDefaultMessageRestriction
-	if demoGeneral && src.StickerDocumentID != 0 {
-		restriction = checkDemoGeneralChatStickerRestriction
-	}
-	return restriction(banned, exempt, src.FileID != 0 || src.StickerDocumentID != 0, mediaRights)
 }
 
 // checkChannelForwardSlowMode holds a plain member to one message or one album
