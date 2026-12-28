@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"reflect"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -770,6 +771,72 @@ func TestForwardIntoSignedChannelAndPrivateSource(t *testing.T) {
 	}
 	if slices.Contains(refUserIDs(res.Users), other.ID) {
 		t.Fatalf("broadcast source author reached users: %v", refUserIDs(res.Users))
+	}
+}
+
+func TestForwardedPostCannotBeEdited(t *testing.T) {
+	t.Parallel()
+	for name, megagroup := range map[string]bool{"channel": false, "supergroup": true} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			ctx := context.Background()
+			s := openStore(t)
+			c := newForwardCast(t, s, megagroup)
+			forwarder := c.admin
+			if megagroup {
+				forwarder = c.member
+			}
+			author := mustUser(t, s, "+15555662015")
+			file, err := s.AllocateAndCompleteFile(
+				ctx, author.ID, 7, "video/mp4", "clip.mp4", api.TestMaxUserStorageBytes,
+				[]string{"send_videos"}, nil, func(store.File) error { return nil },
+			)
+			if err != nil {
+				t.Fatalf("allocate video: %v", err)
+			}
+			from := api.InputPeerUser(forwarder.ID, author.ID)
+			text := chatText(t, s, forwarder.ID, author.ID, 1, "forwarded text", 0)
+			captioned := chatText(t, s, forwarder.ID, author.ID, 2, "forwarded caption", file.ID)
+			before := c.pts(t)
+			updates, err := c.forward(forwarder.ID, c.request(forwarder.ID, from, text, captioned))
+			if err != nil {
+				t.Fatalf("forward: %v", err)
+			}
+			ids := posted(t, updates, before)
+			if len(ids) != 2 {
+				t.Fatalf("posts = %d, want 2", len(ids))
+			}
+			localIDs := []int64{int64(ids[0]), int64(ids[1])}
+			stored, err := s.ChannelMessages(ctx, c.channel.ID, localIDs)
+			if err != nil {
+				t.Fatalf("load posts: %v", err)
+			}
+			pts := c.pts(t)
+
+			editors := map[string]int64{"creator": c.owner.ID, "admin": c.admin.ID, "forwarder": forwarder.ID}
+			for who, userID := range editors {
+				for _, id := range ids {
+					req := &tg.MessagesEditMessageRequest{Peer: api.InputPeerChannel(userID, c.channel.ID), ID: id}
+					req.SetMessage("rewritten")
+					_, err := api.EditMessageForTest(s, userID, req)
+					var rpcErr *tgerr.Error
+					if !errors.As(err, &rpcErr) || rpcErr.Code != 400 || rpcErr.Message != "MESSAGE_ID_INVALID" {
+						t.Errorf("%s edit of post %d: err = %v, want 400 MESSAGE_ID_INVALID", who, id, err)
+					}
+				}
+			}
+
+			after, err := s.ChannelMessages(ctx, c.channel.ID, localIDs)
+			if err != nil {
+				t.Fatalf("reload posts: %v", err)
+			}
+			if !reflect.DeepEqual(after, stored) {
+				t.Errorf("refused edits changed the posts: %+v, want %+v", after, stored)
+			}
+			if got := c.pts(t); got != pts {
+				t.Errorf("refused edits moved the channel pts from %d to %d", pts, got)
+			}
+		})
 	}
 }
 
