@@ -1372,6 +1372,51 @@ func (s *Store) UserStickerSetSummariesByInstalledIDs(ctx context.Context, ids [
 	return result, nil
 }
 
+// CreatedUserStickerSets returns a newest-first page of the live sets creatorID
+// created, each holding only its cover item, and the number of such sets across
+// all pages. An offsetID of 0 starts at the newest set; any other value returns
+// the creator's sets with a lower id.
+func (s *Store) CreatedUserStickerSets(ctx context.Context, creatorID, offsetID int64, limit int32) ([]UserStickerSet, int, error) {
+	count, err := s.q.UserCreatedLiveStickerSetCount(ctx, creatorID)
+	if err != nil {
+		return nil, 0, fmt.Errorf("count created sticker sets: %w", err)
+	}
+	rows, err := s.q.UserCreatedStickerSetsByCreator(ctx, db.UserCreatedStickerSetsByCreatorParams{
+		CreatorID: creatorID, OffsetID: offsetID, LimitCount: limit,
+	})
+	if err != nil {
+		return nil, 0, fmt.Errorf("list created sticker sets: %w", err)
+	}
+	sets := make([]UserStickerSet, 0, len(rows))
+	ids := make([]int64, 0, len(rows))
+	for _, row := range rows {
+		sets = append(sets, userStickerSetFromRow(row))
+		ids = append(ids, row.ID)
+	}
+	if len(ids) == 0 {
+		return sets, int(count), nil
+	}
+	covers, err := s.q.UserCreatedStickerSetCovers(ctx, ids)
+	if err != nil {
+		return nil, 0, fmt.Errorf("load created sticker set covers: %w", err)
+	}
+	bySetID := make(map[int64]UserStickerSetItem, len(covers))
+	for _, row := range covers {
+		bySetID[row.SetID] = UserStickerSetItem{
+			Position: int(row.Position), FileID: row.FileID, AccessHash: row.AccessHash,
+			Size: row.Size, Date: row.Date.Time, Emoji: row.Emoji, Keywords: row.Keywords,
+			Format: row.Format, Width: int(row.Width), Height: int(row.Height),
+			Duration: row.DurationNs, MaskCoords: row.MaskCoords,
+		}
+	}
+	for i := range sets {
+		if cover, ok := bySetID[sets[i].ID]; ok {
+			sets[i].Items = []UserStickerSetItem{cover}
+		}
+	}
+	return sets, int(count), nil
+}
+
 func (s *Store) userStickerSetWithItems(ctx context.Context, set UserStickerSet) (UserStickerSet, error) {
 	return userStickerSetWithItemsQuery(ctx, s.q, set)
 }

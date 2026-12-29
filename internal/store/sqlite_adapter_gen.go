@@ -14908,6 +14908,28 @@ func (q *sqliteQuerier) UserByPhone(ctx context.Context, phone *string) (db.User
 	return convertedResult, nil
 }
 
+func (q *sqliteQuerier) UserCreatedLiveStickerSetCount(ctx context.Context, creatorID int64) (int64, error) {
+	sqliteArg0, err := sqliteConvert[int64](creatorID)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero int64
+		return zero, err
+	}
+	sqliteResult, err := q.queries.UserCreatedLiveStickerSetCount(ctx, sqliteArg0)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero int64
+		return zero, err
+	}
+	convertedResult, err := sqliteConvert[int64](sqliteResult)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero int64
+		return zero, err
+	}
+	return convertedResult, nil
+}
+
 func (q *sqliteQuerier) UserCreatedStickerSetArchivedItemsInPositionRange(ctx context.Context, arg db.UserCreatedStickerSetArchivedItemsInPositionRangeParams) ([]int64, error) {
 	sqliteArg0, err := sqliteConvert[dbsqlite.UserCreatedStickerSetArchivedItemsInPositionRangeParams](arg)
 	if err != nil {
@@ -15035,6 +15057,28 @@ func (q *sqliteQuerier) UserCreatedStickerSetCount(ctx context.Context, creatorI
 	if err != nil {
 		err = normalizeSQLiteQueryError(err)
 		var zero int64
+		return zero, err
+	}
+	return convertedResult, nil
+}
+
+func (q *sqliteQuerier) UserCreatedStickerSetCovers(ctx context.Context, dollar_1 []int64) ([]db.UserCreatedStickerSetCoversRow, error) {
+	sqliteArg0, err := sqliteConvert[[]int64](dollar_1)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []db.UserCreatedStickerSetCoversRow
+		return zero, err
+	}
+	sqliteResult, err := q.queries.UserCreatedStickerSetCovers(ctx, sqliteArg0)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []db.UserCreatedStickerSetCoversRow
+		return zero, err
+	}
+	convertedResult, err := sqliteConvert[[]db.UserCreatedStickerSetCoversRow](sqliteResult)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []db.UserCreatedStickerSetCoversRow
 		return zero, err
 	}
 	return convertedResult, nil
@@ -15255,6 +15299,28 @@ func (q *sqliteQuerier) UserCreatedStickerSetThumbnailForDownload(ctx context.Co
 	if err != nil {
 		err = normalizeSQLiteQueryError(err)
 		var zero db.File
+		return zero, err
+	}
+	return convertedResult, nil
+}
+
+func (q *sqliteQuerier) UserCreatedStickerSetsByCreator(ctx context.Context, arg db.UserCreatedStickerSetsByCreatorParams) ([]db.UserCreatedStickerSet, error) {
+	sqliteArg0, err := sqliteConvert[dbsqlite.UserCreatedStickerSetsByCreatorParams](arg)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []db.UserCreatedStickerSet
+		return zero, err
+	}
+	sqliteResult, err := q.queries.UserCreatedStickerSetsByCreator(ctx, sqliteArg0)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []db.UserCreatedStickerSet
+		return zero, err
+	}
+	convertedResult, err := sqliteConvert[[]db.UserCreatedStickerSet](sqliteResult)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []db.UserCreatedStickerSet
 		return zero, err
 	}
 	return convertedResult, nil

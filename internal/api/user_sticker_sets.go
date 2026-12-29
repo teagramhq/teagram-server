@@ -383,6 +383,49 @@ func (h *handlers) handleCreateStickerSet(_ *mtproto.Conn, r *mtproto.Request) (
 	return userStickerSetResponse(set, r.UserID, h.dcID, nil), nil, nil
 }
 
+// handleGetMyStickers lists the sets the caller created. The owner scope is the
+// session's user alone; offset_id only pages within it.
+func (h *handlers) handleGetMyStickers(r *mtproto.Request) (bin.Encoder, error) {
+	var req tg.MessagesGetMyStickersRequest
+	if err := req.Decode(r.BodyBuffer()); err != nil {
+		return nil, errMethodNotImpl
+	}
+	if r.UserID == 0 {
+		return nil, errAuthKeyUnreg
+	}
+	limit := req.Limit
+	if limit <= 0 {
+		limit = defaultHistoryLimit
+	}
+	if limit > maxHistoryLimit {
+		limit = maxHistoryLimit
+	}
+	sets, count, err := h.store.CreatedUserStickerSets(r.Ctx, r.UserID, req.OffsetID, int32(limit))
+	if err != nil {
+		h.log.Error("list created sticker sets", "user_id", r.UserID, "err", err)
+		return nil, errInternal
+	}
+	// The client replaces a set's install date with the one in this response, so
+	// an installed set has to carry it here too.
+	installed, err := h.store.InstalledStickerSets(r.Ctx, r.UserID)
+	if err != nil {
+		h.log.Error("load created sticker set install state", "user_id", r.UserID, "err", err)
+		return nil, errInternal
+	}
+	covered := make([]tg.StickerSetCoveredClass, 0, len(sets))
+	for _, set := range sets {
+		// A set removed between the page and cover reads has no cover left.
+		if len(set.Items) == 0 {
+			continue
+		}
+		covered = append(covered, &tg.StickerSetCovered{
+			Set:   userStickerSetSummaryTL(set, r.UserID, h.dcID, installedStickerSetDate(installed, set.ID)),
+			Cover: userStickerDocumentTL(set, set.Items[0], h.dcID),
+		})
+	}
+	return &tg.MessagesMyStickers{Count: count, Sets: covered}, nil
+}
+
 func validUserStickerEmoji(emoji string) bool {
 	return utf8.ValidString(emoji) && emoji != "" && !strings.ContainsRune(emoji, 0) && utf8.RuneCountInString(emoji) <= maxUserStickerEmojiRunes
 }

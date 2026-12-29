@@ -1138,6 +1138,24 @@ func (q *Queries) UpdateUserStickerSetItemContentSHA256(ctx context.Context, arg
 	return result.RowsAffected()
 }
 
+const userCreatedLiveStickerSetCount = `-- name: UserCreatedLiveStickerSetCount :one
+SELECT CAST(count(*) AS INTEGER)
+FROM user_created_sticker_sets
+WHERE creator_id = ?1 AND is_live = true;
+
+
+
+`
+
+// Unlike UserCreatedStickerSetCount, which charges the creation limit, this
+// leaves out deleted and taken-down sets.
+func (q *Queries) UserCreatedLiveStickerSetCount(ctx context.Context, creatorID int64) (int64, error) {
+	row := q.db.QueryRowContext(ctx, userCreatedLiveStickerSetCount, creatorID)
+	var column_1 int64
+	err := row.Scan(&column_1)
+	return column_1, err
+}
+
 const userCreatedStickerSetArchivedItemsInPositionRange = `-- name: UserCreatedStickerSetArchivedItemsInPositionRange :many
 SELECT file_id
 FROM user_created_sticker_set_items
@@ -1362,6 +1380,75 @@ func (q *Queries) UserCreatedStickerSetCount(ctx context.Context, creatorID int6
 	var column_1 int64
 	err := row.Scan(&column_1)
 	return column_1, err
+}
+
+const userCreatedStickerSetCovers = `-- name: UserCreatedStickerSetCovers :many
+SELECT i.set_id, i.position, i.file_id, f.access_hash, f.size, f.date,
+       i.emoji, i.keywords, i.format, i.width, i.height, i.duration_ns,
+       CAST(COALESCE(CAST(i.mask_coords AS TEXT), '') AS TEXT) AS mask_coords
+FROM user_created_sticker_set_items i
+JOIN user_created_sticker_sets s ON s.id = i.set_id
+JOIN files f ON f.id = i.file_id
+WHERE i.set_id IN (SELECT value FROM json_each(CAST(?1 AS TEXT))) AND s.is_live = true AND f.stored = true
+  AND i.is_active = true
+  AND i.position = (
+      SELECT MIN(c.position)
+      FROM user_created_sticker_set_items c
+      WHERE c.set_id = i.set_id AND c.is_active = true
+  )
+ORDER BY i.set_id;
+`
+
+type UserCreatedStickerSetCoversRow struct {
+	SetID      int64
+	Position   int32
+	FileID     int64
+	AccessHash int64
+	Size       int64
+	Date       pgtype.Timestamptz
+	Emoji      string
+	Keywords   string
+	Format     string
+	Width      int32
+	Height     int32
+	DurationNs int64
+	MaskCoords string
+}
+
+// The cover is the first active item of each set, so a list page never loads
+// whole sets.
+func (q *Queries) UserCreatedStickerSetCovers(ctx context.Context, dollar_1 []int64) ([]UserCreatedStickerSetCoversRow, error) {
+	rows, err := q.db.QueryContext(ctx, userCreatedStickerSetCovers, dollar_1)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []UserCreatedStickerSetCoversRow
+	for rows.Next() {
+		var i UserCreatedStickerSetCoversRow
+		if err := rows.Scan(
+			&i.SetID,
+			&i.Position,
+			&i.FileID,
+			&i.AccessHash,
+			&i.Size,
+			&i.Date,
+			&i.Emoji,
+			&i.Keywords,
+			&i.Format,
+			&i.Width,
+			&i.Height,
+			&i.DurationNs,
+			&i.MaskCoords,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
 }
 
 const userCreatedStickerSetItemExists = `-- name: UserCreatedStickerSetItemExists :one
@@ -1824,6 +1911,70 @@ func (q *Queries) UserCreatedStickerSetThumbnailForDownload(ctx context.Context,
 	return i, err
 }
 
+const userCreatedStickerSetsByCreator = `-- name: UserCreatedStickerSetsByCreator :many
+SELECT id, access_hash, creator_id, title, short_name, software, kind,
+       text_color, item_count, set_hash, is_live, created_at, thumb_file_id,
+       thumb_format, thumb_size, thumb_width, thumb_height, thumb_duration_ns,
+       thumb_version, thumb_document_id
+FROM user_created_sticker_sets
+WHERE creator_id = ?1 AND is_live = true
+  AND (CAST(?2 AS INTEGER) = 0 OR id < CAST(?2 AS INTEGER))
+ORDER BY id DESC
+LIMIT ?3;
+
+
+
+`
+
+type UserCreatedStickerSetsByCreatorParams struct {
+	CreatorID  int64
+	OffsetID   int64
+	LimitCount int32
+}
+
+// The live sets one account created, newest first. offset_id is a keyset bound
+// inside that owner scope, so it never selects whose sets are read.
+func (q *Queries) UserCreatedStickerSetsByCreator(ctx context.Context, arg UserCreatedStickerSetsByCreatorParams) ([]UserCreatedStickerSet, error) {
+	rows, err := q.db.QueryContext(ctx, userCreatedStickerSetsByCreator, arg.CreatorID, arg.OffsetID, arg.LimitCount)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []UserCreatedStickerSet
+	for rows.Next() {
+		var i UserCreatedStickerSet
+		if err := rows.Scan(
+			&i.ID,
+			&i.AccessHash,
+			&i.CreatorID,
+			&i.Title,
+			&i.ShortName,
+			&i.Software,
+			&i.Kind,
+			&i.TextColor,
+			&i.ItemCount,
+			&i.SetHash,
+			&i.IsLive,
+			&i.CreatedAt,
+			&i.ThumbFileID,
+			&i.ThumbFormat,
+			&i.ThumbSize,
+			&i.ThumbWidth,
+			&i.ThumbHeight,
+			&i.ThumbDurationNs,
+			&i.ThumbVersion,
+			&i.ThumbDocumentID,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const userCreatedStickerSetsByInstalledIDs = `-- name: UserCreatedStickerSetsByInstalledIDs :many
 SELECT id, access_hash, creator_id, title, short_name, software, kind,
        text_color, item_count, set_hash, is_live, created_at, thumb_file_id,
@@ -2100,6 +2251,9 @@ const userStickerSetAlreadyInstalled = `-- name: UserStickerSetAlreadyInstalled 
 SELECT EXISTS (
     SELECT 1 FROM user_sticker_sets WHERE user_id = ?1 AND set_id = ?2
 );
+
+
+
 `
 
 type UserStickerSetAlreadyInstalledParams struct {

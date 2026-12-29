@@ -1,0 +1,13 @@
+{
+  "layer": 233,
+  "client": "gotd v0.166.1",
+  "source": "source-derived/messages_getMyStickers.1.txt",
+  "method": "messages.getMyStickers",
+  "request": {
+    "type": "messages.getMyStickers",
+    "fields": {
+      "offset_id": 0,
+      "limit": 30
+    }
+  }
+}

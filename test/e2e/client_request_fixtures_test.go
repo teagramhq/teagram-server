@@ -611,6 +611,7 @@ func TestSmokeClientRequestFixturesAreLayer233Shapes(t *testing.T) {
 		"layer-233/messages_sendMessage.quote.1",
 		"layer-233/messages_getDialogs.1",
 		"layer-233/users_getUsers.1",
+		"layer-233/messages_getMyStickers.1",
 	} {
 		t.Run(name, func(t *testing.T) {
 			if _, err := readClientRequestFixture(name); err != nil {

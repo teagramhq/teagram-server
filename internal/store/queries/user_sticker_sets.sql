@@ -593,3 +593,41 @@ WHERE user_id = $1;
 SELECT EXISTS (
     SELECT 1 FROM user_sticker_sets WHERE user_id = $1 AND set_id = $2
 );
+
+-- The live sets one account created, newest first. offset_id is a keyset bound
+-- inside that owner scope, so it never selects whose sets are read.
+-- name: UserCreatedStickerSetsByCreator :many
+SELECT id, access_hash, creator_id, title, short_name, software, kind,
+       text_color, item_count, set_hash, is_live, created_at, thumb_file_id,
+       thumb_format, thumb_size, thumb_width, thumb_height, thumb_duration_ns,
+       thumb_version, thumb_document_id
+FROM user_created_sticker_sets
+WHERE creator_id = sqlc.arg(creator_id) AND is_live = true
+  AND (sqlc.arg(offset_id)::bigint = 0 OR id < sqlc.arg(offset_id)::bigint)
+ORDER BY id DESC
+LIMIT sqlc.arg(limit_count);
+
+-- Unlike UserCreatedStickerSetCount, which charges the creation limit, this
+-- leaves out deleted and taken-down sets.
+-- name: UserCreatedLiveStickerSetCount :one
+SELECT count(*)::bigint
+FROM user_created_sticker_sets
+WHERE creator_id = $1 AND is_live = true;
+
+-- The cover is the first active item of each set, so a list page never loads
+-- whole sets.
+-- name: UserCreatedStickerSetCovers :many
+SELECT i.set_id, i.position, i.file_id, f.access_hash, f.size, f.date,
+       i.emoji, i.keywords, i.format, i.width, i.height, i.duration_ns,
+       COALESCE(i.mask_coords::text, '')::varchar AS mask_coords
+FROM user_created_sticker_set_items i
+JOIN user_created_sticker_sets s ON s.id = i.set_id
+JOIN files f ON f.id = i.file_id
+WHERE i.set_id = ANY($1::bigint[]) AND s.is_live = true AND f.stored = true
+  AND i.is_active = true
+  AND i.position = (
+      SELECT MIN(c.position)
+      FROM user_created_sticker_set_items c
+      WHERE c.set_id = i.set_id AND c.is_active = true
+  )
+ORDER BY i.set_id;

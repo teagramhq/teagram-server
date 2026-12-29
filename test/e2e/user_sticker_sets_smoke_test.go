@@ -85,6 +85,26 @@ func testSmokeUserCreatedStickerSets(t *testing.T) {
 		t.Fatalf("created custom emoji document = %T, want *tg.Document", created.Documents[0])
 	}
 	customEmojiDocumentID := customEmojiDocument.ID
+	if err := fixtureClientCall(t, owner, "layer-233/messages_getMyStickers.1", func(ctx context.Context, client *tg.Client) error {
+		mine, err := client.MessagesGetMyStickers(ctx, &tg.MessagesGetMyStickersRequest{Limit: 30})
+		if err != nil {
+			return err
+		}
+		if mine.Count != 1 || len(mine.Sets) != 1 {
+			return fmt.Errorf("getMyStickers = count %d with %d sets, want the one created set", mine.Count, len(mine.Sets))
+		}
+		covered, ok := mine.Sets[0].(*tg.StickerSetCovered)
+		if !ok || covered.Set.ID != created.Set.ID || covered.Set.ShortName != request.ShortName || !covered.Set.Creator || !covered.Set.Emojis {
+			return fmt.Errorf("getMyStickers set = %#v, want owned emoji set %d", mine.Sets[0], created.Set.ID)
+		}
+		cover, ok := covered.Cover.(*tg.Document)
+		if !ok || cover.ID != customEmojiDocumentID {
+			return fmt.Errorf("getMyStickers cover = %#v, want document %d", covered.Cover, customEmojiDocumentID)
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("list created sets: %v", err)
+	}
 	if err := fixtureClientCall(t, member, "messages_getCustomEmojiDocuments.1", func(ctx context.Context, client *tg.Client) error {
 		documents, err := client.MessagesGetCustomEmojiDocuments(ctx, []int64{customEmojiDocumentID, customEmojiDocumentID + 1000000})
 		if err != nil {
