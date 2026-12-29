@@ -53,6 +53,7 @@ func (e ChannelEdit) Pts() int {
 //
 // A broadcast channel's creator and admins may edit any post. In a supergroup
 // only the author may edit a message, under the default restrictions of a send.
+// Nobody may edit a forwarded post.
 // The transaction locks channel state, then the caller's current participant
 // row, then the post, the order DeleteChannelMessages takes.
 func (s *Store) EditChannelMessage(
@@ -108,6 +109,10 @@ func (s *Store) EditChannelMessage(
 		return ChannelEdit{}, fmt.Errorf("lock channel message for edit: %w", err)
 	}
 	if post.Deleted || post.ActionType != int16(ChannelMessageActionNone) || channel.Megagroup && post.FromID != userID {
+		return ChannelEdit{}, ErrMessageInvalid
+	}
+	// A forward header attributes the text to its source, so nobody rewrites it.
+	if post.FwdDate.Valid {
 		return ChannelEdit{}, ErrMessageInvalid
 	}
 	_, err = qtx.PollByChannelMessage(ctx, db.PollByChannelMessageParams{ChannelID: channelID, LocalID: localID})

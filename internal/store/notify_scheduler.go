@@ -122,6 +122,12 @@ func mergeCoalescibleTasks(queued *notificationTask, incoming notificationTask) 
 		return false
 	}
 	if !queuedReconcile {
+		// A batch's start outlives the notification that replaces it.
+		if afterPts, ok := ChannelPostBatchFromContext(queued.ctx); ok {
+			if next, nextOK := ChannelPostBatchFromContext(incoming.ctx); !nextOK || afterPts < next {
+				incoming.ctx = WithChannelPostBatch(incoming.ctx, afterPts)
+			}
+		}
 		*queued = incoming
 		return true
 	}

@@ -2,7 +2,8 @@
 SELECT cm.channel_id, cm.local_id, cm.from_id, cm.date, cm.message, cm.edit_date, cm.deleted,
        cm.random_id, cm.grouped_id, cm.file_id, cm.sticker_document_id, cm.reply_to_msg_id,
        cm.action_type, cm.ttl_period,
-       cm.post_author, cm.entities, cm.quote_text, cm.quote_entities, cm.quote_offset
+       cm.post_author, cm.entities, cm.quote_text, cm.quote_entities, cm.quote_offset,
+       cm.fwd_from_id, cm.fwd_date, cm.fwd_channel_id, cm.fwd_channel_post, cm.fwd_post_author
 FROM channel_messages AS cm
 JOIN channel_participants AS cp ON cp.channel_id = cm.channel_id AND cp.user_id = sqlc.arg(user_id)
 JOIN users AS viewer ON viewer.id = cp.user_id AND viewer.deleted_at IS NULL

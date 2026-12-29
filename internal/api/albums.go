@@ -177,7 +177,7 @@ func (h *handlers) handleSendMultiMediaAfterReplyOnConn(c *mtproto.Conn, r *mtpr
 			return nil, nil, nil, h.channelAlbumError(r, toID, postErr)
 		}
 		if !result.Duplicate {
-			h.notifyChannelPost(r.Ctx, toID)
+			h.notifyChannelPost(r.Ctx, toID, result.Pts[0])
 		}
 		commitSentDraft(r, !result.Duplicate)
 		return h.channelAlbumResponse(r, toID, result)

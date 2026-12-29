@@ -370,6 +370,14 @@ func retryChannelSends(t *testing.T, f channelEditFixture, senderID int64, betwe
 		Peer: peer, MultiMedia: []tg.InputSingleMedia{albumItem(5649102), albumItem(5649103)},
 	}
 	text := &tg.MessagesSendMessageRequest{Peer: peer, Message: "retried", RandomID: 5649104}
+	saved := &tg.MessagesSendMessageRequest{Peer: &tg.InputPeerSelf{}, Message: "forwarded", RandomID: 5649107}
+	if _, err := api.SendMessageForTest(f.s, senderID, saved); err != nil {
+		t.Fatalf("save the source: %v", err)
+	}
+	forward := &tg.MessagesForwardMessagesRequest{
+		FromPeer: &tg.InputPeerSelf{}, ToPeer: peer, RandomID: []int64{5649108},
+		ID: []int{oldestFirstHistory(t, f.s, senderID, &tg.InputPeerSelf{})[0].ID},
+	}
 
 	for _, tc := range []struct {
 		name  string
@@ -382,6 +390,7 @@ func retryChannelSends(t *testing.T, f channelEditFixture, senderID int64, betwe
 			return api.SendMultiMediaForTestWithDemoGeneralChat(f.s, senderID, album)
 		}},
 		{"poll", 1, sendMedia(fixedPollMedia("Retry?", "A", "B"), 5649106)},
+		{"forward", 1, func() (bin.Encoder, error) { return api.ForwardMessagesForTest(f.s, senderID, forward) }},
 	} {
 		enc, err := tc.send()
 		if err != nil {
@@ -501,7 +510,7 @@ func TestCloseChannelPollSucceedsWhenItsReplyCannotBeBuilt(t *testing.T) {
 	if err != nil {
 		t.Fatalf("wait for the channel post notification: %v", err)
 	}
-	if notification.Payload != store.ChannelPostPayload(f.channel.ID) {
-		t.Fatalf("notification = %q, want %q", notification.Payload, store.ChannelPostPayload(f.channel.ID))
+	if want := store.ChannelPostBatchPayload(f.channel.ID, before); notification.Payload != want {
+		t.Fatalf("notification = %q, want %q", notification.Payload, want)
 	}
 }

@@ -1281,14 +1281,16 @@ func lockFileRefs(ctx context.Context, qtx Querier, ids ...int64) error {
 			live = append(live, id)
 		}
 	}
-	for _, id := range ascendingUnique(live) {
-		_, err := qtx.LockFileForReference(ctx, id)
-		switch {
-		case errors.Is(err, pgx.ErrNoRows):
-			return ErrFileMissing
-		case err != nil:
-			return fmt.Errorf("lock file %d: %w", id, err)
-		}
+	live = ascendingUnique(live)
+	if len(live) == 0 {
+		return nil
+	}
+	locked, err := qtx.LockFilesForReference(ctx, live)
+	if err != nil {
+		return fmt.Errorf("lock files %v: %w", live, err)
+	}
+	if len(locked) != len(live) {
+		return ErrFileMissing
 	}
 	return nil
 }
@@ -1339,6 +1341,15 @@ func (s *Store) ExistingFileIDs(ctx context.Context, ids []int64) (map[int64]str
 		out[id] = struct{}{}
 	}
 	return out, nil
+}
+
+// SetFileContentSHA256 records the digest of a file stored without one. A
+// recorded digest is never replaced.
+func (s *Store) SetFileContentSHA256(ctx context.Context, fileID int64, digest []byte) error {
+	if err := s.q.SetFileContentSHA256(ctx, db.SetFileContentSHA256Params{ID: fileID, ContentSha256: digest}); err != nil {
+		return fmt.Errorf("set file %d content digest: %w", fileID, err)
+	}
+	return nil
 }
 
 // FilesByIDs loads stored files by id, keyed by id, for hydrating media onto

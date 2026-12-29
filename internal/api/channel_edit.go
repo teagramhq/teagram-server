@@ -83,7 +83,7 @@ func (h *handlers) editChannelMessage(r *mtproto.Request, channelID int64, req *
 	if h.channelEditAfterCommitHook != nil {
 		h.channelEditAfterCommitHook()
 	}
-	h.notifyChannelPost(r.Ctx, channelID)
+	h.notifyChannelPost(r.Ctx, channelID, edit.Pts())
 
 	// The reply renders this edit's own event and the row it committed, as a
 	// difference renders them.

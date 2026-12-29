@@ -194,6 +194,10 @@ func TestSmoke(t *testing.T) {
 		t.Parallel()
 		testSmokeSavedMessages(t)
 	})
+	t.Run("forward-into-channel", func(t *testing.T) {
+		t.Parallel()
+		testSmokeForwardIntoChannel(t)
+	})
 	t.Run("default-dialog-filter", func(t *testing.T) {
 		t.Parallel()
 		testSmokeDefaultDialogFilter(t)

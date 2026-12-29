@@ -402,6 +402,7 @@ func TestBulkMessageInsertCustomQueriesDeferDuplicateKeysToSQLite(t *testing.T) 
 	for _, name := range []string{
 		"InsertAlbumMessages",
 		"InsertChannelAlbumMessages",
+		"InsertChannelForwardMessages",
 		"InsertNewMessageEvents",
 		"InsertChannelNewMessageEvents",
 	} {
