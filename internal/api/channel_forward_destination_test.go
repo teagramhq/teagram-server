@@ -1634,8 +1634,8 @@ func TestForwardStickerAfterGeneralLosesItsHandle(t *testing.T) {
 		t.Fatalf("join General: %v", err)
 	}
 	// One sticker each, so no refusal below is the duplicate limit's.
-	documents, sources := make([]*tg.Document, 0, 3), make([]int, 0, 3)
-	for i := range 3 {
+	documents, sources := make([]*tg.Document, 0, 4), make([]int, 0, 4)
+	for i := range 4 {
 		document, ok := set.Documents[i].(*tg.Document)
 		if !ok {
 			t.Fatalf("sticker document = %T", set.Documents[i])
@@ -1654,8 +1654,19 @@ func TestForwardStickerAfterGeneralLosesItsHandle(t *testing.T) {
 		})
 		return err
 	}
+	send := func(document *tg.Document, randomID int64) error {
+		_, err := api.HandleSendMedia(h, member.ID, &tg.MessagesSendMediaRequest{
+			Peer:     api.InputPeerChannel(member.ID, general.ID),
+			Media:    &tg.InputMediaDocument{ID: &tg.InputDocument{ID: document.ID, AccessHash: document.AccessHash}},
+			RandomID: randomID,
+		})
+		return err
+	}
 	if err := forward(sources[0], 9101); err != nil {
 		t.Fatalf("forward a sticker into General: %v", err)
+	}
+	if err := send(documents[3], 9104); err != nil {
+		t.Fatalf("send a sticker to General: %v", err)
 	}
 
 	if err := s.EditChannelUsername(ctx, general.ID, general.CreatorID, "not_general_any_more"); err != nil {
@@ -1666,12 +1677,7 @@ func TestForwardStickerAfterGeneralLosesItsHandle(t *testing.T) {
 		t.Fatalf("General pts: %v", err)
 	}
 	rpcError(t, forward(sources[1], 9102), "CHAT_WRITE_FORBIDDEN")
-	_, err = api.HandleSendMedia(h, member.ID, &tg.MessagesSendMediaRequest{
-		Peer:     api.InputPeerChannel(member.ID, general.ID),
-		Media:    &tg.InputMediaDocument{ID: &tg.InputDocument{ID: documents[2].ID, AccessHash: documents[2].AccessHash}},
-		RandomID: 9103,
-	})
-	rpcError(t, err, "CHAT_WRITE_FORBIDDEN")
+	rpcError(t, send(documents[2], 9103), "CHAT_WRITE_FORBIDDEN")
 	if after, err := s.ChannelState(ctx, general.ID); err != nil || after != before {
 		t.Fatalf("refused requests moved pts %d to %d: %v", before, after, err)
 	}
@@ -1688,10 +1694,17 @@ func TestForwardAfterGeneralGainsItsHandle(t *testing.T) {
 	other := mustUser(t, s, "+15555662103")
 	file := chatText(t, s, creator, other.ID, 1, "", savedForwardFile(t, s, other.ID, false).ID)
 	text := chatText(t, s, creator, other.ID, 2, "hello", 0)
+	blobs := newBlobs(t)
+	content := "an old picture"
+	stored := photoWithoutDigest(t, s, other.ID, int64(len(content)))
+	if _, err := blobs.Put(ctx, blob.Key(stored.ID), strings.NewReader(content)); err != nil {
+		t.Fatalf("store photo bytes: %v", err)
+	}
+	photo := chatText(t, s, creator, other.ID, 3, "", stored.ID)
 	if err := s.EditChannelUsername(ctx, general.ID, creator, "not_general_yet"); err != nil {
 		t.Fatalf("move General off its reserved handle: %v", err)
 	}
-	h := api.SharedDemoGeneralHandlersForTest(s, newBlobs(t))
+	h := api.SharedDemoGeneralHandlersForTest(s, blobs)
 	forward := func(source int, randomID int64) error {
 		_, err := api.HandleForwardMessages(h, creator, &tg.MessagesForwardMessagesRequest{
 			FromPeer: api.InputPeerUser(creator, other.ID), ToPeer: api.InputPeerChannel(creator, general.ID),
@@ -1717,12 +1730,18 @@ func TestForwardAfterGeneralGainsItsHandle(t *testing.T) {
 	if err := forward(text, 9203); err != nil {
 		t.Fatalf("forward a text into General: %v", err)
 	}
-	// The seconds left depend on how long the first one took.
-	repeat := forward(text, 9204)
-	if _, limited := tgerr.AsFloodWait(repeat); !limited {
-		t.Fatalf("repeated text = %v, want a flood wait", repeat)
+	// A photo stored without a digest is hashed, so its repeats are counted.
+	if err := forward(photo, 9204); err != nil {
+		t.Fatalf("forward a photo without a digest into General: %v", err)
 	}
-	if after, err := s.ChannelState(ctx, general.ID); err != nil || after != before+1 {
-		t.Fatalf("pts = %d, %v, want %d", after, err, before+1)
+	// The seconds left depend on how long the first ones took.
+	for i, source := range []int{text, photo} {
+		repeat := forward(source, 9205+int64(i))
+		if _, limited := tgerr.AsFloodWait(repeat); !limited {
+			t.Fatalf("repeat of message %d = %v, want a flood wait", source, repeat)
+		}
+	}
+	if after, err := s.ChannelState(ctx, general.ID); err != nil || after != before+2 {
+		t.Fatalf("pts = %d, %v, want %d", after, err, before+2)
 	}
 }

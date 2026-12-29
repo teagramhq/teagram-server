@@ -5,7 +5,6 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
-	"log/slog"
 	"maps"
 	"time"
 
@@ -19,6 +18,10 @@ import (
 )
 
 var errSlowModeMultiMessages = rpcErr(400, "SLOWMODE_MULTI_MSGS_DISABLED")
+
+// errForwardedPhotoUnhashed is DemoGeneralAdmit's refusal of a photo with no
+// content digest to count its repeats by.
+var errForwardedPhotoUnhashed = errors.New("api: forwarded photo has no content digest")
 
 // forwardToChannel is messages.forwardMessages into a channel or supergroup.
 // Who may post there is the store's decision, and every refusal for it is the
@@ -47,11 +50,16 @@ func (h *handlers) forwardToChannel(
 	if err != nil {
 		return nil, nil, err
 	}
-	opts, err := h.channelForwardOptions(r, channelID, sources, fresh)
-	if err != nil {
-		return nil, nil, err
+	posts, err = h.store.ForwardChannelMessages(r.Ctx, channelID, r.UserID, sources, req.RandomID, h.channelForwardOptions(r, nil))
+	if errors.Is(err, errForwardedPhotoUnhashed) {
+		// The write found General and a photo stored without a digest, and
+		// wrote nothing. Hash outside its locks, then write again.
+		digests, hashErr := h.forwardPhotoDigests(r, sources, fresh)
+		if hashErr != nil {
+			return nil, nil, hashErr
+		}
+		posts, err = h.store.ForwardChannelMessages(r.Ctx, channelID, r.UserID, sources, req.RandomID, h.channelForwardOptions(r, digests))
 	}
-	posts, err = h.store.ForwardChannelMessages(r.Ctx, channelID, r.UserID, sources, req.RandomID, opts)
 	if err != nil {
 		return nil, nil, h.channelForwardError(r, channelID, err)
 	}
@@ -71,35 +79,22 @@ func (h *handlers) notifyChannelForward(ctx context.Context, channelID int64, po
 }
 
 // channelForwardOptions carries the demo General chat's limits, which the write
-// applies to every item if the destination is General.
-func (h *handlers) channelForwardOptions(
-	r *mtproto.Request, channelID int64, sources []store.ForwardSource, fresh []int,
-) (store.ChannelForwardOptions, error) {
+// applies to every item if the destination is General. digests are those of the
+// photos whose file rows may carry none.
+func (h *handlers) channelForwardOptions(r *mtproto.Request, digests map[int64][]byte) store.ChannelForwardOptions {
 	if !h.demoGeneralChatEnabled {
-		return store.ChannelForwardOptions{}, nil
-	}
-	// The cached lookup only decides whether to hash photos ahead of the write.
-	isGeneral, err := h.isDemoGeneralChat(r.Ctx, channelID)
-	if err != nil {
-		h.log.Error("resolve demo General chat for forward policy", "channel_id", channelID, "err", err)
-		return store.ChannelForwardOptions{}, errInternal
-	}
-	var digests map[int64][]byte
-	if isGeneral {
-		if digests, err = h.forwardPhotoDigests(r, sources, fresh); err != nil {
-			return store.ChannelForwardOptions{}, err
-		}
+		return store.ChannelForwardOptions{}
 	}
 	return store.ChannelForwardOptions{
-		DemoGeneralAdmit: demoGeneralForwardAdmit(h.demoGeneralChatPolicy, r.Tailnet(), r.UserID, digests, h.log),
-	}, nil
+		DemoGeneralAdmit: demoGeneralForwardAdmit(h.demoGeneralChatPolicy, r.Tailnet(), digests),
+	}
 }
 
 // demoGeneralForwardAdmit is the demo General chat's DemoGeneralAdmit. It runs inside the
 // forward's write transaction, so it takes values only and cannot reach the
 // store.
 func demoGeneralForwardAdmit(
-	policy demoGeneralChatPolicy, tailnet bool, userID int64, digests map[int64][]byte, log *slog.Logger,
+	policy demoGeneralChatPolicy, tailnet bool, digests map[int64][]byte,
 ) func([]store.ChannelForwardItem) ([]store.RateLimitCharge, error) {
 	return func(items []store.ChannelForwardItem) ([]store.RateLimitCharge, error) {
 		texts := make([]string, len(items))
@@ -117,10 +112,7 @@ func demoGeneralForwardAdmit(
 				if len(digest) == sha256.Size {
 					identities[i] = fmt.Sprintf("photo:%x", digest)
 				} else if !tailnet {
-					// Not hashed ahead: the source changed, or the channel
-					// became General after the lookup. Nothing is stored.
-					log.Error("forwarded photo has no content digest", "user_id", userID, "file_id", item.FileID)
-					return nil, errInternal
+					return nil, errForwardedPhotoUnhashed
 				}
 			}
 			if textExceedsLimit(item.Text, demoGeneralChatMessageMax) {
@@ -138,7 +130,7 @@ func demoGeneralForwardAdmit(
 }
 
 // forwardPhotoDigests hashes the photos among the fresh sources whose file rows
-// carry no content digest and records it, so each is read once. It runs ahead of
+// carry no content digest and records it, so each is read once. It runs outside
 // the write, which holds the destination's lock. It reads nothing when a fresh
 // item is a file, which the write refuses.
 func (h *handlers) forwardPhotoDigests(
