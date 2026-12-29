@@ -264,7 +264,7 @@ func (s *Store) ChannelMessageReactionsByMessageIDs(
 type ChannelPostRef struct{ ChannelID, LocalID int64 }
 
 // ChannelReactionsForPosts returns the reactions of posts, each named once, as
-// viewerID sees them.
+// viewerID sees them. A post viewerID cannot read as a member has none.
 func (s *Store) ChannelReactionsForPosts(
 	ctx context.Context, viewerID int64, posts []ChannelPostRef,
 ) (map[ChannelPostRef][]ChannelReactionCount, error) {

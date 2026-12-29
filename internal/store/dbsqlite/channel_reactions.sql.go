@@ -181,6 +181,8 @@ ORDER BY reaction.local_id;
 
 
 
+
+
 `
 
 type ChannelOwnReactionsByMessageIDsParams struct {
@@ -414,10 +416,16 @@ CROSS JOIN channel_messages AS message
   ON message.channel_id = reaction.channel_id
  AND message.local_id = reaction.local_id
 CROSS JOIN channels AS channel ON channel.id = message.channel_id
+CROSS JOIN channel_participants AS participant
+  ON participant.channel_id = message.channel_id
+ AND participant.user_id = ?1
+CROSS JOIN users AS viewer ON viewer.id = participant.user_id AND viewer.deleted_at IS NULL
 WHERE message.action_type = 0
   AND message.deleted = false
   AND (message.expires_at IS NULL OR message.expires_at > sqlite_now_unix_micros())
   AND channel.deleted_at IS NULL
+  AND message.local_id > participant.available_min_id
+  AND (participant.banned_until IS NULL OR participant.banned_until <= sqlite_now_unix_micros())
 GROUP BY reaction.channel_id, reaction.local_id, reaction.reaction
 ORDER BY reaction.channel_id, reaction.local_id, reaction.reaction;
 `
@@ -438,8 +446,10 @@ type ChannelReactionsByPostsRow struct {
 
 // ChannelReactionsByPosts counts the reactions of posts in several channels
 // and how many of each are the viewer's, so a list of channels takes one
-// statement. The arrays pair by position. Only a count of the viewer's own rows
-// leaves the store, never another reactor's identity.
+// statement. The arrays pair by position. A post counts only while the viewer
+// is an unbanned member who can read it, checked in this statement because the
+// caller's own check may be older. Only a count of the viewer's own rows leaves
+// the store, never another reactor's identity.
 func (q *Queries) ChannelReactionsByPosts(ctx context.Context, arg ChannelReactionsByPostsParams) ([]ChannelReactionsByPostsRow, error) {
 	rows, err := q.db.QueryContext(ctx, channelReactionsByPosts, arg.ViewerID, arg.ChannelIds, arg.LocalIds)
 	if err != nil {

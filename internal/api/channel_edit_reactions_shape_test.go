@@ -4,9 +4,11 @@ import (
 	"context"
 	"reflect"
 	"testing"
+	"time"
 
 	"github.com/gotd/td/bin"
 	"github.com/gotd/td/tg"
+	"github.com/jackc/pgx/v5"
 
 	"github.com/teagramhq/teagram-server/internal/api"
 	"github.com/teagramhq/teagram-server/internal/store"
@@ -30,9 +32,40 @@ func sameReactions(t *testing.T, name string, posted, edited *tg.Message) {
 	t.Helper()
 	before, hadBefore := posted.GetReactions()
 	after, hasAfter := edited.GetReactions()
-	if hadBefore != hasAfter || !reflect.DeepEqual(before, after) {
+	if !hadBefore || !hasAfter || !reflect.DeepEqual(before, after) {
 		t.Errorf("%s reactions: new post = %v (%+v), edit = %v (%+v)", name, hadBefore, before, hasAfter, after)
 	}
+}
+
+// requireEmptyReactions fails unless message carries a reactions list with
+// nothing in it.
+func requireEmptyReactions(t *testing.T, name string, message *tg.Message) {
+	t.Helper()
+	if reactions, ok := message.GetReactions(); !ok || len(reactions.Results) != 0 {
+		t.Errorf("%s reactions = %v (%+v), want an empty list", name, ok, reactions)
+	}
+}
+
+// historyPost returns the post with id as userID reads it in the channel history.
+func historyPost(t *testing.T, f channelEditFixture, userID int64, id int) *tg.Message {
+	t.Helper()
+	enc, err := api.GetHistoryForTest(f.s, userID, &tg.MessagesGetHistoryRequest{
+		Peer: api.InputPeerChannel(userID, f.channel.ID), Limit: 10,
+	})
+	if err != nil {
+		t.Fatalf("get history: %v", err)
+	}
+	history, ok := enc.(*tg.MessagesChannelMessages)
+	if !ok {
+		t.Fatalf("history = %T", enc)
+	}
+	for _, m := range history.Messages {
+		if message, ok := m.(*tg.Message); ok && message.ID == id {
+			return message
+		}
+	}
+	t.Fatalf("history has no post %d: %#v", id, history.Messages)
+	return nil
 }
 
 // postedInDifference returns the one new post userID's difference after pts holds.
@@ -91,6 +124,12 @@ func TestEditChannelPostReactionsShapeMatchesNewPost(t *testing.T) {
 			sameReactions(t, "author", sent, edited)
 			_, delivered := editedChannelMessage(t, f.difference(t, f.member.ID, pts))
 			sameReactions(t, "member", received, delivered)
+			for name, message := range map[string]*tg.Message{
+				"sent": sent, "received": received, "edit reply": edited, "delivered edit": delivered,
+				"history": historyPost(t, f, f.member.ID, sent.ID),
+			} {
+				requireEmptyReactions(t, name, message)
+			}
 		})
 	}
 }
@@ -269,21 +308,45 @@ func postsInReply(t *testing.T, enc bin.Encoder) []*tg.Message {
 // the reply replaces the post in the sender's app, so it carries the reactions.
 func TestRetriedChannelSendRepliesCarryReactions(t *testing.T) {
 	t.Parallel()
-	ctx := context.Background()
 	f := newChannelEditFixture(t, true, "retry_reactions")
+	retryChannelSends(t, f, f.creator.ID, nil, 1)
+}
+
+// A sender who left and rejoined a supergroup with hidden history cannot read
+// their earlier posts, so a retry must not show them who reacted since.
+func TestRetriedChannelSendRepliesHideReactionsBelowTheHistoryFloor(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	f := newChannelEditFixture(t, true, "retry_reactions_rejoin")
+	if _, _, _, err := f.s.SetChannelPreHistoryHidden(ctx, f.channel.ID, f.creator.ID, true); err != nil {
+		t.Fatalf("hide earlier history: %v", err)
+	}
+	retryChannelSends(t, f, f.member.ID, func() {
+		if _, err := f.s.LeaveChannel(ctx, f.channel.ID, f.member.ID); err != nil {
+			t.Fatalf("leave: %v", err)
+		}
+		joinChannelByInvite(t, f.s, f.channel, f.member.ID)
+	}, 0)
+}
+
+// retryChannelSends sends each kind of post as senderID, runs between, has the
+// admin react, and sends it again. Each replayed post must carry want reactions.
+func retryChannelSends(t *testing.T, f channelEditFixture, senderID int64, between func(), want int) {
+	t.Helper()
+	ctx := context.Background()
 	blobs := newBlobs(t)
-	peer := api.InputPeerChannel(f.creator.ID, f.channel.ID)
+	peer := api.InputPeerChannel(senderID, f.channel.ID)
 	sendMedia := func(media tg.InputMediaClass, randomID int64) func() (bin.Encoder, error) {
 		req := &tg.MessagesSendMediaRequest{Peer: peer, Media: media, RandomID: randomID}
 		return func() (bin.Encoder, error) {
-			return api.SendMediaForTest(f.s, f.creator.ID, blobs, api.TestMaxUserStorageBytes, req)
+			return api.SendMediaForTest(f.s, senderID, blobs, api.TestMaxUserStorageBytes, req)
 		}
 	}
 	albumItem := func(fileID int64) tg.InputSingleMedia {
 		t.Helper()
 		body := jpegPhotoPayload(t, 32, 32)
-		saveParts(t, f.s, f.creator.ID, fileID, body)
-		uploaded, err := api.UploadMediaForTest(f.s, f.creator.ID, blobs, &tg.MessagesUploadMediaRequest{
+		saveParts(t, f.s, senderID, fileID, body)
+		uploaded, err := api.UploadMediaForTest(f.s, senderID, blobs, &tg.MessagesUploadMediaRequest{
 			Peer: peer, Media: uploadedPhoto(fileID, 1, "album.jpg", jpegPhotoMD5(body)),
 		})
 		if err != nil {
@@ -302,7 +365,7 @@ func TestRetriedChannelSendRepliesCarryReactions(t *testing.T) {
 		}
 	}
 	photoBody := jpegPhotoPayload(t, 32, 32)
-	saveParts(t, f.s, f.creator.ID, 5649101, photoBody)
+	saveParts(t, f.s, senderID, 5649101, photoBody)
 	album := &tg.MessagesSendMultiMediaRequest{
 		Peer: peer, MultiMedia: []tg.InputSingleMedia{albumItem(5649102), albumItem(5649103)},
 	}
@@ -313,10 +376,10 @@ func TestRetriedChannelSendRepliesCarryReactions(t *testing.T) {
 		posts int
 		send  func() (bin.Encoder, error)
 	}{
-		{"text", 1, func() (bin.Encoder, error) { return api.SendMessageForTest(f.s, f.creator.ID, text) }},
+		{"text", 1, func() (bin.Encoder, error) { return api.SendMessageForTest(f.s, senderID, text) }},
 		{"photo", 1, sendMedia(uploadedPhoto(5649101, 1, "photo.jpg", jpegPhotoMD5(photoBody)), 5649105)},
 		{"album", 2, func() (bin.Encoder, error) {
-			return api.SendMultiMediaForTestWithDemoGeneralChat(f.s, f.creator.ID, album)
+			return api.SendMultiMediaForTestWithDemoGeneralChat(f.s, senderID, album)
 		}},
 		{"poll", 1, sendMedia(fixedPollMedia("Retry?", "A", "B"), 5649106)},
 	} {
@@ -328,8 +391,11 @@ func TestRetriedChannelSendRepliesCarryReactions(t *testing.T) {
 		if len(sent) != tc.posts {
 			t.Fatalf("%s reply has %d posts, want %d", tc.name, len(sent), tc.posts)
 		}
+		if between != nil {
+			between()
+		}
 		for _, post := range sent {
-			if _, err = f.s.SetChannelMessageReaction(ctx, f.channel.ID, f.member.ID, int64(post.ID), "👍"); err != nil {
+			if _, err = f.s.SetChannelMessageReaction(ctx, f.channel.ID, f.admin.ID, int64(post.ID), "👍"); err != nil {
 				t.Fatalf("%s react: %v", tc.name, err)
 			}
 		}
@@ -343,10 +409,99 @@ func TestRetriedChannelSendRepliesCarryReactions(t *testing.T) {
 		}
 		for i, post := range retried {
 			reactions, ok := post.GetReactions()
-			if post.ID != sent[i].ID || !ok || len(reactions.Results) != 1 || !reactions.CanSeeList {
-				t.Errorf("%s retry post %d reactions = %v (%+v), want the one reaction of post %d",
-					tc.name, post.ID, ok, reactions, sent[i].ID)
+			if post.ID != sent[i].ID || !ok || len(reactions.Results) != want || !reactions.CanSeeList {
+				t.Errorf("%s retry post %d reactions = %v (%+v), want %d for post %d",
+					tc.name, post.ID, ok, reactions, want, sent[i].ID)
 			}
 		}
+	}
+}
+
+// The hits are read before their reactions, so a viewer banned in between gets
+// none of what was added since.
+func TestSearchGlobalHidesReactionsFromAViewerBannedDuringTheSearch(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	f := newChannelEditFixture(t, true, "search_reactions_ban")
+	post := f.post(t, f.creator.ID, "shapeword", 5649201)
+
+	enc, err := api.SearchGlobalForTestWithAfterRostersHook(f.s, f.member.ID, &tg.MessagesSearchGlobalRequest{
+		Q: "shapeword", Filter: &tg.InputMessagesFilterEmpty{}, OffsetPeer: &tg.InputPeerEmpty{}, Limit: 10,
+	}, func() {
+		if err := f.s.SetChannelBan(ctx, f.channel.ID, f.creator.ID, f.member.ID, nil, true); err != nil {
+			t.Errorf("ban: %v", err)
+		}
+		if _, err := f.s.SetChannelMessageReaction(ctx, f.channel.ID, f.admin.ID, post.LocalID, "👍"); err != nil {
+			t.Errorf("react: %v", err)
+		}
+	})
+	if err != nil {
+		t.Fatalf("search global: %v", err)
+	}
+	found := globalSlice(t, enc)
+	if len(found.Messages) != 1 {
+		t.Fatalf("search hits = %d, want the post read before the ban", len(found.Messages))
+	}
+	message, ok := found.Messages[0].(*tg.Message)
+	if !ok {
+		t.Fatalf("hit = %T, want *tg.Message", found.Messages[0])
+	}
+	requireEmptyReactions(t, "banned viewer", message)
+}
+
+// A saved poll close is not reported as failed, and reaches subscribers, when
+// its reply cannot be built.
+func TestCloseChannelPollSucceedsWhenItsReplyCannotBeBuilt(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	f := newChannelEditFixture(t, false, "poll_close_no_reply")
+	enc, err := api.SendMediaForTest(f.s, f.creator.ID, newBlobs(t), api.TestMaxUserStorageBytes, &tg.MessagesSendMediaRequest{
+		Peer: api.InputPeerChannel(f.creator.ID, f.channel.ID), Media: fixedPollMedia("Close?", "A", "B"), RandomID: 5649202,
+	})
+	if err != nil {
+		t.Fatalf("send poll: %v", err)
+	}
+	post := channelMessageFromSendResult(t, enc)
+	before := f.state(t)
+
+	observer, err := pgx.Connect(ctx, f.dsn)
+	if err != nil {
+		t.Fatalf("connect observer: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := observer.Close(ctx); err != nil {
+			t.Errorf("close observer: %v", err)
+		}
+	})
+	// Only the reaction read needs this table, so it alone fails.
+	if _, err = observer.Exec(ctx, "ALTER TABLE channel_message_reactions RENAME TO channel_message_reactions_away"); err != nil {
+		t.Fatalf("break the reaction read: %v", err)
+	}
+	if _, err = observer.Exec(ctx, "LISTEN "+store.ChannelPost); err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+
+	closed := fixedPollMedia("ignored", "ignored A", "ignored B")
+	closed.Poll.SetClosed(true)
+	enc, err = api.EditMessageForTest(f.s, f.creator.ID, &tg.MessagesEditMessageRequest{
+		Peer: api.InputPeerChannel(f.creator.ID, f.channel.ID), ID: post.ID, Media: closed,
+	})
+	if err != nil {
+		t.Fatalf("close poll: %v", err)
+	}
+	if reply, ok := enc.(*tg.Updates); !ok || len(reply.Updates) != 0 {
+		t.Fatalf("reply = %#v, want empty updates", enc)
+	}
+	if got := f.state(t); got != before+1 {
+		t.Fatalf("channel pts = %d, want the close at %d", got, before+1)
+	}
+	waitCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	notification, err := observer.WaitForNotification(waitCtx)
+	if err != nil {
+		t.Fatalf("wait for the channel post notification: %v", err)
+	}
+	if notification.Payload != store.ChannelPostPayload(f.channel.ID) {
+		t.Fatalf("notification = %q, want %q", notification.Payload, store.ChannelPostPayload(f.channel.ID))
 	}
 }

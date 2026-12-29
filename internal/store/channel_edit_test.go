@@ -516,3 +516,44 @@ func TestChannelTopPostReactionsAreReadPerChannel(t *testing.T) {
 		}
 	}
 }
+
+// Callers check membership before they read reactions, so the read checks it
+// again: a viewer banned, gone or above whose history floor the post sits gets
+// none.
+func TestChannelPostReactionsAreHiddenFromAViewerWhoCannotReadThePost(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	f := newChannelEditStore(t, true)
+	if _, _, _, err := f.s.SetChannelPreHistoryHidden(ctx, f.channel.ID, f.creator.ID, true); err != nil {
+		t.Fatalf("hide earlier history: %v", err)
+	}
+	localID := f.post(t, f.creator.ID, "first", 1)
+	if _, err := f.s.SetChannelMessageReaction(ctx, f.channel.ID, f.creator.ID, localID, "👍"); err != nil {
+		t.Fatalf("react: %v", err)
+	}
+	ref := store.ChannelPostRef{ChannelID: f.channel.ID, LocalID: localID}
+	read := func(name string, viewerID int64, want int) {
+		t.Helper()
+		reactions, err := f.s.ChannelReactionsForPosts(ctx, viewerID, []store.ChannelPostRef{ref})
+		if err != nil {
+			t.Fatalf("%s: read reactions: %v", name, err)
+		}
+		if len(reactions[ref]) != want {
+			t.Errorf("%s reactions = %#v, want %d", name, reactions[ref], want)
+		}
+	}
+
+	read("member", f.member.ID, 1)
+	read("outsider", f.outsider.ID, 0)
+	if _, err := f.s.LeaveChannel(ctx, f.channel.ID, f.member.ID); err != nil {
+		t.Fatalf("leave: %v", err)
+	}
+	read("departed member", f.member.ID, 0)
+	f.join(t, f.member.ID)
+	read("rejoined member", f.member.ID, 0)
+	read("admin", f.admin.ID, 1)
+	if err := f.s.SetChannelBan(ctx, f.channel.ID, f.creator.ID, f.admin.ID, nil, true); err != nil {
+		t.Fatalf("ban: %v", err)
+	}
+	read("banned admin", f.admin.ID, 0)
+}
