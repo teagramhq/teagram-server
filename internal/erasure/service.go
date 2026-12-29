@@ -135,11 +135,15 @@ func (s *Service) Recover(ctx context.Context) error {
 		}
 	}
 
+	// A database that has a heartbeat has been through here before, so a
+	// directory without one has lost the means to rule a restore out.
+	beatLost := beatUnreadable || (fileBeat == 0 && dbBeat > 0)
+
 	// Recorded before the replay: once replayed, a restore that left the
 	// heartbeat level would no longer show.
-	if len(missing) > 0 || beatUnreadable || fileBeat > dbBeat {
-		s.log.Warn("database restore detected", "erasures_to_replay", len(missing),
-			"database_heartbeat", dbBeat, "journal_heartbeat", fileBeat, "journal_heartbeat_unreadable", beatUnreadable)
+	if len(missing) > 0 || beatLost || fileBeat > dbBeat {
+		s.log.Warn("database restore detected or not ruled out", "erasures_to_replay", len(missing),
+			"database_heartbeat", dbBeat, "journal_heartbeat", fileBeat, "journal_heartbeat_lost", beatLost)
 		if err := s.st.RecordAccountErasureRestore(ctx); err != nil {
 			return err
 		}

@@ -359,9 +359,12 @@ sudo chown -R teagram:teagram /var/lib/teagram
 sudo systemctl start teagramd
 ```
 
-The account erasure journal in `/var/lib/teagram/erasure-journal` (or in
-`TG_ERASURE_JOURNAL_DIR`, if set) stays as it is through every restore: never
-back it up with the files above, restore it, or delete it. On the next start the
+The account erasure journal stays as it is through every restore: never back it
+up with the files above, restore it, or delete it. The commands above exclude only
+its default path, `/var/lib/teagram/erasure-journal`. If you set
+`TG_ERASURE_JOURNAL_DIR`, it must be outside `/var/lib/teagram` and
+`/etc/teagram`, which `files.tar` holds, and listed in the unit's
+`ReadWritePaths`. On the next start the
 server applies again every account erasure the restored database predates,
 before it accepts a connection. Restore only with `teagramd` stopped, and start a
 release that has the journal afterwards. If the server refuses to start because

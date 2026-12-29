@@ -544,6 +544,20 @@ func TestRecoverDetectsARestoreThatLostNoErasure(t *testing.T) {
 	}
 }
 
+func TestRecoverRecordsARestoreWhenTheHeartbeatIsGone(t *testing.T) {
+	t.Parallel()
+	dsn, dir := newDeployment(t)
+	start(t, dsn, dir).stop()
+	// The database has run the gate before, so this is not a first start, and
+	// nothing left can show whether it was restored.
+	if err := os.Remove(filepath.Join(dir, "beat")); err != nil {
+		t.Fatal(err)
+	}
+	if at := start(t, dsn, dir).lastRestore(); at.IsZero() {
+		t.Fatal("a lost heartbeat did not record a restore")
+	}
+}
+
 // journaled leaves one erasure both journaled and in the database.
 func journaled(t *testing.T) (dsn, dir string, record store.AccountErasure) {
 	t.Helper()
