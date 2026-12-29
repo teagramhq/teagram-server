@@ -124,7 +124,13 @@ func TestEditChannelPostReactionsShapeForPublicReader(t *testing.T) {
 	}
 	before := state()
 	localID := f.text(t, f.channel.ID, f.creator.ID, 5649017, "Helo")
+	if _, err := f.s.SetChannelMessageReaction(context.Background(), f.channel.ID, f.creator.ID, int64(localID), "👍"); err != nil {
+		t.Fatalf("react: %v", err)
+	}
 	posted := postedInDifference(t, f.s, f.reader.ID, f.channel.ID, before)
+	if reactions, ok := posted.GetReactions(); !ok || len(reactions.Results) != 1 || reactions.CanSeeList {
+		t.Fatalf("new post reactions = %v (%+v), want the one reaction and no list", ok, reactions)
+	}
 	before = state()
 	req := &tg.MessagesEditMessageRequest{Peer: api.InputPeerChannel(f.creator.ID, f.channel.ID), ID: localID}
 	req.SetMessage("Hello")

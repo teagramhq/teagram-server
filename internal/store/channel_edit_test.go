@@ -363,9 +363,9 @@ func TestEditChannelMessageRefusesCustomEmojiThatIsNotLive(t *testing.T) {
 	}
 }
 
-// A non-member's difference reads the reactions of edited posts in the same
-// snapshot as the posts.
-func TestPublicChannelDifferenceReadsEditedReactions(t *testing.T) {
+// A non-member's difference reads the reactions of new and edited posts in the
+// same snapshot as the posts.
+func TestPublicChannelDifferenceReadsPostReactions(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 	f := newChannelEditStore(t, false)
@@ -375,6 +375,14 @@ func TestPublicChannelDifferenceReadsEditedReactions(t *testing.T) {
 	localID := f.post(t, f.creator.ID, "original", 1)
 	if _, err := f.s.SetChannelMessageReaction(ctx, f.channel.ID, f.member.ID, localID, "👍"); err != nil {
 		t.Fatalf("react: %v", err)
+	}
+	// The window that holds only the new post carries its reactions too.
+	posted, err := f.s.PublicChannelDifference(ctx, f.channel.ID, f.outsider.ID, 0, 100)
+	if err != nil {
+		t.Fatalf("public difference of the new post: %v", err)
+	}
+	if got := posted.Reactions[localID]; len(got) != 1 || got[0].Count != 1 {
+		t.Fatalf("reactions read with the new post = %#v, want one", got)
 	}
 	_, before := f.read(t, localID)
 	if _, err := f.s.EditChannelMessage(ctx, f.channel.ID, f.creator.ID, localID, "changed", nil, editLimits); err != nil {
