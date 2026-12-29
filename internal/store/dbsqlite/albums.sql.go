@@ -156,7 +156,8 @@ func (q *Queries) BumpStateBy(ctx context.Context, arg BumpStateByParams) (BumpS
 const channelMessagesByRandomIDs = `-- name: ChannelMessagesByRandomIDs :many
 SELECT channel_id, local_id, from_id, date, message, edit_date, deleted,
        random_id, grouped_id, file_id, sticker_document_id, reply_to_msg_id,
-       action_type, ttl_period, post_author, entities, quote_text, quote_entities, quote_offset
+       action_type, ttl_period, post_author, entities, quote_text, quote_entities, quote_offset,
+       fwd_from_id, fwd_date, fwd_channel_id, fwd_channel_post, fwd_post_author
 FROM channel_messages
 WHERE channel_id = CAST(?1 AS INTEGER)
   AND random_id IN (SELECT value FROM json_each(CAST(?2 AS TEXT)))
@@ -193,6 +194,11 @@ type ChannelMessagesByRandomIDsRow struct {
 	QuoteText         *string
 	QuoteEntities     []byte
 	QuoteOffset       *int32
+	FwdFromID         *int64
+	FwdDate           pgtype.Timestamptz
+	FwdChannelID      *int64
+	FwdChannelPost    *int32
+	FwdPostAuthor     *string
 }
 
 // ChannelMessagesByRandomIDs returns the posts carrying any of the presented
@@ -226,6 +232,11 @@ func (q *Queries) ChannelMessagesByRandomIDs(ctx context.Context, arg ChannelMes
 			&i.QuoteText,
 			&i.QuoteEntities,
 			&i.QuoteOffset,
+			&i.FwdFromID,
+			&i.FwdDate,
+			&i.FwdChannelID,
+			&i.FwdChannelPost,
+			&i.FwdPostAuthor,
 		); err != nil {
 			return nil, err
 		}
@@ -597,7 +608,17 @@ WITH args AS MATERIALIZED (
            sqlite_now_unix_micros() AS date
 )
 INSERT INTO channel_messages (
-    channel_id, local_id, from_id, message, date, random_id, file_id, reply_to_msg_id, grouped_id, post_author, entities,
+    channel_id,
+    local_id,
+    from_id,
+    message,
+    date,
+    random_id,
+    file_id,
+    reply_to_msg_id,
+    grouped_id,
+    post_author,
+    entities,
     quote_text, quote_entities, quote_offset
 )
 SELECT args.channel_id,

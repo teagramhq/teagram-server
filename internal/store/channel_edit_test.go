@@ -268,6 +268,41 @@ func TestEditChannelMessageRefusesCaptionUnderMediaRestriction(t *testing.T) {
 	}
 }
 
+func TestEditChannelMessageRefusesForwardedPost(t *testing.T) {
+	t.Parallel()
+	for name, megagroup := range map[string]bool{"channel": false, "supergroup": true} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			ctx := context.Background()
+			f := newChannelEditStore(t, megagroup)
+			forwarder := f.admin.ID
+			if megagroup {
+				forwarder = f.member.ID
+			}
+			posts, err := f.s.ForwardChannelMessages(ctx, f.channel.ID, forwarder,
+				[]store.ForwardSource{{FromID: f.outsider.ID, Date: time.Now(), Text: "forwarded", SourceID: 1}},
+				[]int64{1}, store.ChannelForwardOptions{})
+			if err != nil || len(posts) != 1 {
+				t.Fatalf("forward = %d posts, %v", len(posts), err)
+			}
+			localID := posts[0].Message.LocalID
+			before, pts := f.read(t, localID)
+
+			for _, userID := range []int64{f.creator.ID, f.admin.ID, forwarder} {
+				_, err = f.s.EditChannelMessage(ctx, f.channel.ID, userID, localID, "rewritten", nil, editLimits)
+				if !errors.Is(err, store.ErrMessageInvalid) {
+					t.Errorf("edit by %d: err = %v, want ErrMessageInvalid", userID, err)
+				}
+			}
+
+			after, afterPts := f.read(t, localID)
+			if !reflect.DeepEqual(after, before) || afterPts != pts {
+				t.Errorf("refused edits left post %+v at pts %d, want %+v at %d", after, afterPts, before, pts)
+			}
+		})
+	}
+}
+
 func TestEditChannelMessageRefusals(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()

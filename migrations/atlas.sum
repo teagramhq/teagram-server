@@ -1,4 +1,4 @@
-h1:gKckyAewOfN2GlBquWjqfB9fTJm7pJsS+qT0AUXEsxE=
+h1:42nhobjjMdgeISpuhPIrKtVjhagIDiYeH8RcLSurHX8=
 20260721000001_baseline.sql h1:cnO6K1z0Uv3goEvecgJixKSio6ziaB1rF7cQLoCWOxs=
 20260721000002_auth_keys.sql h1:+vNabm6vdEAgu3H5ZGw2Wr8D/Y6i4ikAAUO3JbfZQeE=
 20260721000003_code_hardening.sql h1:8pbAqUpqcwOONUfac+qC51QjfC1JnObNCcXa1HC/dr0=
@@ -239,3 +239,4 @@ h1:gKckyAewOfN2GlBquWjqfB9fTJm7pJsS+qT0AUXEsxE=
 20261228000034_channel_messages_voice_local_idx.sql h1:OAGAC1H8IWqq60mpgdoHE4qTnng9i5ri3dnXRxivNhk=
 20261228000035_channel_messages_music_local_idx.sql h1:8AatKvArORFUlmHNprGtOV1EivXxu9lAQLLJZoAS9fc=
 20261228000036_channel_messages_link_local_idx.sql h1:vkXzMCskKeubUgvA9lYN7BRf4ewAFE4c1Y3vVA6O998=
+20261229000001_channel_post_forward_headers.sql h1:Wz79O2Uphu8u89YItRP2dNA01HIz7vP9deQlPJ3kQCQ=

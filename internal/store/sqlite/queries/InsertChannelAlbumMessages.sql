@@ -16,7 +16,17 @@ WITH args AS MATERIALIZED (
            sqlite_now_unix_micros() AS date
 )
 INSERT INTO channel_messages (
-    channel_id, local_id, from_id, message, date, random_id, file_id, reply_to_msg_id, grouped_id, post_author, entities,
+    channel_id,
+    local_id,
+    from_id,
+    message,
+    date,
+    random_id,
+    file_id,
+    reply_to_msg_id,
+    grouped_id,
+    post_author,
+    entities,
     quote_text, quote_entities, quote_offset
 )
 SELECT args.channel_id,

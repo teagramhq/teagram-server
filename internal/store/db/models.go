@@ -151,6 +151,11 @@ type ChannelMessage struct {
 	QuoteEntities     []byte
 	QuoteOffset       *int32
 	MediaKinds        *int32
+	FwdFromID         *int64
+	FwdDate           pgtype.Timestamptz
+	FwdChannelID      *int64
+	FwdChannelPost    *int32
+	FwdPostAuthor     *string
 }
 
 type ChannelMessageReaction struct {

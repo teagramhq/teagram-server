@@ -127,11 +127,12 @@ func (h *handlers) publicChannelReply(r *mtproto.Request, read store.PublicChann
 		return nil, errInternal
 	}
 	authors := map[int64]bool{}
-	if !broadcast {
-		for _, m := range read.Messages {
-			if !m.Deleted {
-				authors[m.FromID] = true
-			}
+	fwdUsers := make(map[int64]bool)
+	fwdChannels := make(map[int64]bool)
+	for _, m := range read.Messages {
+		addChannelForwardRefs(m, fwdUsers, fwdChannels)
+		if !broadcast && !m.Deleted {
+			authors[m.FromID] = true
 		}
 	}
 	// The posts returned are what admits their authors; a non-member shares no
@@ -141,11 +142,22 @@ func (h *handlers) publicChannelReply(r *mtproto.Request, read store.PublicChann
 		h.log.Error("public channel authors", "user_id", r.UserID, "channel_id", channelID, "err", err)
 		return nil, errInternal
 	}
+	// A forward header admits nobody: whom it names is loaded as a stranger.
+	users, err = h.appendForwardUsers(r.Ctx, users, fwdUsers, r.UserID)
+	if err != nil {
+		h.log.Error("public channel forward users", "user_id", r.UserID, "channel_id", channelID, "err", err)
+		return nil, errInternal
+	}
+	chats, err := h.appendForwardChannels(r.Ctx, h.publicChannelChats(read, r.UserID), fwdChannels, r.UserID)
+	if err != nil {
+		h.log.Error("public channel forward chats", "user_id", r.UserID, "channel_id", channelID, "err", err)
+		return nil, errInternal
+	}
 	return &tg.MessagesChannelMessages{
 		Pts:      read.Pts,
 		Count:    count,
 		Messages: messages,
-		Chats:    h.publicChannelChats(read, r.UserID),
+		Chats:    chats,
 		Users:    users,
 	}, nil
 }
@@ -207,6 +219,18 @@ func (h *handlers) publicChannelDifference(r *mtproto.Request, channelID int64, 
 		h.log.Error("public channel difference authors", "channel_id", channelID, "user_id", r.UserID, "err", err)
 		return nil, errInternal
 	}
-	b.chats = h.publicChannelChats(read, r.UserID)
+	fwdUsers := make(map[int64]bool)
+	fwdChannels := make(map[int64]bool)
+	addChannelEventForwardRefs(events, read.EventMessages, fwdUsers, fwdChannels)
+	b.users, err = h.appendForwardUsers(r.Ctx, b.users, fwdUsers, r.UserID)
+	if err != nil {
+		h.log.Error("public channel difference forward users", "channel_id", channelID, "user_id", r.UserID, "err", err)
+		return nil, errInternal
+	}
+	b.chats, err = h.appendForwardChannels(r.Ctx, h.publicChannelChats(read, r.UserID), fwdChannels, r.UserID)
+	if err != nil {
+		h.log.Error("public channel difference forward chats", "channel_id", channelID, "user_id", r.UserID, "err", err)
+		return nil, errInternal
+	}
 	return channelDifferenceResponse(b), nil
 }
