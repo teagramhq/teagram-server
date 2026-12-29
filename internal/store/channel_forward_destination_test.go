@@ -196,6 +196,17 @@ func TestForwardChannelMessagesStoresHeaderForEveryRead(t *testing.T) {
 		t.Fatalf("member read: %v", err)
 	}
 	assertHeader("member read", members[channelPost.LocalID])
+	hits, err := s.SearchGlobalMedia(ctx, admin.ID, store.MediaSearchFilterDocument, "forwarded", nil, 10)
+	if err != nil {
+		t.Fatalf("media search: %v", err)
+	}
+	var media []store.ChannelMessage
+	for _, hit := range hits {
+		if hit.Post != nil && hit.Post.ChannelID == destination.ID {
+			media = append(media, *hit.Post)
+		}
+	}
+	find("media search", media, nil)
 
 	// Make the channel forward the top post for the dialog reads.
 	if _, _, err = s.DeleteChannelMessages(ctx, destination.ID, admin.ID, []int64{mine[0].Message.LocalID}); err != nil {

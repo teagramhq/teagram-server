@@ -546,9 +546,7 @@ func (db *DB) beginTx(ctx context.Context, pool *sql.DB) (*Tx, error) {
 		},
 		conn: conn, ctx: ctx, release: db.releaseResource, recordError: db.recordResourceError,
 	}
-	if pool == db.writer {
-		result.transactionStartedAtMicros = time.Now().UTC().UnixMicro()
-	}
+	result.transactionStartedAtMicros = time.Now().UTC().UnixMicro()
 	result.contextMu.Lock()
 	result.stopContext = context.AfterFunc(ctx, result.rollbackFromContext)
 	result.contextMu.Unlock()
@@ -899,10 +897,10 @@ func (tx *Tx) WriteQueryRowContext(ctx context.Context, query string, args ...an
 	return queryRow(tx.QueryContext(ctx, query, args...))
 }
 
-// TransactionStartedAtUnixMicros returns the writer transaction's stable
-// start clock and whether this transaction has one.
+// TransactionStartedAtUnixMicros returns the transaction's stable start clock,
+// which stands in for PostgreSQL now(), and whether there is one.
 func (tx *Tx) TransactionStartedAtUnixMicros() (int64, bool) {
-	if tx == nil || tx.backend == nil || !tx.backend.IsWriteTransaction() {
+	if tx == nil || tx.backend == nil {
 		return 0, false
 	}
 	return tx.transactionStartedAtMicros, true
@@ -1351,6 +1349,7 @@ func registerSchemaFunctions(conn *sqlite3.Conn) error {
 		{"sqlite_message_has_url", 1, sqlite3.DETERMINISTIC | sqlite3.INNOCUOUS, sqliteMessageHasURL},
 		{"sqlite_unescape_like", 1, sqlite3.DETERMINISTIC | sqlite3.INNOCUOUS, sqliteUnescapeLike},
 		{"sqlite_blob_byte", 2, sqlite3.DETERMINISTIC | sqlite3.INNOCUOUS, sqliteBlobByte},
+		{"sqlite_base64", 1, sqlite3.DETERMINISTIC | sqlite3.INNOCUOUS, sqliteBase64},
 		{"sqlite_now_unix_micros", 0, sqlite3.INNOCUOUS, sqliteNowUnixMicros},
 	}
 	for _, function := range functions {
@@ -1712,6 +1711,26 @@ func sqliteBlobByte(ctx sqlite3.Context, args ...sqlite3.Value) {
 		return
 	}
 	ctx.ResultInt(int(value[index]))
+}
+
+// sqliteBase64 matches PostgreSQL encode(value, 'base64'), which adds a newline
+// after each full 57-byte input block. A shorter last block gets none, even when
+// its padding reaches 76 characters.
+func sqliteBase64(ctx sqlite3.Context, args ...sqlite3.Value) {
+	if args[0].Type() == sqlite3.NULL {
+		ctx.ResultNull()
+		return
+	}
+	const blockLength = 57
+	value := args[0].RawBlob()
+	var encoded strings.Builder
+	for len(value) >= blockLength {
+		encoded.WriteString(base64.StdEncoding.EncodeToString(value[:blockLength]))
+		encoded.WriteByte('\n')
+		value = value[blockLength:]
+	}
+	encoded.WriteString(base64.StdEncoding.EncodeToString(value))
+	ctx.ResultText(encoded.String())
 }
 
 func sqliteNowUnixMicros(ctx sqlite3.Context, _ ...sqlite3.Value) {

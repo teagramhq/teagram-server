@@ -356,6 +356,126 @@ func (q *Queries) CloudDraftsForOwner(ctx context.Context, ownerID int64) ([]Clo
 	return items, nil
 }
 
+const cloudDraftsForPeers = `-- name: CloudDraftsForPeers :many
+
+WITH statement AS MATERIALIZED (
+    SELECT sqlite_now_unix_micros() AS now
+), clock AS MATERIALIZED (
+    
+    SELECT now, COALESCE(?4, now) AS transaction_at
+    FROM statement
+), selected AS MATERIALIZED (
+    
+    
+    SELECT max(CASE WHEN field = 1 THEN value END) AS peer_type,
+           max(CASE WHEN field = 2 THEN value END) AS peer_id
+    FROM (
+        SELECT key AS position, 1 AS field, CAST(value AS INTEGER) AS value
+        FROM json_each(?2)
+        UNION ALL
+        SELECT key AS position, 2 AS field, CAST(value AS INTEGER) AS value
+        FROM json_each(?3)
+    )
+    GROUP BY position
+)
+SELECT draft.peer_type,
+       draft.peer_id,
+       draft.message,
+       draft.no_webpage,
+       CASE
+           WHEN draft.reply_to_msg_id IS NULL THEN 0
+           WHEN draft.peer_type = 3 AND EXISTS (
+               SELECT 1 FROM channel_messages AS target
+               WHERE target.channel_id = draft.peer_id
+                 AND target.local_id = draft.reply_to_msg_id
+                 AND target.deleted = false
+                 AND (target.expires_at IS NULL OR target.expires_at > (SELECT now FROM clock))
+                 AND target.action_type = 0
+           ) THEN draft.reply_to_msg_id
+           WHEN draft.peer_type <> 3 AND EXISTS (
+               SELECT 1 FROM messages AS target
+               WHERE target.owner_id = draft.owner_id
+                 AND target.local_id = draft.reply_to_msg_id
+                 AND target.peer_type = draft.peer_type
+                 AND target.peer_id = draft.peer_id
+                 AND target.deleted = false
+                 AND (target.expires_at IS NULL OR target.expires_at > (SELECT now FROM clock))
+                 AND target.action_type = 0
+           ) THEN draft.reply_to_msg_id
+           ELSE 0
+       END AS reply_to_msg_id,
+       draft.updated_at
+FROM selected
+CROSS JOIN cloud_drafts AS draft
+  ON draft.owner_id = ?1
+ AND draft.peer_type = selected.peer_type
+ AND draft.peer_id = selected.peer_id
+WHERE (draft.peer_type = 1 AND EXISTS (
+          SELECT 1 FROM dialogs AS dialog
+          WHERE dialog.owner_id = draft.owner_id
+            AND dialog.peer_type = draft.peer_type
+            AND dialog.peer_id = draft.peer_id
+      ))
+   OR (draft.peer_type = 2 AND EXISTS (
+          SELECT 1 FROM chat_participants AS participant
+          WHERE participant.chat_id = draft.peer_id AND participant.user_id = draft.owner_id
+      ))
+   OR (draft.peer_type = 3 AND EXISTS (
+          SELECT 1 FROM channel_participants AS participant
+          WHERE participant.channel_id = draft.peer_id
+            AND participant.user_id = draft.owner_id
+            AND (participant.banned_until IS NULL OR participant.banned_until <= (SELECT transaction_at FROM clock))
+      ))
+ORDER BY draft.peer_type, draft.peer_id;
+`
+
+type CloudDraftsForPeersParams struct {
+	OwnerID                     int64
+	PeerTypes                   []int16
+	PeerIds                     []int64
+	TestTransactionAtUnixMicros *int64
+}
+
+type CloudDraftsForPeersRow struct {
+	PeerType     int16
+	PeerID       int64
+	Message      string
+	NoWebpage    bool
+	ReplyToMsgID int64
+	UpdatedAt    pgtype.Timestamptz
+}
+
+// CloudDraftsForPeers hydrates only the selected current dialogs, and rechecks
+// current group/channel membership in the same query that reads the private
+// text. A removed member's retained dialogs row cannot expose its draft.
+func (q *Queries) CloudDraftsForPeers(ctx context.Context, arg CloudDraftsForPeersParams) ([]CloudDraftsForPeersRow, error) {
+	arg.TestTransactionAtUnixMicros = sqliteTransactionClock(q.db, arg.TestTransactionAtUnixMicros)
+	rows, err := q.db.QueryContext(ctx, cloudDraftsForPeers, arg.OwnerID, arg.PeerTypes, arg.PeerIds, arg.TestTransactionAtUnixMicros)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []CloudDraftsForPeersRow
+	for rows.Next() {
+		var i CloudDraftsForPeersRow
+		if err := rows.Scan(
+			&i.PeerType,
+			&i.PeerID,
+			&i.Message,
+			&i.NoWebpage,
+			&i.ReplyToMsgID,
+			&i.UpdatedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const deleteCloudDraft = `-- name: DeleteCloudDraft :execrows
 DELETE FROM cloud_drafts
 WHERE owner_id = ?1 AND peer_type = ?2 AND peer_id = ?3;

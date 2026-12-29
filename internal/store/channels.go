@@ -54,6 +54,10 @@ import (
 // lock — the usernames table PRIMARY KEY is what serialises cross-channel claims.
 // The advisory lock is released at transaction end, so it cannot cycle with the
 // per-owner advisory locks in fanout.go (which are keyed on userID).
+//
+// A post locks its channel's channel_post_date_skews row, through an insert
+// trigger, after channel_state and holds both to commit. Any other writer of that
+// row must take channel_state first, or it can deadlock against a post.
 
 // defaultMaxChannelParticipants and defaultMaxChannelsPerUser are the bounds
 // recorded in the M7 migration. They seed the per-Store fields of the same name
