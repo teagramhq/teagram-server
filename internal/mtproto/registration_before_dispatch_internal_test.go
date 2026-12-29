@@ -34,6 +34,7 @@ type delayedRegistrationKeyStore struct {
 	touches          atomic.Int32
 	registrationRead chan struct{}
 	releaseRead      chan struct{}
+	registrationErr  error // returned by the registration-time read
 }
 
 func (s *delayedRegistrationKeyStore) Save(context.Context, crypto.AuthKey) error { return nil }
@@ -42,6 +43,9 @@ func (s *delayedRegistrationKeyStore) Get(_ context.Context, _ [8]byte, _ time.D
 	if s.lookups.Add(1) == 2 {
 		close(s.registrationRead)
 		<-s.releaseRead
+		if s.registrationErr != nil {
+			return crypto.AuthKey{}, 0, false, PendingLogin{}, false, s.registrationErr
+		}
 	}
 	return s.key, 7, false, PendingLogin{}, true, nil
 }
@@ -327,6 +331,54 @@ func TestSignedInSocketRegistersBeforeRequestDispatch(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestFailedRegistrationKeyReadIsRefusedBeforeRequestDispatch(t *testing.T) {
+	t.Parallel()
+	onBothDispatchPaths(t, func(t *testing.T, request bin.Encoder, wrap func(Handler) Handler) {
+		t.Helper()
+		key := authorizationRebindTestKey()
+		readErr := errors.New("key store unavailable")
+		store := &delayedRegistrationKeyStore{
+			key: key, registrationRead: make(chan struct{}), releaseRead: make(chan struct{}),
+			registrationErr: readErr,
+		}
+		close(store.releaseRead)
+		var handled atomic.Int32
+		server := New(exchange.PrivateKey{}, 2, store, wrap(UnpackInvoke(HandlerFunc(func(c *Conn, req *Request) error {
+			handled.Add(1)
+			return c.SendResult(req, &tg.BoolTrue{})
+		}))), nil)
+		recorder := &statusRecorder{}
+		server.OnStatusChange(recorder.record)
+		conn := newRegistrationTestFrameConn(authorizationFrame(t, key, 42, 1<<32, request))
+
+		err := server.serveConn(context.Background(), conn, netip.MustParseAddr("203.0.113.7"), nil)
+		if !errors.Is(err, errAuthKeyLookupFailure) || !errors.Is(err, readErr) {
+			t.Fatalf("serveConn = %v, want the failed key read", err)
+		}
+		if got := store.lookups.Load(); got != 2 {
+			t.Errorf("key reads = %d, want the frame lookup and the failed registration read", got)
+		}
+		if got := handled.Load(); got != 0 {
+			t.Errorf("handler calls = %d, want none", got)
+		}
+		if got := conn.sentCount(); got != 0 {
+			t.Errorf("writes for refused frame = %d, want none", got)
+		}
+		if !conn.closed.Load() {
+			t.Error("socket stayed open after the failed key read")
+		}
+		if got := server.Registry().TotalConns(); got != 0 {
+			t.Errorf("registered sockets = %d, want none", got)
+		}
+		if got := registrationWatchCount(server); got != 0 {
+			t.Errorf("registration watches = %d, want none", got)
+		}
+		if got := recorder.snapshot(); len(got) != 0 {
+			t.Errorf("presence changes = %v, want none", got)
+		}
+	})
 }
 
 func TestPushDuringContainerRPCBeforeLayerDeclaration(t *testing.T) {

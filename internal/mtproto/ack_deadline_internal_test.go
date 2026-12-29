@@ -515,8 +515,8 @@ func checkReceiptLookupLog(t *testing.T, sink *serverErrorLogSink, want bool) {
 	for _, record := range sink.snapshot() {
 		if strings.Contains(record.message, "auth key lookup failed") {
 			found = true
-			if record.level != slog.LevelWarn || record.attrs["error"] != "internal" {
-				t.Errorf("auth key lookup failure log = %s %v, want a warning without the store's error text", record.level, record.attrs)
+			if record.level != slog.LevelWarn || record.attrs["error"] != "internal" || record.attrs["cause"] != "*errors.errorString" {
+				t.Errorf("auth key lookup failure log = %s %v, want a warning with the error's type and without its text", record.level, record.attrs)
 			}
 		}
 	}

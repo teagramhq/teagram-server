@@ -1166,6 +1166,20 @@ func safeAuthKeyLookupErrorText(err error) string {
 	return safePostgreSQLConnectErrorText(err)
 }
 
+// authKeyLookupLogAttrs names the cause of a failed key lookup without logging
+// the store's error text.
+func authKeyLookupLogAttrs(err error) []any {
+	cause := safeAuthKeyLookupErrorText(err)
+	if cause == "" {
+		root := err
+		for next := errors.Unwrap(root); next != nil; next = errors.Unwrap(root) {
+			root = next
+		}
+		cause = fmt.Sprintf("%T", root)
+	}
+	return []any{"error", safeRPCErrorName(err), "cause", cause}
+}
+
 func safePostgreSQLStateCategory(code string) string {
 	switch code {
 	case "08001", "08006":

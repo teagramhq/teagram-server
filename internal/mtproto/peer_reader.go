@@ -132,7 +132,7 @@ func (r *peerFrameReader) run() {
 						_, found, err := resolveAuthKey(lookupCtx, r.server.keys, ackAdmission.binding.key.ID, r.server.pendingLoginLifetime)
 						if err != nil {
 							if lookupCtx.Err() == nil {
-								r.conn.log.Warn("binding prefetch auth key lookup failed", "error", safeRPCErrorName(err))
+								r.conn.log.Warn("binding prefetch auth key lookup failed", authKeyLookupLogAttrs(err)...)
 							}
 						} else if !found {
 							ackAdmission.missingBinding = true

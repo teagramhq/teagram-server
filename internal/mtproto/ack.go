@@ -326,7 +326,7 @@ func (c *Conn) flushAcks() {
 	}
 	stop()
 	if lookupErr != nil && ctx.Err() == nil {
-		c.log.Warn("read-ahead ACK auth key lookup failed", "error", safeRPCErrorName(lookupErr))
+		c.log.Warn("read-ahead ACK auth key lookup failed", authKeyLookupLogAttrs(lookupErr)...)
 	}
 	suppressed := func(reason string) {
 		c.log.Debug("suppressed read-ahead ACK", "reason", reason,

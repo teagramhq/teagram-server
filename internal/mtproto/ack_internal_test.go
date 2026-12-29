@@ -17,6 +17,8 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgconn"
+
 	"github.com/gotd/td/bin"
 	tdcrypto "github.com/gotd/td/crypto"
 	"github.com/gotd/td/exchange"
@@ -1317,6 +1319,80 @@ func TestMissingBindingFrameDoesNotBlockLaterReadAheadAck(t *testing.T) {
 	requireQueuedFrameLog(t, sink, diagnostics, "missing at prefetch")
 	requireLogAttrs(t, sink, "missing at prefetch", map[string]any{
 		"msg_id": bindingID, "user_id": int64(0), "auth_key_id": hex.EncodeToString(key.ID[:]),
+	})
+}
+
+// failedPrefetchStore fails the second lookup, which is the reader's prefetch of
+// the bind frame behind a running request.
+type failedPrefetchStore struct {
+	readAheadHoldReleaseStore
+}
+
+func (s *failedPrefetchStore) Resolve(_ context.Context, _ [8]byte, _ time.Duration) (AuthKeyResolution, bool, error) {
+	if s.lookups.Add(1) == 2 {
+		return AuthKeyResolution{}, false, &pgconn.PgError{Code: "08006", Message: "private store detail"}
+	}
+	return NewTemporaryAuthKeyResolution(s.key, s.key.IntID(), 0, false, PendingLogin{}, time.Now().Add(time.Hour)), true, nil
+}
+
+func TestFailedBindingPrefetchKeepsReadAheadFramesUnacknowledged(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		key := ackTestKey()
+		store := &failedPrefetchStore{readAheadHoldReleaseStore{key: key}}
+		firstID, bindingID, laterID := int64(1<<32), int64(2<<32), int64(3<<32)
+		frames := newHeldEOFRegistrationFrameConn(
+			ackTestFrame(t, key, firstID, &tg.HelpGetConfigRequest{}),
+			ackTestFrame(t, key, bindingID, &tg.AuthBindTempAuthKeyRequest{}),
+			ackTestFrame(t, key, laterID, &tg.HelpGetConfigRequest{}),
+		)
+		releaseFirst := make(chan struct{})
+		var releaseOnce sync.Once
+		release := func() { releaseOnce.Do(func() { close(releaseFirst) }) }
+		t.Cleanup(func() {
+			release()
+			frames.releaseEOF()
+		})
+		var handled []int64
+		sink := &serverErrorLogSink{}
+		server := New(exchange.PrivateKey{}, 2, store, HandlerFunc(func(c *Conn, req *Request) error {
+			handled = append(handled, req.MsgID)
+			if req.MsgID == firstID {
+				<-releaseFirst
+			}
+			return c.SendResult(req, &tg.BoolTrue{})
+		}), slog.New(sink))
+		served := make(chan error, 1)
+		go func() {
+			served <- server.serveConnWithContexts(t.Context(), t.Context(), frames, netip.Addr{}, nil, nil)
+		}()
+
+		time.Sleep(2 * ackDelay)
+		synctest.Wait()
+		if got := store.lookups.Load(); got != 2 {
+			t.Fatalf("key reads = %d, want the first frame's and the failed prefetch", got)
+		}
+		if !hasAckMessageID(t, frames.registrationTestFrameConn, key, firstID) {
+			t.Error("running request was not acknowledged")
+		}
+		for _, id := range []int64{bindingID, laterID} {
+			if hasAckMessageID(t, frames.registrationTestFrameConn, key, id) {
+				t.Errorf("frame %d was acknowledged after the failed prefetch", id)
+			}
+		}
+		requireLogAttrs(t, sink, "binding prefetch auth key lookup failed", map[string]any{
+			"error": "internal", "cause": "PostgreSQL connection failure (SQLSTATE 08006)",
+		})
+
+		release()
+		synctest.Wait()
+		frames.releaseEOF()
+		if err := <-served; !isClientCloseError(err) {
+			t.Fatalf("serveConnWithContexts = %v, want clean EOF", err)
+		}
+		if want := []int64{firstID, bindingID, laterID}; !slices.Equal(handled, want) {
+			t.Errorf("handled %v, want %v", handled, want)
+		}
 	})
 }
 
