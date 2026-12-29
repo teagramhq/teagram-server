@@ -45,9 +45,9 @@ func TestPollDescriptionEntitiesCanonicalizeMentionNames(t *testing.T) {
 	}
 }
 
-func TestMessageEntitiesRejectOutOfTextRangesAtLayer233(t *testing.T) {
-	if tg.Layer != 233 {
-		t.Fatalf("gotd schema layer = %d, want layer 233", tg.Layer)
+func TestMessageEntitiesRejectOutOfTextRangesAtLayer234(t *testing.T) {
+	if tg.Layer != 234 {
+		t.Fatalf("gotd schema layer = %d, want layer 234", tg.Layer)
 	}
 	h := testHandlers(nil)
 	for _, test := range []struct {

@@ -3,6 +3,8 @@ package mtproto
 import (
 	"testing"
 	"time"
+
+	"github.com/teagramhq/teagram-server/internal/layercompat"
 )
 
 func TestRPCReplayTombstonesAreBoundedAndReleased(t *testing.T) {
@@ -16,7 +18,7 @@ func TestRPCReplayTombstonesAreBoundedAndReleased(t *testing.T) {
 	requestCount := rpcReplayMaxEntries + rpcReplayAdmissionTombstones
 	for i := range requestCount {
 		msgID := int64(i+1) * 4
-		if verdict, _ := cache.begin(authKey, session, msgID, false); verdict != rpcReplayExecute {
+		if verdict, _ := cache.begin(authKey, session, msgID, layercompat.TierCurrent); verdict != rpcReplayExecute {
 			t.Fatalf("begin(%d) = %v, want execute", msgID, verdict)
 		}
 	}
@@ -27,14 +29,14 @@ func TestRPCReplayTombstonesAreBoundedAndReleased(t *testing.T) {
 		t.Fatalf("recently evicted index size = %d, want admission limit %d", got, rpcReplayAdmissionTombstones)
 	}
 
-	if verdict, _ := cache.begin(authKey, session, 4, false); verdict != rpcReplayDrop {
+	if verdict, _ := cache.begin(authKey, session, 4, layercompat.TierCurrent); verdict != rpcReplayDrop {
 		t.Fatalf("begin(evicted ID) = %v, want silent drop", verdict)
 	}
-	if verdict, _ := cache.begin(authKey, session, 0, false); verdict != rpcReplayTooLow {
+	if verdict, _ := cache.begin(authKey, session, 0, layercompat.TierCurrent); verdict != rpcReplayTooLow {
 		t.Fatalf("begin(unseen low-water ID) = %v, want too-low", verdict)
 	}
 	newID := int64(requestCount+1) * 4
-	if verdict, _ := cache.begin(authKey, session, newID, false); verdict != rpcReplayRateLimited {
+	if verdict, _ := cache.begin(authKey, session, newID, layercompat.TierCurrent); verdict != rpcReplayRateLimited {
 		t.Fatalf("begin(new ID at cap) = %v, want rate limited", verdict)
 	}
 
@@ -43,7 +45,7 @@ func TestRPCReplayTombstonesAreBoundedAndReleased(t *testing.T) {
 	pending := append([]int64(nil), cache.order...)
 	wire := make([]byte, rpcReplayMaxEntryBytes)
 	for _, msgID := range pending {
-		cache.record(authKey, session, msgID, wire, nil, false)
+		cache.record(authKey, session, msgID, wire, nil, layercompat.TierCurrent)
 	}
 	if got := len(cache.recentlyEvictedIDs) - cache.recentlyEvictedHead; got > rpcReplayMaxEvictedIDs {
 		t.Fatalf("recently evicted IDs after pending results = %d, exceed hard cap %d", got, rpcReplayMaxEvictedIDs)
@@ -126,10 +128,10 @@ func TestRPCReplayTombstoneIndexTracksPruneAndCompacts(t *testing.T) {
 			t.Errorf("live msg_id %d is missing from tombstone index", id)
 		}
 	}
-	if verdict, _ := cache.begin(1, 2, 24, false); verdict != rpcReplayDrop {
+	if verdict, _ := cache.begin(1, 2, 24, layercompat.TierCurrent); verdict != rpcReplayDrop {
 		t.Fatalf("begin(live evicted ID) = %v, want silent drop", verdict)
 	}
-	if verdict, _ := cache.begin(1, 2, 4, false); verdict != rpcReplayTooLow {
+	if verdict, _ := cache.begin(1, 2, 4, layercompat.TierCurrent); verdict != rpcReplayTooLow {
 		t.Fatalf("begin(expired evicted ID) = %v, want too-low", verdict)
 	}
 

@@ -1,0 +1,7 @@
+# source: github.com/telegramdesktop/tdesktop v7.4.6 (4f0d56441f3ff57e8597b5c89b369a11f84007d3), layer 234
+# Telegram/SourceFiles/intro/intro_code.cpp:401-410 (phone login, not email)
+body: { auth.signIn flags: 1
+  phone_number: REDACTED,
+  phone_code_hash: REDACTED,
+  phone_code: REDACTED,
+}

@@ -854,9 +854,9 @@ func TestSendMediaUploadedPhotoRejectsInvalidJPEGWithoutChecksum(t *testing.T) {
 	rpcError(t, err, "MEDIA_INVALID")
 }
 
-func TestSendMediaWidgetIsRejectedAtLayer233(t *testing.T) {
-	if tg.Layer != 233 {
-		t.Fatalf("gotd schema layer = %d, want layer 233", tg.Layer)
+func TestSendMediaWidgetIsRejectedAtLayer234(t *testing.T) {
+	if tg.Layer != 234 {
+		t.Fatalf("gotd schema layer = %d, want layer 234", tg.Layer)
 	}
 	ctx := context.Background()
 	s := openStore(t)
@@ -875,12 +875,32 @@ func TestSendMediaWidgetIsRejectedAtLayer233(t *testing.T) {
 		RandomID: 45,
 	})
 	rpcError(t, err, "MEDIA_INVALID")
+	for _, layer := range []int{233, 234} {
+		rejected := rpcErrorAtLayer(t, s, sender.ID, layer, &tg.MessagesSendMediaRequest{
+			Peer:     api.InputPeerUser(sender.ID, recipient.ID),
+			Media:    &tg.InputMediaWidget{HTML: "<div>not enabled</div>"},
+			Message:  "widget must not be relayed",
+			RandomID: int64(layer),
+		})
+		if rejected.ErrorCode != 400 || rejected.ErrorMessage != "MEDIA_INVALID" {
+			t.Fatalf("layer %d widget returned %d %s, want 400 MEDIA_INVALID", layer, rejected.ErrorCode, rejected.ErrorMessage)
+		}
+		outOfText := rpcErrorAtLayer(t, s, sender.ID, layer, &tg.MessagesSendMessageRequest{
+			Peer:     api.InputPeerUser(sender.ID, recipient.ID),
+			Message:  "abc",
+			Entities: []tg.MessageEntityClass{&tg.MessageEntityBold{Offset: 4, Length: 1}},
+			RandomID: int64(1000 + layer),
+		})
+		if outOfText.ErrorCode != 400 || outOfText.ErrorMessage != "ENTITY_BOUNDS_INVALID" {
+			t.Fatalf("layer %d out-of-text entity returned %d %s, want 400 ENTITY_BOUNDS_INVALID", layer, outOfText.ErrorCode, outOfText.ErrorMessage)
+		}
+	}
 	messages, err := s.History(ctx, sender.ID, store.PeerTypeUser, recipient.ID, 0, 10)
 	if err != nil {
 		t.Fatalf("history after rejected widget: %v", err)
 	}
 	if len(messages) != 0 {
-		t.Fatalf("rejected widget stored %d messages", len(messages))
+		t.Fatalf("rejected sends stored %d messages", len(messages))
 	}
 }
 
