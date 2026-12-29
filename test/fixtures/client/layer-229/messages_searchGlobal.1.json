@@ -1,0 +1,27 @@
+{
+  "layer": 229,
+  "client": "Teagram Desktop 7.2.9",
+  "source": "source-derived/messages_searchGlobal.1.txt",
+  "method": "messages.searchGlobal",
+  "request": {
+    "type": "messages.searchGlobal",
+    "flags": 1,
+    "fields": {
+      "folder_id": 0,
+      "q": "",
+      "filter": {
+        "type": "inputMessagesFilterDocument",
+        "fields": {}
+      },
+      "min_date": 0,
+      "max_date": 0,
+      "offset_rate": 0,
+      "offset_peer": {
+        "type": "inputPeerEmpty",
+        "fields": {}
+      },
+      "offset_id": 0,
+      "limit": 0
+    }
+  }
+}

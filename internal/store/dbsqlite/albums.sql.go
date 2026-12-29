@@ -894,6 +894,7 @@ func (q *Queries) MessagesByRandomIDs(ctx context.Context, arg MessagesByRandomI
 			&i.QuoteText,
 			&i.QuoteEntities,
 			&i.QuoteOffset,
+			&i.MediaKinds,
 		); err != nil {
 			return nil, err
 		}

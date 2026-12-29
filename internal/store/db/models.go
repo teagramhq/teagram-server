@@ -150,6 +150,7 @@ type ChannelMessage struct {
 	QuoteText         *string
 	QuoteEntities     []byte
 	QuoteOffset       *int32
+	MediaKinds        *int32
 }
 
 type ChannelMessageReaction struct {
@@ -182,6 +183,12 @@ type ChannelPollMessage struct {
 	LocalID                int64
 	PollID                 int64
 	CustomEmojiDocumentIds []string
+}
+
+type ChannelPostDateSkew struct {
+	ChannelID int64
+	High      pgtype.Timestamptz
+	Skew      int64
 }
 
 type ChannelPostMarker struct {
@@ -608,6 +615,7 @@ type Message struct {
 	QuoteText         *string
 	QuoteEntities     []byte
 	QuoteOffset       *int32
+	MediaKinds        *int32
 }
 
 type MessageDeleteCapacityRefusal struct {
