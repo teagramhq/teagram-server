@@ -633,6 +633,39 @@ func TestRecoverRecordsARestoreWhenTheHeartbeatIsGone(t *testing.T) {
 	}
 }
 
+// A dump taken while the server is stopped holds the same heartbeat as the
+// journal directory, so only the length of the stop can tell that restoring it
+// may have gone back more than an hour.
+func TestRecoverRecordsARestoreOfADumpTakenWhileStopped(t *testing.T) {
+	t.Parallel()
+	for name, tc := range map[string]struct {
+		stopped  time.Duration
+		recorded bool
+	}{
+		"stopped under an hour": {stopped: 50 * time.Minute},
+		"stopped over an hour":  {stopped: 70 * time.Minute, recorded: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			dsn, dir := newDeployment(t)
+			start(t, dsn, dir).stop()
+			snapshot := cloneDatabase(t, dsn)
+			ageHeartbeat(t, dir, tc.stopped)
+
+			s := start(t, snapshot, dir)
+			at := s.lastRestore()
+			if !at.IsZero() != tc.recorded {
+				t.Fatalf("last restore = %v, want recorded %v", at, tc.recorded)
+			}
+			s.stop()
+			// The start renewed the heartbeat: the next one records nothing new.
+			if again := start(t, snapshot, dir).lastRestore(); !again.Equal(at) {
+				t.Fatalf("last restore moved from %v to %v on an immediate restart", at, again)
+			}
+		})
+	}
+}
+
 // journaled leaves one erasure both journaled and in the database.
 func journaled(t *testing.T) (dsn, dir string, record store.AccountErasure) {
 	t.Helper()
@@ -715,7 +748,7 @@ func TestReseedAppendsMissingRecordsAndDiscardsNone(t *testing.T) {
 	// The journal lost the database's record and holds one of its own.
 	other := store.AccountErasure{Seq: record.Seq + 5, UserID: 4242, DeletedAt: erasedAt}
 	writeFile(t, journalPath(dir), recordLine(t, other))
-	ageHeartbeat(t, dir)
+	ageHeartbeat(t, dir, time.Hour)
 
 	st := openStore(t, dsn)
 	defer closeStore(t, st)
@@ -753,7 +786,7 @@ func TestReseedRecreatesAMissingJournal(t *testing.T) {
 	if err := os.Remove(journalPath(dir)); err != nil {
 		t.Fatal(err)
 	}
-	ageHeartbeat(t, dir)
+	ageHeartbeat(t, dir, time.Hour)
 	st := openStore(t, dsn)
 	journal, err := erasure.OpenJournal(dir)
 	if err != nil {
@@ -771,10 +804,10 @@ func TestReseedRecreatesAMissingJournal(t *testing.T) {
 }
 
 // ageHeartbeat makes the journal directory look as it does once the server has
-// been stopped for a while.
-func ageHeartbeat(t *testing.T, dir string) {
+// been stopped for that long.
+func ageHeartbeat(t *testing.T, dir string, stopped time.Duration) {
 	t.Helper()
-	past := time.Now().Add(-time.Hour)
+	past := time.Now().Add(-stopped)
 	if err := os.Chtimes(filepath.Join(dir, "beat"), past, past); err != nil {
 		t.Fatal(err)
 	}
@@ -790,7 +823,7 @@ func TestReseedRefusesWhileTheServerMayBeRunning(t *testing.T) {
 	if err := s.service.EraseAccount(t.Context(), c.ID, erasedAt); err == nil {
 		t.Fatal("erase with an unwritable journal succeeded")
 	}
-	ageHeartbeat(t, dir)
+	ageHeartbeat(t, dir, time.Hour)
 	deadline := time.Now().Add(10 * time.Second)
 	for {
 		info, err := os.Stat(filepath.Join(dir, "beat"))
@@ -821,7 +854,7 @@ func TestReseedRefusesWhileTheServerMayBeRunning(t *testing.T) {
 	if got := loadRecords(t, journal); len(got) != 0 {
 		t.Fatalf("a refused reseed wrote %+v", got)
 	}
-	ageHeartbeat(t, dir)
+	ageHeartbeat(t, dir, time.Hour)
 	if added, err := erasure.Reseed(t.Context(), st, journal); err != nil || added != 2 {
 		t.Fatalf("reseed once stopped = %d, %v", added, err)
 	}

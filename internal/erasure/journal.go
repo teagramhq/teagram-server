@@ -302,8 +302,8 @@ func (j *Journal) readBeat() (int64, error) {
 	return beat, nil
 }
 
-// beatAge returns how long ago the heartbeat was written, and false when there
-// is none.
+// beatAge returns how long ago the heartbeat was written, by the file's
+// modification time, and false when there is none.
 func (j *Journal) beatAge() (time.Duration, bool, error) {
 	info, err := os.Stat(filepath.Join(j.dir, beatFile))
 	if errors.Is(err, fs.ErrNotExist) {

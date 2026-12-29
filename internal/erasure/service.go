@@ -21,6 +21,10 @@ const DefaultBeatInterval = time.Minute
 // server rewrites it every DefaultBeatInterval.
 const reseedQuiet = 2 * DefaultBeatInterval
 
+// restoreHorizon is how far back a restore has to reach to be one that startup
+// must not miss.
+const restoreHorizon = time.Hour
+
 // ReseedWarning is what an operator has to know before reseeding.
 const ReseedWarning = "reseed builds the journal from the database's rows only: " +
 	"an erasure that only the lost journal held is never replayed, and that account stays un-erased"
@@ -90,14 +94,19 @@ func NewService(st *store.Store, journal *Journal, log *slog.Logger, opts ...Opt
 
 // Recover reconciles the database with the journal. It must succeed before any
 // listener opens. It flushes pending records, replays the ones a restore removed
-// from the database, and records when a restore was detected. An error means the
-// two cannot be reconciled and the server must not start.
+// from the database, and records when a restore was detected or could not be
+// ruled out. An error means the two cannot be reconciled and the server must not
+// start.
 func (s *Service) Recover(ctx context.Context) error {
 	// Read the heartbeat file before the database and the database before the
 	// journal: each is written in the opposite order.
 	fileBeat, err := s.journal.readBeat()
 	beatUnreadable := errors.Is(err, errBeatCorrupt)
 	if err != nil && !beatUnreadable {
+		return err
+	}
+	beatAge, beating, err := s.journal.beatAge()
+	if err != nil {
 		return err
 	}
 	dbBeat, _, err := s.st.AccountErasureState(ctx)
@@ -154,12 +163,17 @@ func (s *Service) Recover(ctx context.Context) error {
 	// A database that has a heartbeat has been through here before, so a
 	// directory without one has lost the means to rule a restore out.
 	beatLost := beatUnreadable || (fileBeat == 0 && dbBeat > 0)
+	// A dump taken while no server was running holds the same heartbeat as the
+	// directory. Once the last one is older than the horizon, restoring such a
+	// dump could have gone back that far, so a long stop counts as a restore.
+	longStop := beating && beatAge > restoreHorizon
 
 	// Recorded before the replay: once replayed, a restore that left the
 	// heartbeat level would no longer show.
-	if len(missing) > 0 || beatLost || fileBeat > dbBeat {
+	if len(missing) > 0 || beatLost || longStop || fileBeat > dbBeat {
 		s.log.Warn("database restore detected or not ruled out", "erasures_to_replay", len(missing),
-			"database_heartbeat", dbBeat, "journal_heartbeat", fileBeat, "journal_heartbeat_lost", beatLost)
+			"database_heartbeat", dbBeat, "journal_heartbeat", fileBeat, "journal_heartbeat_lost", beatLost,
+			"journal_heartbeat_age", beatAge.Truncate(time.Second))
 		if err := s.st.RecordAccountErasureRestore(ctx); err != nil {
 			return err
 		}
