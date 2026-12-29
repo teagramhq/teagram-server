@@ -5,6 +5,7 @@ import (
 	"reflect"
 	"testing"
 
+	"github.com/gotd/td/bin"
 	"github.com/gotd/td/tg"
 
 	"github.com/teagramhq/teagram-server/internal/api"
@@ -242,6 +243,110 @@ func TestChannelTopAndSearchPostsCarryTheirReactions(t *testing.T) {
 		}
 		if _, chosen := reactions.Results[0].GetChosenOrder(); !chosen {
 			t.Errorf("%s other channel reaction is not marked as the viewer's", name)
+		}
+	}
+}
+
+// postsInReply returns the posts the new-post updates of a send reply carry.
+func postsInReply(t *testing.T, enc bin.Encoder) []*tg.Message {
+	t.Helper()
+	updates, ok := enc.(*tg.Updates)
+	if !ok {
+		t.Fatalf("send reply = %T, want *tg.Updates", enc)
+	}
+	var posts []*tg.Message
+	for _, update := range updates.Updates {
+		if u, ok := update.(*tg.UpdateNewChannelMessage); ok {
+			if message, ok := u.Message.(*tg.Message); ok {
+				posts = append(posts, message)
+			}
+		}
+	}
+	return posts
+}
+
+// A send whose reply was lost is sent again, by when others may have reacted:
+// the reply replaces the post in the sender's app, so it carries the reactions.
+func TestRetriedChannelSendRepliesCarryReactions(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	f := newChannelEditFixture(t, true, "retry_reactions")
+	blobs := newBlobs(t)
+	peer := api.InputPeerChannel(f.creator.ID, f.channel.ID)
+	sendMedia := func(media tg.InputMediaClass, randomID int64) func() (bin.Encoder, error) {
+		req := &tg.MessagesSendMediaRequest{Peer: peer, Media: media, RandomID: randomID}
+		return func() (bin.Encoder, error) {
+			return api.SendMediaForTest(f.s, f.creator.ID, blobs, api.TestMaxUserStorageBytes, req)
+		}
+	}
+	albumItem := func(fileID int64) tg.InputSingleMedia {
+		t.Helper()
+		body := jpegPhotoPayload(t, 32, 32)
+		saveParts(t, f.s, f.creator.ID, fileID, body)
+		uploaded, err := api.UploadMediaForTest(f.s, f.creator.ID, blobs, &tg.MessagesUploadMediaRequest{
+			Peer: peer, Media: uploadedPhoto(fileID, 1, "album.jpg", jpegPhotoMD5(body)),
+		})
+		if err != nil {
+			t.Fatalf("upload album photo: %v", err)
+		}
+		media, ok := uploaded.(*tg.MessageMediaPhoto)
+		if !ok {
+			t.Fatalf("upload reply = %T", uploaded)
+		}
+		photo, ok := media.Photo.(*tg.Photo)
+		if !ok {
+			t.Fatalf("uploaded photo = %T", media.Photo)
+		}
+		return tg.InputSingleMedia{
+			RandomID: fileID, Media: &tg.InputMediaPhoto{ID: &tg.InputPhoto{ID: photo.ID, AccessHash: photo.AccessHash}},
+		}
+	}
+	photoBody := jpegPhotoPayload(t, 32, 32)
+	saveParts(t, f.s, f.creator.ID, 5649101, photoBody)
+	album := &tg.MessagesSendMultiMediaRequest{
+		Peer: peer, MultiMedia: []tg.InputSingleMedia{albumItem(5649102), albumItem(5649103)},
+	}
+	text := &tg.MessagesSendMessageRequest{Peer: peer, Message: "retried", RandomID: 5649104}
+
+	for _, tc := range []struct {
+		name  string
+		posts int
+		send  func() (bin.Encoder, error)
+	}{
+		{"text", 1, func() (bin.Encoder, error) { return api.SendMessageForTest(f.s, f.creator.ID, text) }},
+		{"photo", 1, sendMedia(uploadedPhoto(5649101, 1, "photo.jpg", jpegPhotoMD5(photoBody)), 5649105)},
+		{"album", 2, func() (bin.Encoder, error) {
+			return api.SendMultiMediaForTestWithDemoGeneralChat(f.s, f.creator.ID, album)
+		}},
+		{"poll", 1, sendMedia(fixedPollMedia("Retry?", "A", "B"), 5649106)},
+	} {
+		enc, err := tc.send()
+		if err != nil {
+			t.Fatalf("%s send: %v", tc.name, err)
+		}
+		sent := postsInReply(t, enc)
+		if len(sent) != tc.posts {
+			t.Fatalf("%s reply has %d posts, want %d", tc.name, len(sent), tc.posts)
+		}
+		for _, post := range sent {
+			if _, err = f.s.SetChannelMessageReaction(ctx, f.channel.ID, f.member.ID, int64(post.ID), "👍"); err != nil {
+				t.Fatalf("%s react: %v", tc.name, err)
+			}
+		}
+		enc, err = tc.send()
+		if err != nil {
+			t.Fatalf("%s retry: %v", tc.name, err)
+		}
+		retried := postsInReply(t, enc)
+		if len(retried) != tc.posts {
+			t.Fatalf("%s retry has %d posts, want %d", tc.name, len(retried), tc.posts)
+		}
+		for i, post := range retried {
+			reactions, ok := post.GetReactions()
+			if post.ID != sent[i].ID || !ok || len(reactions.Results) != 1 || !reactions.CanSeeList {
+				t.Errorf("%s retry post %d reactions = %v (%+v), want the one reaction of post %d",
+					tc.name, post.ID, ok, reactions, sent[i].ID)
+			}
 		}
 	}
 }

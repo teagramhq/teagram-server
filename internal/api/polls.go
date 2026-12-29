@@ -59,7 +59,7 @@ func (h *handlers) handleSendPollAfterReplyOnConn(
 			h.log.Error("resolve channel poll retry", "user_id", r.UserID, "channel_id", peerID, "err", retryErr)
 			return nil, nil, nil, errInternal
 		case duplicate:
-			return h.channelPollSendResponse(r, req, peerID, message, poll, pts)
+			return h.channelPollSendResponse(r, req, peerID, message, poll, pts, true)
 		}
 	}
 
@@ -238,7 +238,7 @@ func (h *handlers) sendChannelPoll(
 		h.notifyChannelPost(r.Ctx, channelID)
 	}
 	commitSentDraft(r, !duplicate)
-	return h.channelPollSendResponse(r, req, channelID, message, poll, pts)
+	return h.channelPollSendResponse(r, req, channelID, message, poll, pts, duplicate)
 }
 
 func (h *handlers) channelPollSendResponse(
@@ -248,6 +248,7 @@ func (h *handlers) channelPollSendResponse(
 	message store.ChannelMessage,
 	poll store.Poll,
 	pts int,
+	replay bool,
 ) (bin.Encoder, *replyUpdate, func(), error) {
 	message.Poll = &poll
 	channels, err := h.loadChannels(r.Ctx, map[int64]bool{channelID: true}, r.UserID)
@@ -269,6 +270,12 @@ func (h *handlers) channelPollSendResponse(
 	if err != nil {
 		h.log.Error("render channel poll description", "user_id", r.UserID, "channel_id", channelID, "local_id", message.LocalID, "err", err)
 		return nil, nil, nil, errInternal
+	}
+	if replay {
+		if err := h.loadPostReactions(r.Ctx, channelID, r.UserID, !broadcast, messageTL); err != nil {
+			h.log.Error("load channel poll reactions", "channel_id", channelID, "local_id", message.LocalID, "err", err)
+			return nil, nil, nil, errInternal
+		}
 	}
 	return &tg.Updates{
 		Updates: []tg.UpdateClass{
@@ -490,12 +497,10 @@ func (h *handlers) handleClosePollAfterReplyOnConn(
 			return nil, nil, nil, errInternal
 		}
 		// The edit replaces the post on the caller's screen, reactions included.
-		reactions, reactionErr := h.store.ChannelMessageReactionsByMessageIDs(r.Ctx, peerID, r.UserID, []int64{localID})
-		if reactionErr != nil {
+		if reactionErr := h.loadPostReactions(r.Ctx, peerID, r.UserID, !broadcast, messageTL); reactionErr != nil {
 			h.log.Error("load closed channel poll reactions", "channel_id", peerID, "local_id", localID, "err", reactionErr)
 			return nil, nil, nil, errInternal
 		}
-		setPostReactions(messageTL, reactions[localID], !broadcast)
 		h.notifyChannelPost(r.Ctx, peerID)
 		return &tg.Updates{
 			Updates: []tg.UpdateClass{&tg.UpdateEditChannelMessage{

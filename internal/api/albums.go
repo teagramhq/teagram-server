@@ -473,16 +473,24 @@ func (h *handlers) channelAlbumResponse(
 		return nil, nil, nil, errInternal
 	}
 	res := &tg.Updates{Chats: channels, Users: users, Date: int(album.Messages[0].Date.Unix())}
+	posts := make([]tg.MessageClass, 0, len(album.Messages))
 	for i, message := range album.Messages {
 		messageTL, renderErr := h.channelMessageToTL(message, r.UserID, files, broadcast, h.dcID)
 		if renderErr != nil {
 			h.log.Error("render channel album message", "channel_id", channelID, "local_id", message.LocalID, "err", renderErr)
 			return nil, nil, nil, errInternal
 		}
+		posts = append(posts, messageTL)
 		res.Updates = append(res.Updates,
 			&tg.UpdateMessageID{ID: int(message.LocalID), RandomID: message.RandomID},
 			&tg.UpdateNewChannelMessage{Message: messageTL, Pts: album.Pts[i], PtsCount: 1},
 		)
+	}
+	if album.Duplicate {
+		if err := h.loadPostReactions(r.Ctx, channelID, r.UserID, !broadcast, posts...); err != nil {
+			h.log.Error("load channel album reactions", "channel_id", channelID, "err", err)
+			return nil, nil, nil, errInternal
+		}
 	}
 	return res, nil, nil, nil
 }

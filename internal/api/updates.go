@@ -184,6 +184,26 @@ func setPostReactions(message tg.MessageClass, reactions []store.ChannelReaction
 	}
 }
 
+// loadPostReactions reads the reactions of rendered posts of one channel and
+// gives them to the posts. A send reply needs it on a retry, which replays a
+// post others may have reacted to since.
+func (h *handlers) loadPostReactions(
+	ctx context.Context, channelID, viewerID int64, canSeeList bool, posts ...tg.MessageClass,
+) error {
+	ids := make([]int64, len(posts))
+	for i, post := range posts {
+		ids[i] = int64(post.GetID())
+	}
+	reactions, err := h.store.ChannelMessageReactionsByMessageIDs(ctx, channelID, viewerID, ids)
+	if err != nil {
+		return err
+	}
+	for i, post := range posts {
+		setPostReactions(post, reactions[ids[i]], canSeeList)
+	}
+	return nil
+}
+
 func channelReactionsToTL(reactions []store.ChannelReactionCount, canSeeList bool) tg.MessageReactions {
 	mr := tg.MessageReactions{Results: make([]tg.ReactionCount, len(reactions))}
 	if canSeeList {
