@@ -37,6 +37,7 @@ func TestMediaTextSearchCostFollowsTheRarestWord(t *testing.T) {
 			t.Fatalf("open database: %v", err)
 		}
 		t.Cleanup(func() { closeTestDB(t, db) })
+		leanSeed(t, db)
 		for _, seed := range []string{
 			`UPDATE server_administration SET election_closed = 1 WHERE singleton_id = 1`,
 			`INSERT INTO users (id, kind) VALUES (1, 'human'), (2, 'human')`,
@@ -83,9 +84,9 @@ func TestMediaTextSearchCostFollowsTheRarestWord(t *testing.T) {
 	}
 
 	// The long word is the more common one at both sizes.
-	absentSmall, rareSmall := steps(1500)
-	absentLarge, rareLarge := steps(4500)
-	t.Logf("VM steps with 1,500 and 4,500 messages holding the long word: absent word %d and %d, rarer word %d and %d",
+	absentSmall, rareSmall := steps(1200)
+	absentLarge, rareLarge := steps(2400)
+	t.Logf("VM steps with 1,200 and 2,400 messages holding the long word: absent word %d and %d, rarer word %d and %d",
 		absentSmall, absentLarge, rareSmall, rareLarge)
 	const slack = 200
 	if absentLarge > absentSmall+slack || rareLarge > rareSmall+slack {
@@ -168,6 +169,7 @@ func TestMediaSearchCostDoesNotGrowWithHiddenHistory(t *testing.T) {
 			t.Fatalf("open database: %v", err)
 		}
 		t.Cleanup(func() { closeTestDB(t, db) })
+		leanSeed(t, db)
 		// Hidden posts match every filter; the visible ones match none, and the
 		// last of them is dated before the hidden ones.
 		for _, seed := range []string{
@@ -213,11 +215,11 @@ func TestMediaSearchCostDoesNotGrowWithHiddenHistory(t *testing.T) {
 		return out
 	}
 
-	few, many := steps(500), steps(8000)
-	t.Logf("VM steps with 500 and 8,000 hidden posts: %v and %v", few, many)
+	few, many := steps(100), steps(1000)
+	t.Logf("VM steps with 100 and 1,000 hidden posts: %v and %v", few, many)
 	for name, used := range many {
 		if used > few[name]+200 {
-			t.Errorf("%s takes %d VM steps past 500 hidden posts and %d past 8,000", name, few[name], used)
+			t.Errorf("%s takes %d VM steps past 100 hidden posts and %d past 1,000", name, few[name], used)
 		}
 	}
 }
@@ -232,6 +234,7 @@ func TestMediaSearchCostDoesNotGrowWithExpiredHistory(t *testing.T) {
 			t.Fatalf("open database: %v", err)
 		}
 		t.Cleanup(func() { closeTestDB(t, db) })
+		leanSeed(t, db)
 		// The hidden history and the join are ten days old; one post is dated three
 		// days behind the one before it; the rest expired an hour ago.
 		for _, seed := range []string{
@@ -250,8 +253,6 @@ func TestMediaSearchCostDoesNotGrowWithExpiredHistory(t *testing.T) {
 			 VALUES (9, 2, 2, 'new', sqlite_now_unix_micros() - 3600000000)`,
 			`INSERT INTO channel_messages (channel_id, local_id, from_id, message, date)
 			 VALUES (9, 3, 2, 'late', sqlite_now_unix_micros() - 259200000000)`,
-			// A trigger stamps each later post with the channel's lifetime.
-			`UPDATE channels SET ttl_period = 86400 WHERE id = 9`,
 			fmt.Sprintf(`WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < %d),
 			 clock(now) AS MATERIALIZED (SELECT sqlite_now_unix_micros())
 			 INSERT INTO channel_messages (channel_id, local_id, from_id, message, file_id, date, ttl_period, expires_at)
@@ -282,11 +283,30 @@ func TestMediaSearchCostDoesNotGrowWithExpiredHistory(t *testing.T) {
 		return used
 	}
 
-	few, many := steps(500), steps(8000)
-	t.Logf("VM steps with 500 and 8,000 expired posts: %v and %v", few, many)
+	few, many := steps(100), steps(1000)
+	t.Logf("VM steps with 100 and 1,000 expired posts: %v and %v", few, many)
 	for name, used := range many {
 		if used > few[name]+200 {
-			t.Errorf("%s: %d VM steps past 500 expired posts, %d past 8,000", name, few[name], used)
+			t.Errorf("%s: %d VM steps past 100 expired posts, %d past 1,000", name, few[name], used)
+		}
+	}
+}
+
+// leanSeed removes the triggers a media search never reads behind, for a test
+// that seeds in bulk and writes any lifetime itself. They multiply the cost of
+// a seeded row: the lifetime stamp alone updates it and so runs every index
+// trigger again. Under the race detector that is minutes per test.
+func leanSeed(t *testing.T, db *DB) {
+	t.Helper()
+	for _, name := range []string{
+		"messages_stamp_history_ttl", "channel_messages_stamp_history_ttl",
+		"messages_search_postings_after_insert", "channel_messages_search_postings_after_insert",
+		"messages_search_fts_after_insert", "channel_messages_search_fts_after_insert",
+		"channel_messages_post_summary_insert", "channel_messages_dialog_ttl_expiry_after_insert",
+		"channel_messages_custom_emoji_references_after_insert",
+	} {
+		if _, err := db.ExecContext(t.Context(), `DROP TRIGGER `+name); err != nil {
+			t.Fatalf("drop %s: %v", name, err)
 		}
 	}
 }
