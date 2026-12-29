@@ -292,6 +292,82 @@ func TestMediaSearchCostDoesNotGrowWithExpiredHistory(t *testing.T) {
 	}
 }
 
+// A member who joined long ago pays nothing for the files already served: not
+// when a post dated before all of them leaves no date to bound their ids by, and
+// not for the posts that followed the join within the date skew.
+func TestMediaSearchCostDoesNotGrowWithNewerPosts(t *testing.T) {
+	ctx := t.Context()
+	steps := func(files int) map[string]int {
+		db, err := Open(filepath.Join(t.TempDir(), "media-newer-cost.db"), testKey(), Options{})
+		if err != nil {
+			t.Fatalf("open database: %v", err)
+		}
+		t.Cleanup(func() { closeTestDB(t, db) })
+		leanSeed(t, db)
+		for _, seed := range []string{
+			`UPDATE server_administration SET election_closed = 1 WHERE singleton_id = 1`,
+			`INSERT INTO users (id, kind) VALUES (1, 'human'), (2, 'human')`,
+			`INSERT INTO files (id, uploader_id, access_hash, size, mime_type, file_name, stored, subtype_rights, media_kind, width, height)
+			 VALUES (7, 2, 1, 1, 'video/mp4', 'all.mp4', true,
+			         '["send_videos","send_gifs","send_voices","send_audios"]', 'document', NULL, NULL),
+			        (8, 2, 2, 1, 'image/jpeg', 'photo.jpg', true, '["send_photos"]', 'photo', 16, 16)`,
+			`INSERT INTO channels (id, title, creator_id, megagroup) VALUES (9, 'Newer', 2, false)`,
+			fmt.Sprintf(`INSERT INTO channel_state (channel_id, pts, next_local_id) VALUES (9, 1, %d)`, files+105),
+			// The hidden history and the join are ten days old.
+			`INSERT INTO channel_messages (channel_id, local_id, from_id, message, date)
+			 VALUES (9, 3, 2, 'old', sqlite_now_unix_micros() - 864000000000)`,
+			`INSERT INTO channel_participants (channel_id, user_id, role, join_pts, available_min_id) VALUES (9, 1, 0, 1, 3)`,
+			`WITH RECURSIVE n(i) AS (SELECT 4 UNION ALL SELECT i + 1 FROM n WHERE i < 103)
+			 INSERT INTO channel_messages (channel_id, local_id, from_id, message, date)
+			 SELECT 9, i, 2, 'hello', (SELECT date FROM channel_messages WHERE channel_id = 9 AND local_id = 3) + i FROM n`,
+			// A day old files that match every filter, a millisecond apart.
+			fmt.Sprintf(`WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < %d),
+			 clock(now) AS MATERIALIZED (SELECT sqlite_now_unix_micros())
+			 INSERT INTO channel_messages (channel_id, local_id, from_id, message, file_id, date)
+			 SELECT 9, 103 + i, 2, 'www.example.org', 7 + (i %% 2), now - 86400000000 + i * 1000 FROM n, clock`, files),
+			fmt.Sprintf(`INSERT INTO channel_messages (channel_id, local_id, from_id, message, date)
+			 SELECT 9, %d, 2, 'late', date - 1000000 FROM channel_messages WHERE channel_id = 9 AND local_id = 104`, files+104),
+		} {
+			if _, err := db.ExecContext(ctx, seed); err != nil {
+				t.Fatalf("seed: %v", err)
+			}
+		}
+		used := map[string]int{}
+		for name, query := range map[string]string{
+			"documents": searchGlobalDocumentsSQL, "photos and videos": searchGlobalPhotoVideosSQL,
+			"gifs": searchGlobalGifsSQL, "voices": searchGlobalVoicesSQL, "music": searchGlobalMusicSQL,
+			"links": searchGlobalLinksSQL,
+		} {
+			// Behind the oldest file the filter matches.
+			kind := map[string]int{"documents": 2, "photos and videos": 5, "gifs": 8, "voices": 48, "music": 64, "links": 127}[name]
+			var oldest, date int64
+			if err := db.QueryRowContext(ctx,
+				`SELECT local_id, date FROM channel_messages
+				 WHERE channel_id = 9 AND (media_kinds & ?) <> 0 ORDER BY local_id LIMIT 1`, kind).Scan(&oldest, &date); err != nil {
+				t.Fatalf("oldest %s: %v", name, err)
+			}
+			rows, n := pairingSteps(t, db, query, map[string]any{
+				"owner_id": int64(1), "want_photo": int64(1), "want_video": int64(1),
+				"has_cursor": int64(1), "tie_lo": date, "tie_hi": date,
+				"offset_peer_type": int64(3), "offset_peer_id": int64(9), "offset_id": oldest, "lim": int64(20),
+			})
+			if rows != 0 {
+				t.Fatalf("%s returns %d rows behind the oldest match", name, rows)
+			}
+			used[name] = n
+		}
+		return used
+	}
+
+	few, many := steps(100), steps(1000)
+	t.Logf("VM steps with 100 and 1,000 newer files: %v and %v", few, many)
+	for name, used := range many {
+		if used > few[name]+200 {
+			t.Errorf("%s: %d VM steps past 100 newer files, %d past 1,000", name, few[name], used)
+		}
+	}
+}
+
 // leanSeed removes the triggers a media search never reads behind, for a test
 // that seeds in bulk and writes any lifetime itself. They multiply the cost of
 // a seeded row: the lifetime stamp alone updates it and so runs every index

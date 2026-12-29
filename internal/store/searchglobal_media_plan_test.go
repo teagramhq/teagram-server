@@ -297,8 +297,8 @@ func TestSearchGlobalMediaPlansReadOnlyThePage(t *testing.T) {
 	// Rows of the two message tables a page may read. A filter without a live
 	// match reads none, however many expired rows of its kind are waiting for
 	// the sweeper. Each source that has matches reads at most its limit, and the
-	// channels one limit each; a channel joined late reads its newest ids and
-	// then the same ones again with their neighbours.
+	// channels one limit each; a channel joined late reads by date past the join
+	// and by id up to it.
 	maxRows := map[string]float64{
 		// The live voice messages are documents too.
 		"document": liveVoices, "gif": 0, "voice": liveVoices, "music": 0,
@@ -743,7 +743,7 @@ func TestSearchGlobalMediaCostDoesNotGrowWithVisibleHistory(t *testing.T) {
 			var rows float64
 			var access []string
 			plans[0].Plan.messageAccess(&rows, &access)
-			// The newest ids, then the same ones again with their neighbours.
+			// The page by date past the join, and a post or so up to it.
 			if plans[0].Plan.Rows != limit || (files > 500 && rows > 3*limit) {
 				t.Errorf("%s page of %d files: %.0f posts read for %.0f rows, want %d rows from at most %d posts\n%s",
 					page, files, rows, plans[0].Plan.Rows, limit, 3*limit, strings.Join(access, "\n"))
@@ -758,6 +758,102 @@ func TestSearchGlobalMediaCostDoesNotGrowWithVisibleHistory(t *testing.T) {
 	for page, blocks := range many {
 		if blocks > few[page]+16 {
 			t.Errorf("the %s page reads %d shared blocks of 500 files and %d of 8,000", page, few[page], blocks)
+		}
+	}
+}
+
+// A page behind the oldest match reads none of the files already served, also
+// when a post dated before all of them leaves no date to bound their ids by, and
+// posts followed the join within the date skew.
+func TestSearchGlobalMediaCostDoesNotGrowWithNewerPosts(t *testing.T) {
+	t.Parallel()
+	if os.Getenv("TG_DIALECT") == "sqlite" {
+		t.Skip("SQLite VM steps are counted in the sqlite package")
+	}
+	ctx := context.Background()
+	cost := func(files int) map[string]int {
+		dsn := pgtest.DSN(t)
+		s := openStore(t, dsn)
+		caller := mustUser(t, s, "+15551348701")
+		peer := mustUser(t, s, "+15551348702")
+		conn, err := pgx.Connect(ctx, dsn)
+		if err != nil {
+			t.Fatalf("connect: %v", err)
+		}
+		t.Cleanup(func() { _ = conn.Close(context.Background()) }) //nolint:errcheck // best-effort close
+		const channelID, floor, window = 7999994, 3, 100
+		// The files are a day old, a millisecond apart.
+		start := time.Now().Add(-24 * time.Hour).Truncate(time.Second)
+		joined := start.Add(-9 * 24 * time.Hour)
+		for _, seed := range []struct {
+			sql  string
+			args []any
+		}{
+			{sql: `ALTER TABLE channel_messages DISABLE TRIGGER channel_messages_summary_maintain`},
+			{sql: `INSERT INTO files (uploader_id, access_hash, size, mime_type, file_name, stored, media_kind, width, height, subtype_rights)
+			       VALUES ($1, 1, 1, 'image/jpeg', 'photo.jpg', true, 'photo', 16, 16, ARRAY['send_photos']),
+			              ($1, 2, 1, 'video/mp4', 'all.mp4', true, 'document', NULL, NULL,
+			               ARRAY['send_videos', 'send_gifs', 'send_voices', 'send_audios'])`, args: []any{peer.ID}},
+			{sql: `INSERT INTO channels (id, title, creator_id) VALUES ($1, 'Newer', $2)`, args: []any{channelID, peer.ID}},
+			{sql: `INSERT INTO channel_state (channel_id, next_local_id) VALUES ($1, $2)`,
+				args: []any{channelID, floor + window + files + 2}},
+			{sql: `INSERT INTO channel_messages (channel_id, local_id, from_id, message, date)
+			       VALUES ($1, $3, $2, 'old', $4)`, args: []any{channelID, peer.ID, floor, joined}},
+			{sql: `INSERT INTO channel_participants (channel_id, user_id, available_min_id) VALUES ($1, $2, $3)`,
+				args: []any{channelID, caller.ID, floor}},
+			{sql: `INSERT INTO channel_messages (channel_id, local_id, from_id, message, date)
+			       SELECT $1, $3::int + n, $2, 'hello', $4::timestamptz + make_interval(secs => n * 0.000001)
+			       FROM generate_series(1, $5::int) AS n`, args: []any{channelID, peer.ID, floor, joined, window}},
+			{sql: `INSERT INTO channel_messages (channel_id, local_id, from_id, message, file_id, date)
+			       SELECT $1, $3::int + n, $2, 'see www.example.org',
+			              (SELECT id FROM files WHERE file_name = CASE WHEN n % 2 = 0 THEN 'photo.jpg' ELSE 'all.mp4' END),
+			              $4::timestamptz + make_interval(secs => n * 0.001)
+			       FROM generate_series(1, $5::int) AS n`, args: []any{channelID, peer.ID, floor + window, start, files}},
+			{sql: `INSERT INTO channel_messages (channel_id, local_id, from_id, message, date)
+			       VALUES ($1, $3, $2, 'late', $4)`,
+				args: []any{channelID, peer.ID, floor + window + files + 1, start.Add(-time.Second)}},
+			{sql: `VACUUM ANALYZE`},
+		} {
+			if _, err := conn.Exec(ctx, seed.sql, seed.args...); err != nil {
+				t.Fatalf("seed %q: %v", seed.sql, err)
+			}
+		}
+		blocks := map[string]int{}
+		for name, query := range mediaPageQueries(ctx) {
+			// Behind the oldest file; an odd one is the video, an even one the photo,
+			// so the second file is behind the oldest of every filter.
+			oldest := pgtype.Timestamptz{Time: start.Add(time.Millisecond), Valid: true}
+			capture := &statementCapture{}
+			params := db.SearchGlobalDocumentsParams{
+				OwnerID: caller.ID, HasCursor: true, TieLo: oldest, TieHi: oldest,
+				OffsetPeerType: 3, OffsetPeerID: channelID, OffsetID: floor + window + 1, Lim: 20,
+			}
+			if err := query(db.New(capture), params); !errors.Is(err, errStatementCaptured) {
+				t.Fatalf("capture %s: %v", name, err)
+			}
+			var raw []byte
+			if err := conn.QueryRow(ctx, "EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) "+capture.sql, capture.args...).Scan(&raw); err != nil {
+				t.Fatalf("explain %s: %v", name, err)
+			}
+			var plans []struct {
+				Plan mediaPlanNode `json:"Plan"`
+			}
+			if err := json.Unmarshal(raw, &plans); err != nil || len(plans) != 1 {
+				t.Fatalf("decode %s plan: %v", name, err)
+			}
+			if plans[0].Plan.Rows != 0 {
+				t.Errorf("%s returns %.0f rows behind the oldest match", name, plans[0].Plan.Rows)
+			}
+			blocks[name] = plans[0].Plan.Hit + plans[0].Plan.Read
+		}
+		return blocks
+	}
+
+	few, many := cost(500), cost(8000)
+	t.Logf("shared blocks with 500 and 8,000 newer files: %v and %v", few, many)
+	for name, blocks := range many {
+		if blocks > few[name]+16 {
+			t.Errorf("%s reads %d shared blocks past 500 newer files and %d past 8,000", name, few[name], blocks)
 		}
 	}
 }
