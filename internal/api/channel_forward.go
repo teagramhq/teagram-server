@@ -19,9 +19,11 @@ import (
 
 var errSlowModeMultiMessages = rpcErr(400, "SLOWMODE_MULTI_MSGS_DISABLED")
 
-// errForwardedPhotoUnhashed is DemoGeneralAdmit's refusal of a photo with no
-// content digest to count its repeats by.
-var errForwardedPhotoUnhashed = errors.New("api: forwarded photo has no content digest")
+// unhashedPhotosError is DemoGeneralAdmit's refusal of a batch holding photos
+// with no content digest to count their repeats by.
+type unhashedPhotosError struct{ fileIDs []int64 }
+
+func (*unhashedPhotosError) Error() string { return "api: forwarded photos have no content digest" }
 
 // forwardToChannel is messages.forwardMessages into a channel or supergroup.
 // Who may post there is the store's decision, and every refusal for it is the
@@ -51,10 +53,11 @@ func (h *handlers) forwardToChannel(
 		return nil, nil, err
 	}
 	posts, err = h.store.ForwardChannelMessages(r.Ctx, channelID, r.UserID, sources, req.RandomID, h.channelForwardOptions(r, nil))
-	if errors.Is(err, errForwardedPhotoUnhashed) {
-		// The write found General and a photo stored without a digest, and
-		// wrote nothing. Hash outside its locks, then write again.
-		digests, hashErr := h.forwardPhotoDigests(r, sources, fresh)
+	if unhashed, ok := errors.AsType[*unhashedPhotosError](err); ok {
+		// The write found General and photos stored without a digest, and wrote
+		// nothing. Hash the ones it still had to post, outside its locks, then
+		// write again.
+		digests, hashErr := h.forwardPhotoDigests(r, unhashed.fileIDs)
 		if hashErr != nil {
 			return nil, nil, hashErr
 		}
@@ -99,6 +102,7 @@ func demoGeneralForwardAdmit(
 	return func(items []store.ChannelForwardItem) ([]store.RateLimitCharge, error) {
 		texts := make([]string, len(items))
 		identities := make([]string, len(items))
+		var unhashed []int64
 		for i, item := range items {
 			texts[i] = item.Text
 			switch {
@@ -112,7 +116,7 @@ func demoGeneralForwardAdmit(
 				if len(digest) == sha256.Size {
 					identities[i] = fmt.Sprintf("photo:%x", digest)
 				} else if !tailnet {
-					return nil, errForwardedPhotoUnhashed
+					unhashed = append(unhashed, item.FileID)
 				}
 			}
 			if textExceedsLimit(item.Text, demoGeneralChatMessageMax) {
@@ -122,6 +126,9 @@ func demoGeneralForwardAdmit(
 				return nil, errMessageTooLong
 			}
 		}
+		if len(unhashed) > 0 {
+			return nil, &unhashedPhotosError{fileIDs: unhashed}
+		}
 		if err := policy.preflight(tailnet, texts, len(items), identities...); err != nil {
 			return nil, err
 		}
@@ -129,27 +136,10 @@ func demoGeneralForwardAdmit(
 	}
 }
 
-// forwardPhotoDigests hashes the photos among the fresh sources whose file rows
-// carry no content digest and records it, so each is read once. It runs outside
-// the write, which holds the destination's lock. It reads nothing when a fresh
-// item is a file, which the write refuses.
-func (h *handlers) forwardPhotoDigests(
-	r *mtproto.Request, sources []store.ForwardSource, fresh []int,
-) (map[int64][]byte, error) {
-	digests := make(map[int64][]byte)
-	// The duplicate limit that needs them does not apply to the tailnet.
-	if r.Tailnet() {
-		return digests, nil
-	}
-	var fileIDs []int64
-	for _, i := range fresh {
-		if id := sources[i].FileID; id != 0 {
-			fileIDs = append(fileIDs, id)
-		}
-	}
-	if len(fileIDs) == 0 {
-		return digests, nil
-	}
+// forwardPhotoDigests hashes those of the photos fileIDs that still carry no
+// content digest and records it, so each is read once. It runs outside the
+// write, which holds the destination's lock.
+func (h *handlers) forwardPhotoDigests(r *mtproto.Request, fileIDs []int64) (map[int64][]byte, error) {
 	files, err := h.store.FilesByIDs(r.Ctx, fileIDs)
 	if err != nil {
 		h.log.Error("load forwarded photos", "user_id", r.UserID, "err", err)
@@ -157,9 +147,6 @@ func (h *handlers) forwardPhotoDigests(
 	}
 	var missing []store.File
 	for _, file := range files {
-		if file.Kind != store.FileKindPhoto {
-			return digests, nil
-		}
 		if len(file.ContentSHA256) != sha256.Size {
 			missing = append(missing, file)
 		}
@@ -168,6 +155,7 @@ func (h *handlers) forwardPhotoDigests(
 	if err := staticDemoGeneralChatRateLimitError(h.demoGeneralChatPolicy.perMinute, len(missing)); err != nil {
 		return nil, err
 	}
+	digests := make(map[int64][]byte, len(missing))
 	for _, file := range missing {
 		data, err := h.blobs.ReadAt(r.Ctx, blob.Key(file.ID), 0, file.Size)
 		if err != nil || int64(len(data)) != file.Size {

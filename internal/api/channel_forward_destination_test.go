@@ -69,6 +69,19 @@ func joinByInvite(t *testing.T, s *store.Store, channel store.Channel, userID in
 	}
 }
 
+// assertRefusal is rpcError, except that a want of FLOOD_WAIT takes whatever is
+// left of General's 30 second duplicate window.
+func assertRefusal(t *testing.T, err error, want string) {
+	t.Helper()
+	if want != "FLOOD_WAIT" {
+		rpcError(t, err, want)
+		return
+	}
+	if wait, ok := tgerr.AsFloodWait(err); !ok || wait < time.Second || wait > 30*time.Second {
+		t.Fatalf("got %v, want a flood wait of 1 to 30 seconds", err)
+	}
+}
+
 // chatText is a text in a 1:1 chat from author to viewer, returning viewer's id
 // for it.
 func chatText(t *testing.T, s *store.Store, viewerID, authorID, randomID int64, text string, fileID int64) int {
@@ -615,8 +628,21 @@ func TestForwardIntoChannelRetry(t *testing.T) {
 	if _, err := api.ForwardMessagesForTest(s, c.admin.ID, &saved); err != nil {
 		t.Fatalf("forward to self: %v", err)
 	}
+	// The two tokens go one to each item, and a retry takes none.
+	limit := store.RateLimitConfig{Limit: 2, Window: time.Hour}
+	limited := func(req *tg.MessagesForwardMessagesRequest) (*tg.Updates, error) {
+		enc, err := api.ForwardMessagesForTestWithLimits(s, c.admin.ID, limit, req)
+		if err != nil {
+			return nil, err
+		}
+		updates, ok := enc.(*tg.Updates)
+		if !ok {
+			return nil, fmt.Errorf("forward answered %T", enc)
+		}
+		return updates, nil
+	}
 	before := c.pts(t)
-	updates, err := c.forward(c.admin.ID, req)
+	updates, err := limited(req)
 	if err != nil {
 		t.Fatalf("forward: %v", err)
 	}
@@ -624,14 +650,20 @@ func TestForwardIntoChannelRetry(t *testing.T) {
 	if len(want) != 2 {
 		t.Fatalf("posted %v, want two posts", want)
 	}
-	retried, err := c.forward(c.admin.ID, req)
-	if err != nil {
-		t.Fatalf("retry: %v", err)
+	for range 2 {
+		retried, err := limited(req)
+		if err != nil {
+			t.Fatalf("retry: %v", err)
+		}
+		if got := posted(t, retried, before); !slices.Equal(got, want) || c.pts(t) != before+2 {
+			t.Fatalf("retry = %v at pts %d, want %v and nothing added", got, c.pts(t), want)
+		}
+		assertContainsMessageID(t, retried, req.RandomID, want)
 	}
-	if got := posted(t, retried, before); !slices.Equal(got, want) || c.pts(t) != before+2 {
-		t.Fatalf("retry = %v at pts %d, want %v and nothing added", got, c.pts(t), want)
+	_, err = limited(c.request(c.admin.ID, from, first))
+	if _, ok := tgerr.AsFloodWait(err); !ok || c.pts(t) != before+2 {
+		t.Fatalf("third item = %v at pts %d, want a flood wait at %d", err, c.pts(t), before+2)
 	}
-	assertContainsMessageID(t, retried, req.RandomID, want)
 
 	// Another author's random_id is never answered with their post.
 	ownerText := chatText(t, s, c.owner.ID, other.ID, 3, "owner's", 0)
@@ -1064,7 +1096,7 @@ func TestForwardIntoDemoGeneralChat(t *testing.T) {
 	refused := func(userID int64, want string, ids ...int) {
 		t.Helper()
 		before := pts()
-		rpcError(t, forward(userID, ids...), want)
+		assertRefusal(t, forward(userID, ids...), want)
 		if pts() != before {
 			t.Fatalf("refused forward with %s stored a post", want)
 		}
@@ -1087,7 +1119,7 @@ func TestForwardIntoDemoGeneralChat(t *testing.T) {
 	if err := forward(member.ID, same); err != nil {
 		t.Fatalf("first forward: %v", err)
 	}
-	refused(member.ID, "FLOOD_WAIT_30", same)
+	refused(member.ID, "FLOOD_WAIT", same)
 
 	// Five a minute, counted per item.
 	limited := newMember("+15555662018")
@@ -1251,7 +1283,7 @@ func TestForwardIntoDemoGeneralChatRefusesRepeatedPhotoWithoutDigest(t *testing.
 		if err != nil {
 			t.Fatalf("General pts: %v", err)
 		}
-		rpcError(t, forward(ids...), want)
+		assertRefusal(t, forward(ids...), want)
 		if after, err := s.ChannelState(ctx, general.ID); err != nil || after != before {
 			t.Fatalf("refused forward with %s moved pts %d to %d: %v", want, before, after, err)
 		}
@@ -1262,8 +1294,8 @@ func TestForwardIntoDemoGeneralChatRefusesRepeatedPhotoWithoutDigest(t *testing.
 	if err = forward(first); err != nil {
 		t.Fatalf("first forward: %v", err)
 	}
-	refused("FLOOD_WAIT_30", first)
-	refused("FLOOD_WAIT_30", again)
+	refused("FLOOD_WAIT", first)
+	refused("FLOOD_WAIT", again)
 	refused("INTERNAL", photo("lost bytes", false))
 	if err = forward(photo("another picture", true)); err != nil {
 		t.Fatalf("another photo: %v", err)
@@ -1354,6 +1386,63 @@ func photoWithoutDigest(t *testing.T, s *store.Store, ownerID, size int64) store
 		t.Fatalf("store photo = digest %x, %v", file.ContentSHA256, err)
 	}
 	return file
+}
+
+// Photos another request posts while a forward runs are neither hashed for it
+// nor counted against General's budget.
+func TestForwardIntoDemoGeneralChatHashesOnlyWhatItStillPosts(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	// The sources are read between the retry lookup and the write.
+	overlap := &beforeQuery{name: "MessagesByOwnerLocalIDs"}
+	s, _ := openStoreDSNWithOptions(t, store.WithQueryTracer(overlap))
+	general := createGeneralChat(t, s)
+	other := mustUser(t, s, "+15555662104")
+	member := mustUser(t, s, "+15555662105")
+	if _, _, err := s.JoinChannelByUsername(ctx, general.ID, member.ID); err != nil {
+		t.Fatalf("join General: %v", err)
+	}
+	blobs := &readCountingBlobs{Store: newBlobs(t)}
+	ids, randomIDs := make([]int, 0, 6), make([]int64, 0, 6)
+	for i := range 6 {
+		content := fmt.Sprintf("picture %d", i)
+		file := photoWithoutDigest(t, s, other.ID, int64(len(content)))
+		if _, err := blobs.Put(ctx, blob.Key(file.ID), strings.NewReader(content)); err != nil {
+			t.Fatalf("store photo bytes: %v", err)
+		}
+		ids = append(ids, chatText(t, s, member.ID, other.ID, int64(1+i), "", file.ID))
+		randomIDs = append(randomIDs, int64(9301+i))
+	}
+	request := func(n int) *tg.MessagesForwardMessagesRequest {
+		return &tg.MessagesForwardMessagesRequest{
+			FromPeer: api.InputPeerUser(member.ID, other.ID), ToPeer: api.InputPeerChannel(member.ID, general.ID),
+			ID: ids[:n], RandomID: randomIDs[:n],
+		}
+	}
+	// General's limits do not apply to the tailnet, so five go through unhashed.
+	var tailnetErr error
+	tailnetForward := func() {
+		_, tailnetErr = api.ForwardMessagesForTestWithDemoGeneralChatFromTailnet(s, member.ID, request(5), blobs)
+	}
+	before, err := s.ChannelState(ctx, general.ID)
+	if err != nil {
+		t.Fatalf("General pts: %v", err)
+	}
+
+	overlap.hook = tailnetForward
+	_, err = api.ForwardMessagesForTestWithDemoGeneralChat(s, member.ID, request(6), blobs)
+	if overlap.hook != nil || tailnetErr != nil {
+		t.Fatalf("overlapping forward: not run %t, %v", overlap.hook != nil, tailnetErr)
+	}
+	if err != nil {
+		t.Fatalf("forward with one photo left to post: %v", err)
+	}
+	if got := blobs.reads.Load(); got != 1 {
+		t.Errorf("blob reads = %d, want 1", got)
+	}
+	if after, err := s.ChannelState(ctx, general.ID); err != nil || after != before+6 {
+		t.Fatalf("pts = %d, %v, want five from the tailnet and one more than %d", after, err, before)
+	}
 }
 
 // A channel's service message is refused before General reads any photo of the
@@ -1482,7 +1571,7 @@ func TestForwardIntoDemoGeneralChatHashesAPhotoOnce(t *testing.T) {
 	}
 	blobs.reads.Store(0)
 	for randomID := int64(9002); randomID < 9005; randomID++ {
-		rpcError(t, forward(randomID), "FLOOD_WAIT_30")
+		assertRefusal(t, forward(randomID), "FLOOD_WAIT")
 	}
 	if got := blobs.reads.Load(); got != 0 {
 		t.Fatalf("repeats read the blob %d times, want 0", got)
