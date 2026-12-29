@@ -777,3 +777,27 @@ func TestOversizedResultIsNotReplayed(t *testing.T) {
 		t.Fatalf("oversized result answered %d times, want 1", len(results))
 	}
 }
+
+// Leaving a scope keeps its source encoder, so a resend after coming back is
+// answered even when another scope declared a newer layer in between.
+func TestResentRequestFollowsLayerDeclaredInAnotherSession(t *testing.T) {
+	t.Parallel()
+	key := rebindTestKey()
+	const msgID, otherID = 1 << 32, 2 << 32
+	h := &countingHandler{reply: sendLayeredReplayReply}
+	request := clientFrame(t, key, 42, msgID, &tg.InvokeWithLayerRequest{Layer: 228, Query: &tg.HelpGetConfigRequest{}})
+	bodies := serveReplayFrames(t, &bindingKeyStore{key: key, users: []int64{7}}, mtproto.UnpackInvoke(h), key,
+		request,
+		clientFrame(t, key, 43, otherID, &tg.InvokeWithLayerRequest{Layer: 233, Query: &tg.HelpGetConfigRequest{}}),
+		request,
+	)
+	if got := h.calls[msgID]; got != 1 {
+		t.Fatalf("handler ran %d times for one msg_id, want 1", got)
+	}
+	results := resultsFor(bodies, msgID)
+	if len(results) != 2 {
+		t.Fatalf("got %d results, want the original and the resend", len(results))
+	}
+	assertReplyHeaderResultLayer(t, results[0], 0x1b97dd66)
+	assertReplyHeaderResultLayer(t, results[1], tg.MessageReplyHeaderTypeID)
+}

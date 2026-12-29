@@ -612,6 +612,7 @@ func (s *Server) handleWithHandler(c *Conn, req *Request, handler Handler) (err 
 				SessionID:             req.SessionID,
 				MsgID:                 m.ID,
 				ReceivedAt:            req.ReceivedAt,
+				ackAdmission:          req.ackAdmission,
 				seqNo:                 m.SeqNo,
 				Buf:                   &bin.Buffer{Buf: m.Body},
 				frame:                 req.inspection(),

@@ -1,6 +1,7 @@
 package mtproto
 
 import (
+	"slices"
 	"testing"
 	"time"
 
@@ -142,7 +143,7 @@ func TestRPCReplayTombstoneIndexTracksPruneAndCompacts(t *testing.T) {
 }
 
 // What a connection keeps for the scopes it left shares one budget for result
-// bytes, one for evicted IDs, and holds no source encoders.
+// bytes, one for evicted IDs, and one window of source encoders.
 func TestRPCReplayParkedScopesShareBounds(t *testing.T) {
 	t.Parallel()
 	const authKey = 1
@@ -160,14 +161,19 @@ func TestRPCReplayParkedScopesShareBounds(t *testing.T) {
 	if got := len(cache.parked); got != rpcReplayMaxParked {
 		t.Fatalf("parked scopes = %d, want %d", got, rpcReplayMaxParked)
 	}
-	bytes := 0
-	for _, scope := range cache.parked {
-		bytes += scope.bytes
+	bytes, sources := 0, 0
+	for _, scope := range append(cache.parked, cache) {
+		if scope != cache {
+			bytes += scope.bytes
+		}
 		for _, result := range scope.results {
 			if result != nil && result.message != nil {
-				t.Fatal("a parked result kept its source encoder")
+				sources++
 			}
 		}
+	}
+	if sources > rpcReplayMaxSources {
+		t.Errorf("source encoders = %d, want at most %d", sources, rpcReplayMaxSources)
 	}
 	if bytes > rpcReplayMaxBytes {
 		t.Errorf("parked result bytes = %d, want at most %d", bytes, rpcReplayMaxBytes)
@@ -201,4 +207,55 @@ func TestRPCReplayRateLimitCountsParkedScopes(t *testing.T) {
 	if wait := cache.retryAfter(time.Now()); wait <= time.Second {
 		t.Errorf("retry after %s, want the wait for the parked IDs to expire", wait)
 	}
+}
+
+// The scopes left keep their source encoders, so the one window bounds them
+// across the whole connection, the longest left giving its up first.
+func TestRPCReplaySourcesAreBoundedAcrossScopes(t *testing.T) {
+	t.Parallel()
+	const authKey = 1
+	cache := &rpcReplayCache{}
+	answer := func(session, msgID int64) {
+		t.Helper()
+		if verdict, _ := cache.begin(authKey, session, msgID, false); verdict != rpcReplayExecute {
+			t.Fatalf("begin %d = %d, want execute", msgID, verdict)
+		}
+		cache.record(authKey, session, msgID, rpcReplayResult{wire: []byte{1}, message: &tg.BoolTrue{}})
+	}
+	held := func(scope *rpcReplayCache) (n int) {
+		for _, result := range scope.results {
+			if result != nil && result.message != nil {
+				n++
+			}
+		}
+		return n
+	}
+	requireHeld := func(want ...int) {
+		t.Helper()
+		got := make([]int, 0, len(cache.parked)+1)
+		for _, scope := range cache.parked {
+			got = append(got, held(scope))
+		}
+		got = append(got, held(cache))
+		if !slices.Equal(got, want) {
+			t.Fatalf("source encoders per scope, longest left first = %v, want %v", got, want)
+		}
+	}
+
+	const half = rpcReplayMaxSources / 2
+	msgID := int64(0)
+	for _, session := range []int64{1, 2} {
+		cache.switchTo(authKey, session)
+		for range half {
+			msgID += 4
+			answer(session, msgID)
+		}
+	}
+	requireHeld(half, half)
+	cache.switchTo(authKey, 3)
+	for range half + 1 {
+		msgID += 4
+		answer(3, msgID)
+	}
+	requireHeld(0, half-1, half+1)
 }

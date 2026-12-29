@@ -120,6 +120,26 @@ func containerAcks(messages []proto.Message) []queuedAck {
 	return acks
 }
 
+// frameAcks is containerAcks for a whole frame: it goes through the nested
+// containers too, as far down as a frame is listed. A frame that nests deeper
+// is held whole, so no copy behind it is acknowledged ahead of it. depth is
+// that of messages.
+func frameAcks(messages []proto.Message, depth int) []queuedAck {
+	var acks []queuedAck
+	for i, m := range messages {
+		if !isContainer(m) {
+			acks = append(acks, containerAcks(messages[i:i+1])...)
+			continue
+		}
+		var nested proto.MessageContainer
+		if depth >= listedContainerDepth || nested.Decode(&bin.Buffer{Buf: m.Body}) != nil {
+			continue
+		}
+		acks = append(acks, frameAcks(nested.Messages, depth+1)...)
+	}
+	return acks
+}
+
 // queueAcks records msgIDs as owed an acknowledgement and arms the delayed
 // flush if none is pending.
 func (c *Conn) queueAcks(msgIDs ...int64) {
@@ -893,7 +913,7 @@ func (a *readAheadAckAdmission) listReceipts(msgID int64, seqNo int32, typeID ui
 		if err := container.Decode(body); err != nil {
 			return
 		}
-		a.held = containerAcks(container.Messages)
+		a.held = frameAcks(container.Messages, 1)
 	} else if needsAck(int(seqNo), typeID) {
 		a.held = []queuedAck{{messageID: msgID, rpcTypeID: typeID, typeIDKnown: true}}
 	}

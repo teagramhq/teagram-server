@@ -1500,3 +1500,58 @@ func TestFrameSentBeforeLogOutAnswerWriteReturnsIsNotQueued(t *testing.T) {
 		t.Logf("serve after the input ended: %v", err)
 	}
 }
+
+// Only the logOut that removed the user may be answered again on the unbound
+// key: a second one in the same container removed nobody.
+func TestSecondLogOutInContainerIsNotResentWithoutUser(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		key := ackTestKey()
+		store := &logoutReadAheadAckStore{key: key}
+		store.user.Store(7)
+		const firstID, secondID, containerID = 1 << 32, 2 << 32, 3 << 32
+		logOut := encodeDispatchTestBody(t, &tg.AuthLogOutRequest{})
+		wire := &queuedFrameConn{registrationTestFrameConn: newRegistrationTestFrameConn(), in: make(chan []byte)}
+		var executed atomic.Int32
+		server := New(exchange.PrivateKey{}, 2, store, HandlerFunc(func(c *Conn, req *Request) error {
+			executed.Add(1)
+			if store.user.Swap(0) == 0 {
+				req.RecordNoUserRemoved()
+			}
+			return c.SendResult(req, &tg.AuthLoggedOut{})
+		}), nil)
+		served := make(chan error, 1)
+		go func() {
+			served <- server.serveConnWithContexts(t.Context(), t.Context(), wire, netip.Addr{}, nil, nil)
+		}()
+		wire.in <- ackTestFrame(t, key, containerID, &proto.MessageContainer{Messages: []proto.Message{
+			{ID: firstID, SeqNo: 1, Bytes: len(logOut), Body: logOut},
+			{ID: secondID, SeqNo: 3, Bytes: len(logOut), Body: logOut},
+		}})
+		synctest.Wait()
+		for _, msgID := range []int64{firstID, secondID} {
+			// The frame must be read after the answers ahead of it were written.
+			time.Sleep(time.Nanosecond)
+			wire.in <- ackTestFrame(t, key, msgID, &tg.AuthLogOutRequest{})
+			synctest.Wait()
+		}
+		close(wire.in)
+		if err := <-served; !errors.Is(err, io.EOF) {
+			t.Fatalf("serve = %v, want io.EOF", err)
+		}
+		if got := executed.Load(); got != 2 {
+			t.Fatalf("logOut ran %d times, want once per msg_id", got)
+		}
+		results := map[int64]int{}
+		for _, body := range wire.sentBodies(t, key) {
+			var result proto.Result
+			if err := result.Decode(&bin.Buffer{Buf: body}); err == nil {
+				results[result.RequestMessageID]++
+			}
+		}
+		if results[firstID] != 2 || results[secondID] != 1 {
+			t.Errorf("results = %d for the logOut that removed the user and %d for the other, want 2 and 1",
+				results[firstID], results[secondID])
+		}
+	})
+}

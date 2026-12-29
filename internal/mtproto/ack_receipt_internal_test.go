@@ -915,3 +915,138 @@ func TestRPCOwnerLedgerOverflowRefusesForgottenRequest(t *testing.T) {
 		t.Error("forgotten request of a dropped session refused for its own owner")
 	}
 }
+
+// nestedContainer wraps body, sent as msgID, in depth containers.
+func nestedContainer(t *testing.T, msgID int64, body bin.Encoder, depth int) bin.Encoder {
+	t.Helper()
+	for i := range depth {
+		inner := encodeDispatchTestBody(t, body)
+		seqNo := 0
+		if i == 0 {
+			seqNo = 1
+		}
+		body = &proto.MessageContainer{Messages: []proto.Message{{ID: msgID, SeqNo: seqNo, Bytes: len(inner), Body: inner}}}
+		msgID += 4
+	}
+	return body
+}
+
+// A request nested in containers is as much a copy of itself as one sent alone:
+// once either is acknowledged, neither may run for another user.
+func TestNestedCopyIsNotExecutedAfterReassignment(t *testing.T) {
+	t.Parallel()
+	const leadID, msgID, wrapperID int64 = 1 << 32, 2 << 32, 3 << 32
+	for _, test := range []struct {
+		name  string
+		depth int
+		alone bool
+	}{
+		{name: "two containers, then alone", depth: 2, alone: true},
+		{name: "two containers", depth: 2},
+		{name: "four containers", depth: 4},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				key := ackTestKey()
+				store := &logoutReadAheadAckStore{key: key}
+				store.user.Store(7)
+				// The wrappers sit above the request's msg_id, the outermost last.
+				wrapped := nestedContainer(t, msgID, &tg.HelpGetConfigRequest{}, test.depth)
+				sent := [][]byte{
+					ackTestFrame(t, key, leadID, &tg.HelpGetConfigRequest{}),
+					ackTestFrame(t, key, wrapperID, wrapped),
+				}
+				if test.alone {
+					sent = append(sent, ackTestFrame(t, key, msgID, &tg.HelpGetConfigRequest{}))
+				}
+				frames := newHeldEOFRegistrationFrameConn(sent...)
+				lead := make(chan struct{})
+				var executed atomic.Int32
+				server := New(exchange.PrivateKey{}, 2, store, HandlerFunc(func(c *Conn, req *Request) error {
+					switch req.MsgID {
+					case leadID:
+						<-lead
+					case msgID:
+						executed.Add(1)
+					}
+					return c.SendResult(req, &tg.BoolTrue{})
+				}), nil)
+				served := make(chan error, 1)
+				go func() {
+					served <- server.serveConnWithContexts(t.Context(), t.Context(), frames, netip.Addr{}, nil, nil)
+				}()
+				synctest.Wait()
+				time.Sleep(ackDelay)
+				synctest.Wait()
+				if !hasAckMessageID(t, frames.registrationTestFrameConn, key, msgID) {
+					t.Error("queued request was not acknowledged")
+				}
+				store.user.Store(8)
+				close(lead)
+				synctest.Wait()
+				frames.releaseEOF()
+				if err := <-served; err != nil && !isClientCloseError(err) {
+					t.Errorf("serve = %v, want the frame refused", err)
+				}
+				if got := executed.Load(); got != 0 {
+					t.Errorf("acknowledged request executed %d times after reassignment, want none", got)
+				}
+			})
+		})
+	}
+}
+
+// A nested entry's receipt goes with it into dispatch: one that fell due while
+// an entry ahead of it ran is sent as soon as its container is opened.
+func TestNestedEntryKeepsItsDueReceiptInDispatch(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		key := ackTestKey()
+		store := &logoutReadAheadAckStore{key: key}
+		store.user.Store(7)
+		const leadID, slowID, msgID, nestedID, containerID = 1 << 32, 2 << 32, 3 << 32, 4 << 32, 5 << 32
+		slowBody := encodeDispatchTestBody(t, &tg.HelpGetConfigRequest{})
+		nested := encodeDispatchTestBody(t, nestedContainer(t, msgID, &tg.HelpGetConfigRequest{}, 1))
+		frames := newHeldEOFRegistrationFrameConn(
+			ackTestFrame(t, key, leadID, &tg.HelpGetConfigRequest{}),
+			ackTestFrame(t, key, containerID, &proto.MessageContainer{Messages: []proto.Message{
+				{ID: slowID, SeqNo: 1, Bytes: len(slowBody), Body: slowBody},
+				{ID: nestedID, Bytes: len(nested), Body: nested},
+			}}),
+		)
+		lead, slow, last := make(chan struct{}), make(chan struct{}), make(chan struct{})
+		server := New(exchange.PrivateKey{}, 2, store, HandlerFunc(func(c *Conn, req *Request) error {
+			switch req.MsgID {
+			case leadID:
+				<-lead
+			case slowID:
+				<-slow
+			case msgID:
+				<-last
+			}
+			return c.SendResult(req, &tg.BoolTrue{})
+		}), nil)
+		served := make(chan error, 1)
+		go func() {
+			served <- server.serveConnWithContexts(t.Context(), t.Context(), frames, netip.Addr{}, nil, nil)
+		}()
+		// The container is read ahead, and dispatched before its receipts are due.
+		synctest.Wait()
+		close(lead)
+		synctest.Wait()
+		time.Sleep(ackDelay)
+		synctest.Wait()
+		close(slow)
+		synctest.Wait()
+		if !hasAckMessageID(t, frames.registrationTestFrameConn, key, msgID) {
+			t.Error("nested request waited for a second ACK delay")
+		}
+		close(last)
+		synctest.Wait()
+		frames.releaseEOF()
+		if err := <-served; err != nil && !isClientCloseError(err) {
+			t.Errorf("serve = %v", err)
+		}
+	})
+}

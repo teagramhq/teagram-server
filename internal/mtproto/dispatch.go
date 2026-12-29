@@ -565,6 +565,10 @@ type authorizationChange struct {
 	running bool  // taken up by dispatch, so no longer bound by the msg_id window
 }
 
+// listedContainerDepth is the depth from which a container is no longer opened
+// ahead of dispatch.
+const listedContainerDepth = 4
+
 // bodyChanges lists what in a body could change an authorization, whatever key
 // it is judged under and whenever. Listing inflates, judging does not, so a body
 // is listed once and judged as often as the answer can differ.
@@ -604,7 +608,7 @@ func (c *bodyChanges) add(inspection *frameInspection, body *bin.Buffer, message
 	if err != nil {
 		return
 	}
-	if depth >= 4 && (id == proto.GZIPTypeID || id == proto.MessageContainerTypeID) {
+	if depth >= listedContainerDepth && (id == proto.GZIPTypeID || id == proto.MessageContainerTypeID) {
 		// Dispatch still unwraps containers at this depth. Hold later ACKs
 		// because a deeper request may revoke or replace this authorization.
 		c.unlisted = true

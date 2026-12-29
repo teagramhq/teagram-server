@@ -19,7 +19,8 @@ import (
 )
 
 // Wire results are byte-bounded, source encoders for cross-layer replays are
-// retained only for the most recent rpcReplayMaxSources entries, and evicted
+// retained for at most rpcReplayMaxSources entries across a connection's scopes,
+// the most recent of this one first, and evicted
 // request IDs use a compact, time-bounded window sized for the stated peak
 // content-RPC rate. An in-window resend is dropped rather than executed twice.
 // Once that window expires, normal msg_id validation can request a new ID and
@@ -190,8 +191,8 @@ const (
 type rpcReplayCache struct {
 	authKey int64
 	session int64
-	// results maps a dispatched msg_id to its encoded rpc_result and, for the
-	// most recent rpcReplayMaxSources entries, its source encoder. A nil result
+	// results maps a dispatched msg_id to its encoded rpc_result and, while the
+	// source window lasts, its source encoder. A nil result
 	// means the request is still running, or its result was over
 	// rpcReplayMaxEntryBytes: either way a duplicate is dropped.
 	results map[int64]*rpcReplayResult
@@ -306,7 +307,6 @@ func (r *rpcReplayCache) switchTo(authKey, session int64) (forgotten rpcScope, h
 	r.parked = nil
 	if len(r.order) > 0 || r.lowWater > 0 {
 		left := *r
-		left.releaseSources()
 		parked = append(parked, &left)
 	}
 	if i := slices.IndexFunc(parked, func(p *rpcReplayCache) bool {
@@ -343,17 +343,6 @@ func (c *Conn) switchReplayLocked(authKey, session int64) {
 	if scope, highest, forgot := c.rpcReplay.switchTo(authKey, session); forgot {
 		c.rpcOwners.seal(scope, highest)
 	}
-}
-
-// releaseSources lets go of every source encoder, and with it the object graph
-// it pins.
-func (r *rpcReplayCache) releaseSources() {
-	for _, msgID := range r.sourceOrder {
-		if result := r.results[msgID]; result != nil {
-			result.message = nil
-		}
-	}
-	r.sourceOrder = nil
 }
 
 // releaseResults drops every stored result, so a resend is silently dropped.
@@ -481,14 +470,31 @@ func (r *rpcReplayCache) record(authKey, session, msgID int64, result rpcReplayR
 	r.evict()
 }
 
+// evictSources keeps the source encoders of this scope and the parked ones
+// within one window, the scope left longest ago giving its up first. An encoder
+// pins its whole object graph.
 func (r *rpcReplayCache) evictSources() {
-	for len(r.sourceOrder) > rpcReplayMaxSources {
-		oldest := r.sourceOrder[0]
-		r.sourceOrder[0] = 0
-		r.sourceOrder = r.sourceOrder[1:]
-		if result := r.results[oldest]; result != nil {
-			result.message = nil
+	held := len(r.sourceOrder)
+	for _, scope := range r.parked {
+		held += len(scope.sourceOrder)
+	}
+	for _, scope := range r.parked {
+		for held > rpcReplayMaxSources && len(scope.sourceOrder) > 0 {
+			scope.releaseOldestSource()
+			held--
 		}
+	}
+	for len(r.sourceOrder) > rpcReplayMaxSources {
+		r.releaseOldestSource()
+	}
+}
+
+func (r *rpcReplayCache) releaseOldestSource() {
+	oldest := r.sourceOrder[0]
+	r.sourceOrder[0] = 0
+	r.sourceOrder = r.sourceOrder[1:]
+	if result := r.results[oldest]; result != nil {
+		result.message = nil
 	}
 }
 

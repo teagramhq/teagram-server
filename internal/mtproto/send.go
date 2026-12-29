@@ -2063,8 +2063,8 @@ func (c *Conn) sendResult(req *Request, msg bin.Encoder, onSuccess func()) error
 				replay = slices.Clone(wire.Buf)
 			}
 			// A result still unclassified here is a success once written.
-			removedUser := req.rpcResult == RPCResultPasswordRequired ||
-				((req.rpcResult == "" || req.rpcResult == RPCResultSuccess) && requestIsSelfRevocation(req))
+			removedUser := !req.RemovedNoUser() && (req.rpcResult == RPCResultPasswordRequired ||
+				((req.rpcResult == "" || req.rpcResult == RPCResultSuccess) && requestIsSelfRevocation(req)))
 			sendErr = c.sendLockedWithWriteTime(writeCtx, proto.MessageServerResponse, &wire, func(startedAt time.Time) {
 				if removedUser {
 					c.lastUserRemovedResultAt.CompareAndSwap(0, startedAt.UnixNano())
