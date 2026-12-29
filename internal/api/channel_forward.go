@@ -70,25 +70,25 @@ func (h *handlers) notifyChannelForward(ctx context.Context, channelID int64, po
 	}
 }
 
-// channelForwardOptions applies the demo General chat's limits to a forward
-// into it, to every item, as the send handlers apply them to a send.
+// channelForwardOptions carries the demo General chat's limits, which the write
+// applies to every item if the destination is General.
 func (h *handlers) channelForwardOptions(
 	r *mtproto.Request, channelID int64, sources []store.ForwardSource, fresh []int,
 ) (store.ChannelForwardOptions, error) {
 	if !h.demoGeneralChatEnabled {
 		return store.ChannelForwardOptions{}, nil
 	}
+	// The cached lookup only decides whether to hash photos ahead of the write.
 	isGeneral, err := h.isDemoGeneralChat(r.Ctx, channelID)
 	if err != nil {
 		h.log.Error("resolve demo General chat for forward policy", "channel_id", channelID, "err", err)
 		return store.ChannelForwardOptions{}, errInternal
 	}
-	if !isGeneral {
-		return store.ChannelForwardOptions{}, nil
-	}
-	digests, err := h.forwardPhotoDigests(r, sources, fresh)
-	if err != nil {
-		return store.ChannelForwardOptions{}, err
+	var digests map[int64][]byte
+	if isGeneral {
+		if digests, err = h.forwardPhotoDigests(r, sources, fresh); err != nil {
+			return store.ChannelForwardOptions{}, err
+		}
 	}
 	return store.ChannelForwardOptions{
 		DemoGeneralAdmit: demoGeneralForwardAdmit(h.demoGeneralChatPolicy, r.Tailnet(), r.UserID, digests, h.log),
@@ -117,7 +117,8 @@ func demoGeneralForwardAdmit(
 				if len(digest) == sha256.Size {
 					identities[i] = fmt.Sprintf("photo:%x", digest)
 				} else if !tailnet {
-					// The source changed after it was hashed.
+					// Not hashed ahead: the source changed, or the channel
+					// became General after the lookup. Nothing is stored.
 					log.Error("forwarded photo has no content digest", "user_id", userID, "file_id", item.FileID)
 					return nil, errInternal
 				}

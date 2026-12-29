@@ -223,11 +223,18 @@ func TestForwardChannelMessagesRightsRetryAndBatch(t *testing.T) {
 	owner := mustUser(t, s, "+15559320011")
 	member := mustUser(t, s, "+15559320012")
 	outsider := mustUser(t, s, "+15559320013")
-	group, err := s.CreateChannel(ctx, owner.ID, "group", "", true)
+	// General, so that the policy below is applied.
+	group, err := s.CreateChannel(ctx, owner.ID, "General", "", true)
 	if err != nil {
 		t.Fatalf("create supergroup: %v", err)
 	}
 	seat(t, s, group, owner.ID, member.ID, 0)
+	if err = s.ClaimUsername(ctx, owner.ID, demo.SeedOwnerUsername); err != nil {
+		t.Fatalf("claim demo seed owner username: %v", err)
+	}
+	if err = s.ClaimChannelUsername(ctx, group.ID, demo.GeneralChatHandle); err != nil {
+		t.Fatalf("claim General handle: %v", err)
+	}
 	source := func(id int64, text string) store.ForwardSource {
 		return store.ForwardSource{FromID: owner.ID, Date: time.Now(), Text: text, SourceID: id}
 	}

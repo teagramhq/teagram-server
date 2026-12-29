@@ -20,6 +20,7 @@ import (
 
 	"github.com/teagramhq/teagram-server/internal/api"
 	"github.com/teagramhq/teagram-server/internal/blob"
+	"github.com/teagramhq/teagram-server/internal/demo"
 	"github.com/teagramhq/teagram-server/internal/pgtest"
 	"github.com/teagramhq/teagram-server/internal/store"
 )
@@ -1673,5 +1674,55 @@ func TestForwardStickerAfterGeneralLosesItsHandle(t *testing.T) {
 	rpcError(t, err, "CHAT_WRITE_FORBIDDEN")
 	if after, err := s.ChannelState(ctx, general.ID); err != nil || after != before {
 		t.Fatalf("refused requests moved pts %d to %d: %v", before, after, err)
+	}
+}
+
+// General's limits start with its reserved handle, also while the replica's
+// lookup still says the channel is not General.
+func TestForwardAfterGeneralGainsItsHandle(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	s := openStore(t)
+	general := createGeneralChat(t, s)
+	creator := general.CreatorID
+	other := mustUser(t, s, "+15555662103")
+	file := chatText(t, s, creator, other.ID, 1, "", savedForwardFile(t, s, other.ID, false).ID)
+	text := chatText(t, s, creator, other.ID, 2, "hello", 0)
+	if err := s.EditChannelUsername(ctx, general.ID, creator, "not_general_yet"); err != nil {
+		t.Fatalf("move General off its reserved handle: %v", err)
+	}
+	h := api.SharedDemoGeneralHandlersForTest(s, newBlobs(t))
+	forward := func(source int, randomID int64) error {
+		_, err := api.HandleForwardMessages(h, creator, &tg.MessagesForwardMessagesRequest{
+			FromPeer: api.InputPeerUser(creator, other.ID), ToPeer: api.InputPeerChannel(creator, general.ID),
+			ID: []int{source}, RandomID: []int64{randomID},
+		})
+		return err
+	}
+	if err := forward(file, 9201); err != nil {
+		t.Fatalf("forward a file before the channel is General: %v", err)
+	}
+
+	if err := s.EditChannelUsername(ctx, general.ID, creator, demo.GeneralChatHandles()[1]); err != nil {
+		t.Fatalf("give General a reserved handle: %v", err)
+	}
+	before, err := s.ChannelState(ctx, general.ID)
+	if err != nil {
+		t.Fatalf("General pts: %v", err)
+	}
+	rpcError(t, forward(file, 9202), "PEER_ID_INVALID")
+	if after, err := s.ChannelState(ctx, general.ID); err != nil || after != before {
+		t.Fatalf("refused file moved pts %d to %d: %v", before, after, err)
+	}
+	if err := forward(text, 9203); err != nil {
+		t.Fatalf("forward a text into General: %v", err)
+	}
+	// The seconds left depend on how long the first one took.
+	repeat := forward(text, 9204)
+	if _, limited := tgerr.AsFloodWait(repeat); !limited {
+		t.Fatalf("repeated text = %v, want a flood wait", repeat)
+	}
+	if after, err := s.ChannelState(ctx, general.ID); err != nil || after != before+1 {
+		t.Fatalf("pts = %d, %v, want %d", after, err, before+1)
 	}
 }

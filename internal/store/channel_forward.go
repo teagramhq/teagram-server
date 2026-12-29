@@ -38,15 +38,15 @@ type ChannelForwardItem struct {
 
 // ChannelForwardOptions carries the policy of one destination channel.
 type ChannelForwardOptions struct {
-	// DemoGeneralAdmit is set if and only if the destination is the demo
-	// General chat. A forward there refuses a file that is not a photo or a
-	// sticker from a set with ErrNotMember, ahead of what the channel's
-	// permissions say, and lets a sticker through a send_docs ban while the
-	// write still finds the reserved handle on the channel, as a sticker send
-	// does. The function decides the whole batch before anything is
-	// written and returns the rate limit charges to commit with it. It runs
-	// inside the write transaction, so it must not query the store. Its error
-	// is returned as is.
+	// DemoGeneralAdmit is set while the demo General chat's limits are switched
+	// on. They apply when the write itself finds that the destination is
+	// General, whatever the caller last saw. A forward there refuses a file that
+	// is not a photo or a sticker from a set with ErrNotMember, ahead of what
+	// the channel's permissions say, and lets a sticker through a send_docs ban,
+	// as a sticker send does. The function decides the whole batch before
+	// anything is written and returns the rate limit charges to commit with it.
+	// It runs inside the write transaction, so it must not query the store. Its
+	// error is returned as is.
 	DemoGeneralAdmit func([]ChannelForwardItem) ([]RateLimitCharge, error)
 }
 
@@ -302,20 +302,22 @@ func (s *Store) ForwardChannelMessages(
 	if err != nil {
 		return nil, fmt.Errorf("channel forward defaults: %w", err)
 	}
-	demoGeneral := opts.DemoGeneralAdmit != nil
+	// One answer for the batch, read here: a handle may have moved since the
+	// caller looked.
+	var demoGeneral bool
+	if opts.DemoGeneralAdmit != nil && channel.Megagroup {
+		if demoGeneral, err = isDemoGeneralChatChannel(ctx, qtx, channelID); err != nil {
+			return nil, err
+		}
+	}
+	restriction := checkDefaultMessageRestriction
 	if demoGeneral {
 		for _, file := range files {
 			if FileKind(file.MediaKind) != FileKindPhoto {
 				return nil, ErrNotMember
 			}
 		}
-	}
-	// One answer for the batch. The write reads General's handle itself, as a
-	// sticker send does: the caller's answer may be older than a handle change.
-	restriction, err := megagroupMessageRestriction(ctx, qtx, channelID, channel.DefaultBannedRights,
-		[]string{"send_stickers"}, demoGeneral)
-	if err != nil {
-		return nil, err
+		restriction = checkDemoGeneralChatStickerRestriction
 	}
 	items := make([]ChannelForwardItem, 0, len(fresh))
 	for _, i := range fresh {
