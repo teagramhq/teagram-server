@@ -176,6 +176,35 @@ func reactionsToTL(reactions []store.Reaction, viewerID int64, canSeeList bool) 
 	return mr
 }
 
+// setPostReactions gives a rendered channel post the reactions read for it. A
+// service message or a tombstone has none to carry.
+func setPostReactions(message tg.MessageClass, reactions []store.ChannelReactionCount, canSeeList bool) {
+	if post, ok := message.(*tg.Message); ok {
+		post.SetReactions(channelReactionsToTL(reactions, canSeeList))
+	}
+}
+
+// loadPostReactions reads the reactions of rendered posts of one channel and
+// gives them to the posts. A send reply needs it on a retry, which replays a
+// post others may have reacted to since. A post the viewer can no longer read
+// gets none.
+func (h *handlers) loadPostReactions(
+	ctx context.Context, channelID, viewerID int64, canSeeList bool, posts ...tg.MessageClass,
+) error {
+	refs := make([]store.ChannelPostRef, len(posts))
+	for i, post := range posts {
+		refs[i] = store.ChannelPostRef{ChannelID: channelID, LocalID: int64(post.GetID())}
+	}
+	reactions, err := h.store.ChannelReactionsForPosts(ctx, viewerID, refs)
+	if err != nil {
+		return err
+	}
+	for i, post := range posts {
+		setPostReactions(post, reactions[refs[i]], canSeeList)
+	}
+	return nil
+}
+
 func channelReactionsToTL(reactions []store.ChannelReactionCount, canSeeList bool) tg.MessageReactions {
 	mr := tg.MessageReactions{Results: make([]tg.ReactionCount, len(reactions))}
 	if canSeeList {
@@ -286,6 +315,10 @@ func channelMessageToTLWithStickerCatalog(m store.ChannelMessage, viewerID int64
 	if m.GroupedID != nil {
 		msg.SetGroupedID(*m.GroupedID)
 	}
+	// Every post carries reactions, empty when none were read for it:
+	// teagram-web does not redraw the text of an edit whose reactions differ in
+	// shape from those the post arrived with.
+	msg.SetReactions(channelReactionsToTL(nil, !broadcast))
 	if m.ReplyToMsgID > 0 {
 		hdr := new(tg.MessageReplyHeader)
 		hdr.SetReplyToMsgID(int(m.ReplyToMsgID))
@@ -1407,8 +1440,9 @@ func (h *handlers) buildChannelUpdates(ctx context.Context, channelID, viewerID 
 // the whole window read, msgs the posts it names with their polls attached. It
 // returns the user ids the updates reference.
 //
-// An edit update carries the post's reactions, read with the post, because
-// clients drop the ones an edited message arrives without.
+// New-post and edit updates carry the reactions read with the post, because
+// clients drop the ones an edited message arrives without. Both take the same
+// canListReactions, so they have one shape for one viewer.
 func (h *handlers) addChannelEvents(
 	ctx context.Context,
 	b *channelBatch,
@@ -1434,10 +1468,15 @@ func (h *handlers) addChannelEvents(
 		if up == nil {
 			continue
 		}
-		if edit, ok := up.(*tg.UpdateEditChannelMessage); ok {
-			if message, ok := edit.Message.(*tg.Message); ok {
-				message.SetReactions(channelReactionsToTL(reactions[ev.LocalID], canListReactions))
-			}
+		var post tg.MessageClass
+		switch u := up.(type) {
+		case *tg.UpdateNewChannelMessage:
+			post = u.Message
+		case *tg.UpdateEditChannelMessage:
+			post = u.Message
+		}
+		if message, ok := post.(*tg.Message); ok {
+			message.SetReactions(channelReactionsToTL(reactions[ev.LocalID], canListReactions))
 		}
 		if ev.Type == store.EventNewMessage {
 			if message := msgs[ev.LocalID]; !message.Deleted && message.FromID == viewerID && message.RandomID != 0 {

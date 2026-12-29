@@ -279,6 +279,16 @@ func (h *handlers) globalSearchSlice(r *mtproto.Request, hits []store.GlobalSear
 		}
 	}
 
+	postRefs := make([]store.ChannelPostRef, len(posts))
+	for i, post := range posts {
+		postRefs[i] = store.ChannelPostRef{ChannelID: post.ChannelID, LocalID: post.LocalID}
+	}
+	postReactions, err := h.store.ChannelReactionsForPosts(r.Ctx, r.UserID, postRefs)
+	if err != nil {
+		h.log.Error("search global reactions", "user_id", r.UserID, "err", err)
+		return nil, errInternal
+	}
+
 	msgs := make([]tg.MessageClass, 0, len(hits))
 	users := map[int64]bool{r.UserID: true}
 	for _, hit := range hits {
@@ -291,6 +301,8 @@ func (h *handlers) globalSearchSlice(r *mtproto.Request, hits []store.GlobalSear
 				h.log.Error("render global channel poll description", "user_id", r.UserID, "channel_id", post.ChannelID, "local_id", post.LocalID, "err", renderErr)
 				return nil, errInternal
 			}
+			ref := store.ChannelPostRef{ChannelID: post.ChannelID, LocalID: post.LocalID}
+			setPostReactions(message, postReactions[ref], !broadcasts[post.ChannelID])
 			msgs = append(msgs, message)
 			if !broadcasts[post.ChannelID] {
 				users[hit.Post.FromID] = true

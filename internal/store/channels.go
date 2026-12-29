@@ -2245,6 +2245,8 @@ type ChannelDialogRow struct {
 	UnreadCount    int
 	Pinned         bool
 	Top            *ChannelMessage
+	// TopReactions are Top's reactions as the dialog owner sees them.
+	TopReactions []ChannelReactionCount
 }
 
 func sortChannelDialogRowsByID(rows []db.ChannelDialogsForUserRow) {
@@ -2350,8 +2352,21 @@ func (s *Store) ChannelDialogsForUserWithPins(ctx context.Context, userID int64,
 		out[i] = row
 	}
 	channelIDs := make([]int64, len(out))
+	topPosts := make([]ChannelPostRef, 0, len(out))
 	for i := range out {
 		channelIDs[i] = out[i].Channel.ID
+		if top := out[i].Top; top != nil {
+			topPosts = append(topPosts, ChannelPostRef{top.ChannelID, top.LocalID})
+		}
+	}
+	topReactions, err := channelReactionsForPosts(ctx, qtx, userID, topPosts)
+	if err != nil {
+		return nil, err
+	}
+	for i := range out {
+		if top := out[i].Top; top != nil {
+			out[i].TopReactions = topReactions[ChannelPostRef{top.ChannelID, top.LocalID}]
+		}
 	}
 	channelRows, err := qtx.ChannelsByIDs(ctx, channelIDs)
 	if err != nil {

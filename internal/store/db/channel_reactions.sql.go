@@ -369,6 +369,83 @@ func (q *Queries) ChannelReactionParticipantForShare(ctx context.Context, arg Ch
 	return i, err
 }
 
+const channelReactionsByPosts = `-- name: ChannelReactionsByPosts :many
+WITH requested AS (
+    SELECT channel_ids.channel_id, local_ids.local_id
+    FROM unnest($2::bigint[]) WITH ORDINALITY AS channel_ids(channel_id, ord)
+    JOIN unnest($3::bigint[]) WITH ORDINALITY AS local_ids(local_id, ord) USING (ord)
+)
+SELECT reaction.channel_id, reaction.local_id, reaction.reaction,
+       count(*)::bigint AS reaction_count,
+       count(*) FILTER (WHERE reaction.reactor_id = $1::bigint)::bigint AS viewer_count
+FROM requested
+JOIN channel_message_reactions AS reaction
+  ON reaction.channel_id = requested.channel_id
+ AND reaction.local_id = requested.local_id
+JOIN channel_messages AS message
+  ON message.channel_id = reaction.channel_id
+ AND message.local_id = reaction.local_id
+JOIN channels AS channel ON channel.id = message.channel_id
+JOIN channel_participants AS participant
+  ON participant.channel_id = message.channel_id
+ AND participant.user_id = $1::bigint
+JOIN users AS viewer ON viewer.id = participant.user_id AND viewer.deleted_at IS NULL
+WHERE message.action_type = 0
+  AND message.deleted = false
+  AND (message.expires_at IS NULL OR message.expires_at > statement_timestamp())
+  AND channel.deleted_at IS NULL
+  AND message.local_id > participant.available_min_id
+  AND (participant.banned_until IS NULL OR participant.banned_until <= now())
+GROUP BY reaction.channel_id, reaction.local_id, reaction.reaction
+ORDER BY reaction.channel_id, reaction.local_id, reaction.reaction
+`
+
+type ChannelReactionsByPostsParams struct {
+	ViewerID   int64
+	ChannelIds []int64
+	LocalIds   []int64
+}
+
+type ChannelReactionsByPostsRow struct {
+	ChannelID     int64
+	LocalID       int64
+	Reaction      string
+	ReactionCount int64
+	ViewerCount   int64
+}
+
+// ChannelReactionsByPosts counts the reactions of posts in several channels
+// and how many of each are the viewer's, so a list of channels takes one
+// statement. The arrays pair by position. A post counts only while the viewer
+// is an unbanned member who can read it, checked in this statement because the
+// caller's own check may be older. Only a count of the viewer's own rows leaves
+// the store, never another reactor's identity.
+func (q *Queries) ChannelReactionsByPosts(ctx context.Context, arg ChannelReactionsByPostsParams) ([]ChannelReactionsByPostsRow, error) {
+	rows, err := q.db.Query(ctx, channelReactionsByPosts, arg.ViewerID, arg.ChannelIds, arg.LocalIds)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ChannelReactionsByPostsRow
+	for rows.Next() {
+		var i ChannelReactionsByPostsRow
+		if err := rows.Scan(
+			&i.ChannelID,
+			&i.LocalID,
+			&i.Reaction,
+			&i.ReactionCount,
+			&i.ViewerCount,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const deleteChannelMessageReaction = `-- name: DeleteChannelMessageReaction :exec
 DELETE FROM channel_message_reactions
 WHERE channel_id = $1::bigint

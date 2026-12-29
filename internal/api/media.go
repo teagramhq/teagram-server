@@ -442,7 +442,7 @@ func (h *handlers) handleSendMediaAfterReplyOnConn(c *mtproto.Conn, r *mtproto.R
 			if !valid {
 				return nil, nil, nil, errMediaInvalid
 			}
-			return h.channelPhotoSendResponse(r, &req, toID, message, pts)
+			return h.channelPhotoSendResponse(r, &req, toID, message, pts, true)
 		}
 	}
 	if req.RandomID != 0 && peerType == store.PeerTypeChannel && isPhoto {
@@ -457,7 +457,7 @@ func (h *handlers) handleSendMediaAfterReplyOnConn(c *mtproto.Conn, r *mtproto.R
 			h.log.Error("channel photo retry", "user_id", r.UserID, "channel_id", toID, "err", retryErr)
 			return nil, nil, nil, errInternal
 		case duplicate:
-			return h.channelPhotoSendResponse(r, &req, toID, message, pts)
+			return h.channelPhotoSendResponse(r, &req, toID, message, pts, true)
 		}
 	}
 
@@ -1014,7 +1014,7 @@ func (h *handlers) sendChannelSticker(
 		h.notifyChannelPost(r.Ctx, channelID)
 	}
 	commitSentDraft(r, !duplicate)
-	return h.channelPhotoSendResponse(r, req, channelID, message, pts)
+	return h.channelPhotoSendResponse(r, req, channelID, message, pts, duplicate)
 }
 
 // sendChannelPhoto posts an assembled photo to a channel.
@@ -1077,7 +1077,7 @@ func (h *handlers) sendChannelPhoto(
 		h.notifyChannelPost(r.Ctx, channelID)
 	}
 	commitSentDraft(r, !duplicate)
-	return h.channelPhotoSendResponse(r, req, channelID, message, pts)
+	return h.channelPhotoSendResponse(r, req, channelID, message, pts, duplicate)
 }
 
 func (h *handlers) discardDemoGeneralChatPhoto(r *mtproto.Request, fileID int64, rateLimitCharges []store.RateLimitCharge) {
@@ -1097,6 +1097,7 @@ func (h *handlers) discardDemoGeneralChatPhoto(r *mtproto.Request, fileID int64,
 // those differ, and naming the wrong id renders the reply as a plain post.
 func (h *handlers) channelPhotoSendResponse(
 	r *mtproto.Request, req *tg.MessagesSendMediaRequest, channelID int64, message store.ChannelMessage, pts int,
+	replay bool,
 ) (bin.Encoder, *replyUpdate, func(), error) {
 	channels, err := h.loadChannels(r.Ctx, map[int64]bool{channelID: true}, r.UserID)
 	if err != nil {
@@ -1122,6 +1123,12 @@ func (h *handlers) channelPhotoSendResponse(
 	if err != nil {
 		h.log.Error("render channel photo message", "channel_id", channelID, "local_id", message.LocalID, "err", err)
 		return nil, nil, nil, errInternal
+	}
+	if replay {
+		if err := h.loadPostReactions(r.Ctx, channelID, r.UserID, !broadcast, messageTL); err != nil {
+			h.log.Error("load channel photo reactions", "channel_id", channelID, "local_id", message.LocalID, "err", err)
+			return nil, nil, nil, errInternal
+		}
 	}
 	return &tg.Updates{
 		Updates: []tg.UpdateClass{

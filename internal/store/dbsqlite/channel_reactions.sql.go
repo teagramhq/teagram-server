@@ -179,6 +179,10 @@ ORDER BY reaction.local_id;
 
 
 
+
+
+
+
 `
 
 type ChannelOwnReactionsByMessageIDsParams struct {
@@ -384,6 +388,98 @@ func (q *Queries) ChannelReactionParticipantForShare(ctx context.Context, arg Ch
 		&i.AvailableMinID,
 	)
 	return i, err
+}
+
+const channelReactionsByPosts = `-- name: ChannelReactionsByPosts :many
+WITH clock AS MATERIALIZED (
+    SELECT sqlite_now_unix_micros() AS now
+), requested AS MATERIALIZED (
+    
+    
+    SELECT max(CASE WHEN field = 1 THEN value END) AS channel_id,
+           max(CASE WHEN field = 2 THEN value END) AS local_id
+    FROM (
+        SELECT key AS position, 1 AS field, CAST(value AS INTEGER) AS value
+        FROM json_each(?2)
+        UNION ALL
+        SELECT key AS position, 2 AS field, CAST(value AS INTEGER) AS value
+        FROM json_each(?3)
+    )
+    GROUP BY position
+), visible AS MATERIALIZED (
+    
+    SELECT message.channel_id, message.local_id
+    FROM requested
+    CROSS JOIN channel_messages AS message
+      ON message.channel_id = requested.channel_id
+     AND message.local_id = requested.local_id
+    CROSS JOIN channels AS channel ON channel.id = message.channel_id
+    CROSS JOIN channel_participants AS participant
+      ON participant.channel_id = message.channel_id
+     AND participant.user_id = ?1
+    CROSS JOIN users AS viewer ON viewer.id = participant.user_id AND viewer.deleted_at IS NULL
+    WHERE message.action_type = 0
+      AND message.deleted = false
+      AND (message.expires_at IS NULL OR message.expires_at > (SELECT now FROM clock))
+      AND channel.deleted_at IS NULL
+      AND message.local_id > participant.available_min_id
+      AND (participant.banned_until IS NULL OR participant.banned_until <= (SELECT now FROM clock))
+)
+SELECT reaction.channel_id, reaction.local_id, reaction.reaction,
+       CAST(count(*) AS INTEGER) AS reaction_count,
+       CAST(count(*) FILTER (WHERE reaction.reactor_id = ?1) AS INTEGER) AS viewer_count
+FROM visible
+CROSS JOIN channel_message_reactions AS reaction
+  ON reaction.channel_id = visible.channel_id
+ AND reaction.local_id = visible.local_id
+GROUP BY reaction.channel_id, reaction.local_id, reaction.reaction
+ORDER BY reaction.channel_id, reaction.local_id, reaction.reaction;
+`
+
+type ChannelReactionsByPostsParams struct {
+	ViewerID   int64
+	ChannelIds []int64
+	LocalIds   []int64
+}
+
+type ChannelReactionsByPostsRow struct {
+	ChannelID     int64
+	LocalID       int64
+	Reaction      string
+	ReactionCount int64
+	ViewerCount   int64
+}
+
+// ChannelReactionsByPosts counts the reactions of posts in several channels
+// and how many of each are the viewer's, so a list of channels takes one
+// statement. The arrays pair by position. A post counts only while the viewer
+// is an unbanned member who can read it, checked in this statement because the
+// caller's own check may be older. Only a count of the viewer's own rows leaves
+// the store, never another reactor's identity.
+func (q *Queries) ChannelReactionsByPosts(ctx context.Context, arg ChannelReactionsByPostsParams) ([]ChannelReactionsByPostsRow, error) {
+	rows, err := q.db.QueryContext(ctx, channelReactionsByPosts, arg.ViewerID, arg.ChannelIds, arg.LocalIds)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ChannelReactionsByPostsRow
+	for rows.Next() {
+		var i ChannelReactionsByPostsRow
+		if err := rows.Scan(
+			&i.ChannelID,
+			&i.LocalID,
+			&i.Reaction,
+			&i.ReactionCount,
+			&i.ViewerCount,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
 }
 
 const deleteChannelMessageReaction = `-- name: DeleteChannelMessageReaction :exec

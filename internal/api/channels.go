@@ -948,6 +948,10 @@ func (h *handlers) sendChannelMessage(r *mtproto.Request, channelID int64, req *
 				h.log.Error("render channel retry message", "channel_id", channelID, "local_id", existing.LocalID, "err", err)
 				return nil, errInternal
 			}
+			if err = h.loadPostReactions(r.Ctx, channelID, r.UserID, !broadcast, message); err != nil {
+				h.log.Error("load channel retry reactions", "channel_id", channelID, "local_id", existing.LocalID, "err", err)
+				return nil, errInternal
+			}
 			return &tg.Updates{
 				Updates: []tg.UpdateClass{
 					&tg.UpdateMessageID{ID: int(existing.LocalID), RandomID: req.RandomID},
@@ -1033,6 +1037,12 @@ func (h *handlers) sendChannelMessage(r *mtproto.Request, channelID int64, req *
 	if err != nil {
 		h.log.Error("render channel message", "channel_id", channelID, "local_id", msg.LocalID, "err", err)
 		return nil, errInternal
+	}
+	if dup {
+		if err = h.loadPostReactions(r.Ctx, channelID, r.UserID, !broadcast, message); err != nil {
+			h.log.Error("load channel message reactions", "channel_id", channelID, "local_id", msg.LocalID, "err", err)
+			return nil, errInternal
+		}
 	}
 	return &tg.Updates{
 		Updates: []tg.UpdateClass{
