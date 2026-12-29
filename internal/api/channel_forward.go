@@ -20,8 +20,13 @@ import (
 var errSlowModeMultiMessages = rpcErr(400, "SLOWMODE_MULTI_MSGS_DISABLED")
 
 // unhashedPhotosError is DemoGeneralAdmit's refusal of a batch holding photos
-// with no content digest to count their repeats by.
-type unhashedPhotosError struct{ fileIDs []int64 }
+// with no content digest to count their repeats by. texts holds one entry per
+// post the batch would add and identities what is already known to repeat, so
+// the budgets can be read before the photos are.
+type unhashedPhotosError struct {
+	fileIDs           []int64
+	texts, identities []string
+}
 
 func (*unhashedPhotosError) Error() string { return "api: forwarded photos have no content digest" }
 
@@ -55,8 +60,11 @@ func (h *handlers) forwardToChannel(
 	posts, err = h.store.ForwardChannelMessages(r.Ctx, channelID, r.UserID, sources, req.RandomID, h.channelForwardOptions(r, nil))
 	if unhashed, ok := errors.AsType[*unhashedPhotosError](err); ok {
 		// The write found General and photos stored without a digest, and wrote
-		// nothing. Hash the ones it still had to post, outside its locks, then
-		// write again.
+		// nothing. If the budgets still take what it had to post, hash its
+		// photos, outside its locks, then write again, which charges them.
+		if err := h.checkDemoGeneralChatRateLimitBudgets(r, unhashed.texts, len(unhashed.texts), unhashed.identities...); err != nil {
+			return nil, nil, err
+		}
 		digests, hashErr := h.forwardPhotoDigests(r, unhashed.fileIDs)
 		if hashErr != nil {
 			return nil, nil, hashErr
@@ -131,7 +139,7 @@ func demoGeneralForwardAdmit(
 			return nil, err
 		}
 		if len(unhashed) > 0 {
-			return nil, &unhashedPhotosError{fileIDs: unhashed}
+			return nil, &unhashedPhotosError{fileIDs: unhashed, texts: texts, identities: identities}
 		}
 		return policy.charges(tailnet, texts, len(items), identities...), nil
 	}

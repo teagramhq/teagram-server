@@ -198,16 +198,22 @@ func setPostReactions(message tg.MessageClass, reactions []store.ChannelReaction
 func (h *handlers) loadPostReactions(
 	ctx context.Context, channelID, viewerID int64, canSeeList bool, posts ...tg.MessageClass,
 ) error {
-	refs := make([]store.ChannelPostRef, len(posts))
-	for i, post := range posts {
-		refs[i] = store.ChannelPostRef{ChannelID: channelID, LocalID: int64(post.GetID())}
+	ref := func(post tg.MessageClass) store.ChannelPostRef {
+		return store.ChannelPostRef{ChannelID: channelID, LocalID: int64(post.GetID())}
+	}
+	// A batch may answer one post twice, and a ref asked for twice is counted twice.
+	refs := make([]store.ChannelPostRef, 0, len(posts))
+	for _, post := range posts {
+		if !slices.Contains(refs, ref(post)) {
+			refs = append(refs, ref(post))
+		}
 	}
 	reactions, err := h.store.ChannelReactionsForPosts(ctx, viewerID, refs)
 	if err != nil {
 		return err
 	}
-	for i, post := range posts {
-		setPostReactions(post, reactions[refs[i]], canSeeList)
+	for _, post := range posts {
+		setPostReactions(post, reactions[ref(post)], canSeeList)
 	}
 	return nil
 }

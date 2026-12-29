@@ -677,6 +677,54 @@ func TestForwardIntoChannelRetry(t *testing.T) {
 	c.assertRefused(t, c.admin.ID, req, "PEER_ID_INVALID")
 }
 
+// A batch that repeats a random_id answers the one post twice, each with its
+// reactions counted once.
+func TestForwardIntoChannelRetryOfRepeatedRandomIDCountsReactionsOnce(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	s := openStore(t)
+	c := newForwardCast(t, s, false)
+	other := mustUser(t, s, "+15555662012")
+	text := chatText(t, s, c.admin.ID, other.ID, 1, "once", 0)
+	req := c.request(c.admin.ID, api.InputPeerUser(c.admin.ID, other.ID), text, text)
+	req.RandomID[1] = req.RandomID[0]
+
+	before := c.pts(t)
+	updates, err := c.forward(c.admin.ID, req)
+	if err != nil {
+		t.Fatalf("forward: %v", err)
+	}
+	var localID int
+	for _, update := range updates.Updates {
+		if up, ok := update.(*tg.UpdateNewChannelMessage); ok {
+			localID = up.Message.GetID()
+		}
+	}
+	if _, err = s.SetChannelMessageReaction(ctx, c.channel.ID, c.member.ID, int64(localID), "\U0001f44d"); err != nil {
+		t.Fatalf("react: %v", err)
+	}
+
+	retried, err := c.forward(c.admin.ID, req)
+	if err != nil {
+		t.Fatalf("retry: %v", err)
+	}
+	var counts []int
+	for _, update := range retried.Updates {
+		up, ok := update.(*tg.UpdateNewChannelMessage)
+		if !ok {
+			continue
+		}
+		message, ok := up.Message.(*tg.Message)
+		if !ok || len(message.Reactions.Results) != 1 {
+			t.Fatalf("retried post = %v, want one reaction", up.Message)
+		}
+		counts = append(counts, message.Reactions.Results[0].Count)
+	}
+	if !slices.Equal(counts, []int{1, 1}) || c.pts(t) != before+1 {
+		t.Fatalf("reaction counts = %v at pts %d, want [1 1] at %d", counts, c.pts(t), before+1)
+	}
+}
+
 func assertContainsMessageID(t *testing.T, updates *tg.Updates, randomIDs []int64, ids []int) {
 	t.Helper()
 	got := map[int64]int{}
@@ -1742,6 +1790,53 @@ func TestForwardOverMinuteLimitIntoDemoGeneralChatReadsNoBlob(t *testing.T) {
 		ID: ids, RandomID: randomIDs,
 	}, blobs)
 	rpcError(t, err, "FLOOD_WAIT_60")
+	if got := blobs.reads.Load(); got != 0 {
+		t.Errorf("blob reads = %d, want 0", got)
+	}
+	if after, err := s.ChannelState(ctx, general.ID); err != nil || after != before {
+		t.Fatalf("refused forward moved pts %d to %d: %v", before, after, err)
+	}
+}
+
+// A photo General's spent minute budget cannot take is refused before it is
+// read.
+func TestForwardPastSpentMinuteBudgetIntoDemoGeneralChatReadsNoBlob(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	s := openStore(t)
+	general := createGeneralChat(t, s)
+	other := mustUser(t, s, "+15555662108")
+	member := mustUser(t, s, "+15555662109")
+	if _, _, err := s.JoinChannelByUsername(ctx, general.ID, member.ID); err != nil {
+		t.Fatalf("join General: %v", err)
+	}
+	blobs := &readCountingBlobs{Store: newBlobs(t)}
+	forward := func(randomIDs []int64, ids ...int) error {
+		_, err := api.ForwardMessagesForTestWithDemoGeneralChat(s, member.ID, &tg.MessagesForwardMessagesRequest{
+			FromPeer: api.InputPeerUser(member.ID, other.ID), ToPeer: api.InputPeerChannel(member.ID, general.ID),
+			ID: ids, RandomID: randomIDs,
+		}, blobs)
+		return err
+	}
+	ids, randomIDs := make([]int, 0, 5), make([]int64, 0, 5)
+	for i := range int64(5) {
+		ids = append(ids, chatText(t, s, member.ID, other.ID, i+1, fmt.Sprintf("text %d", i), 0))
+		randomIDs = append(randomIDs, 9501+i)
+	}
+	if err := forward(randomIDs, ids...); err != nil {
+		t.Fatalf("five forwards: %v", err)
+	}
+	// The photo has no bytes in the blob store, so any read of it fails.
+	photo := chatText(t, s, member.ID, other.ID, 6, "", photoWithoutDigest(t, s, other.ID, 10).ID)
+	before, err := s.ChannelState(ctx, general.ID)
+	if err != nil {
+		t.Fatalf("General pts: %v", err)
+	}
+
+	err = forward([]int64{9506}, photo)
+	if wait, ok := tgerr.AsFloodWait(err); !ok || wait < time.Second || wait > time.Minute {
+		t.Fatalf("sixth forward = %v, want a flood wait of 1 to 60 seconds", err)
+	}
 	if got := blobs.reads.Load(); got != 0 {
 		t.Errorf("blob reads = %d, want 0", got)
 	}
