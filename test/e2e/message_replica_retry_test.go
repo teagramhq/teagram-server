@@ -310,7 +310,7 @@ func TestMessagingCatchUpAcrossReplicas(t *testing.T) {
 	collector := newUpdateCollector()
 	manager := updates.New(updates.Config{Handler: collector})
 	managerMiddleware := []telegram.Middleware{hook.UpdateHook(manager.Handle), hook.AffectedHook(manager)}
-	aClient := newReplicaClient(key, dcID, portA, aSession, manager, managerMiddleware)
+	aClient := newReplicaClient(key, dcID, portA, aSession, managerHandler{manager}, managerMiddleware)
 	type initialSession struct {
 		userID int64
 		state  *tg.UpdatesState
@@ -409,7 +409,7 @@ func TestMessagingCatchUpAcrossReplicas(t *testing.T) {
 	assertSingleOwnerMessage(t, ctx, st, aID, bID, text, false, 1)
 
 	aClientOnB := newReplicaClient(
-		key, dcID, portB, aSession, manager,
+		key, dcID, portB, aSession, managerHandler{manager},
 		managerMiddleware,
 	)
 	stopA2 := make(chan struct{})
