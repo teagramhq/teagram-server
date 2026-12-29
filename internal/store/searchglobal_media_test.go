@@ -865,3 +865,54 @@ func TestSearchGlobalMediaPagesScrambledDatesAboveTheFloor(t *testing.T) {
 		}
 	}
 }
+
+// A member who joined late finds no disappearing post below their floor and no
+// expired one, both when the join is older than the oldest date still alive and
+// when it is newer, with a hidden live post dated after the floor's post.
+func TestSearchGlobalMediaLateJoinerReadsOnlyLiveVisiblePosts(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	w := newMediaWorld(t)
+	const first = 1000
+	fileID := w.file(t, "doc")
+	exec := func(query string, args ...any) {
+		t.Helper()
+		if err := store.ExecStoreSQLForTest(ctx, w.s, query, args...); err != nil {
+			t.Fatalf("change state: %v", err)
+		}
+	}
+	exec(`UPDATE channel_state SET next_local_id = $1 WHERE channel_id = $2`, first+10, w.channel.ID)
+	exec(`UPDATE channels SET ttl_period = 86400 WHERE id = $1`, w.channel.ID)
+	now := time.Now().Truncate(time.Second)
+	for n, age := range []time.Duration{
+		time.Hour,        // hidden and live
+		48 * time.Hour,   // the floor's post, long expired
+		30 * time.Minute, // visible and live
+		25 * time.Hour,   // visible and expired
+		10 * time.Minute, // visible and live
+	} {
+		date := now.Add(-age)
+		exec(`INSERT INTO channel_messages (channel_id, local_id, from_id, date, message, file_id, ttl_period, expires_at)
+		      VALUES ($1, $2, $3, $4, 'fleeting', $5, 86400, $6)`,
+			w.channel.ID, first+n, w.other.ID, date, fileID, date.Add(24*time.Hour))
+	}
+	for _, tt := range []struct {
+		floor int64
+		want  []int64
+	}{
+		{floor: first + 1, want: []int64{first + 4, first + 2}},
+		{floor: first + 2, want: []int64{first + 4}},
+	} {
+		exec(`UPDATE channel_participants SET available_min_id = $1 WHERE channel_id = $2 AND user_id = $3`,
+			tt.floor, w.channel.ID, w.caller.ID)
+		var got []int64
+		for _, hit := range w.pages(t, store.MediaSearchFilterDocument, "", 1) {
+			if hit.PeerType == store.PeerTypeChannel && hitID(hit) >= first {
+				got = append(got, hitID(hit))
+			}
+		}
+		if !slices.Equal(got, tt.want) {
+			t.Errorf("floor %d: posts %v, want %v", tt.floor, got, tt.want)
+		}
+	}
+}

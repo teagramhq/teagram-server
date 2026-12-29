@@ -4,27 +4,30 @@ WITH lifetimes AS (
     UNION ALL SELECT 86400, sqlite_now_unix_micros() - 86400000000
     UNION ALL SELECT 604800, sqlite_now_unix_micros() - 604800000000
     UNION ALL SELECT 2592000, sqlite_now_unix_micros() - 2592000000000
+), late_joins AS MATERIALIZED (
+    -- Per channel joined late: the date of the post its history starts after.
+    SELECT member.channel_id AS channel_id,
+           (
+               SELECT floor_post.date
+               FROM channel_messages AS floor_post
+               WHERE floor_post.channel_id = member.channel_id
+                 AND floor_post.local_id >= member.available_min_id
+               ORDER BY floor_post.local_id
+               LIMIT 1
+           ) AS joined_at
+    FROM channel_participants AS member
+    WHERE member.user_id = sqlc.arg(owner_id)
+      AND member.available_min_id > 0
 ), floored_spans AS MATERIALIZED (
-    -- Per channel joined late and lifetime: the ids that can hold a hit.
+    -- Per channel joined late, for the lifetimes that began before the join:
+    -- the ids that can hold a hit.
     SELECT member.channel_id AS channel_id,
            lifetime.ttl_period AS ttl_period,
            lifetime.live_after AS live_after,
            coalesce(dated.skew, 0) AS skew,
-           -- Above the member's floor, and above every post already expired.
-           sqlite_greatest(
-               member.available_min_id,
-               coalesce((
-                   SELECT expired.local_id
-                   FROM channel_messages AS expired INDEXED BY channel_messages_history_date_idx
-                   WHERE expired.channel_id = member.channel_id
-                     AND expired.deleted = 0
-                     AND expired.ttl_period = lifetime.ttl_period
-                     AND lifetime.ttl_period <> 0
-                     AND expired.date < lifetime.live_after - coalesce(dated.skew, 0)
-                   ORDER BY expired.date DESC, expired.local_id DESC
-                   LIMIT 1
-               ), 0)
-           ) AS floor_id,
+           -- An expression, not the column: its affinity would keep the range off
+           -- the index on local_id + 0.
+           member.available_min_id + 0 AS floor_id,
            -- Every id above a post this far past the cursor is past it too.
            coalesce((
                SELECT newer.local_id
@@ -41,9 +44,11 @@ WITH lifetimes AS (
     JOIN users AS viewer ON viewer.id = member.user_id AND viewer.deleted_at IS NULL
     JOIN channels AS channel ON channel.id = member.channel_id AND channel.deleted_at IS NULL
     LEFT JOIN channel_post_date_skews AS dated ON dated.channel_id = member.channel_id
+    LEFT JOIN late_joins AS late ON late.channel_id = member.channel_id
     CROSS JOIN lifetimes AS lifetime
     WHERE member.user_id = sqlc.arg(owner_id)
       AND member.available_min_id > 0
+      AND NOT coalesce(lifetime.live_after >= late.joined_at, false)
       AND (member.banned_until IS NULL OR member.banned_until <= sqlite_now_unix_micros())
 ), photo_private_hits AS (
     SELECT hit.date AS date,
@@ -114,10 +119,11 @@ WITH lifetimes AS (
     FROM channel_participants AS member
     JOIN users AS viewer ON viewer.id = member.user_id AND viewer.deleted_at IS NULL
     JOIN channels AS channel ON channel.id = member.channel_id AND channel.deleted_at IS NULL
+    LEFT JOIN late_joins AS late ON late.channel_id = member.channel_id
     CROSS JOIN lifetimes AS lifetime
     CROSS JOIN channel_messages AS hit
     WHERE member.user_id = sqlc.arg(owner_id)
-      AND member.available_min_id = 0
+      AND (member.available_min_id = 0 OR lifetime.live_after >= late.joined_at)
       AND (member.banned_until IS NULL OR member.banned_until <= sqlite_now_unix_micros())
       AND hit.rowid IN (
           SELECT cm.rowid
@@ -128,6 +134,7 @@ WITH lifetimes AS (
             AND (cm.media_kinds & 1) <> 0
             AND cm.ttl_period = lifetime.ttl_period
             AND cm.date >= lifetime.live_after
+            AND cm.local_id + 0 > member.available_min_id
             AND sqlc.arg(want_photo)
             AND (cm.expires_at IS NULL OR cm.expires_at > sqlite_now_unix_micros())
             AND cm.date <= sqlc.arg(tie_hi)
@@ -298,10 +305,11 @@ WITH lifetimes AS (
     FROM channel_participants AS member
     JOIN users AS viewer ON viewer.id = member.user_id AND viewer.deleted_at IS NULL
     JOIN channels AS channel ON channel.id = member.channel_id AND channel.deleted_at IS NULL
+    LEFT JOIN late_joins AS late ON late.channel_id = member.channel_id
     CROSS JOIN lifetimes AS lifetime
     CROSS JOIN channel_messages AS hit
     WHERE member.user_id = sqlc.arg(owner_id)
-      AND member.available_min_id = 0
+      AND (member.available_min_id = 0 OR lifetime.live_after >= late.joined_at)
       AND (member.banned_until IS NULL OR member.banned_until <= sqlite_now_unix_micros())
       AND hit.rowid IN (
           SELECT cm.rowid
@@ -312,6 +320,7 @@ WITH lifetimes AS (
             AND (cm.media_kinds & 4) <> 0
             AND cm.ttl_period = lifetime.ttl_period
             AND cm.date >= lifetime.live_after
+            AND cm.local_id + 0 > member.available_min_id
             AND sqlc.arg(want_video)
             AND (sqlc.arg(want_photo) = false OR (cm.media_kinds & 1) = 0)
             AND (cm.expires_at IS NULL OR cm.expires_at > sqlite_now_unix_micros())

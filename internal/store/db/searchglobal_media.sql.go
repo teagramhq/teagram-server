@@ -18,27 +18,28 @@ WITH lifetimes AS (
     UNION ALL SELECT 86400, statement_timestamp() - make_interval(secs => 86400)
     UNION ALL SELECT 604800, statement_timestamp() - make_interval(secs => 604800)
     UNION ALL SELECT 2592000, statement_timestamp() - make_interval(secs => 2592000)
+), late_joins AS MATERIALIZED (
+    -- Per channel joined late: the date of the post its history starts after.
+    SELECT member.channel_id AS channel_id,
+           (
+               SELECT floor_post.date
+               FROM channel_messages AS floor_post
+               WHERE floor_post.channel_id = member.channel_id
+                 AND floor_post.local_id >= member.available_min_id
+               ORDER BY floor_post.local_id
+               LIMIT 1
+           ) AS joined_at
+    FROM channel_participants AS member
+    WHERE member.user_id = $2::bigint
+      AND member.available_min_id > 0
 ), floored_spans AS (
-    -- Per channel joined late and lifetime: the ids that can hold a hit.
+    -- Per channel joined late, for the lifetimes that began before the join:
+    -- the ids that can hold a hit.
     SELECT member.channel_id AS channel_id,
            lifetime.ttl_period AS ttl_period,
            lifetime.live_after AS live_after,
            coalesce(dated.skew, 0) * interval '1 microsecond' AS skew,
-           -- Above the member's floor, and above every post already expired.
-           greatest(
-               member.available_min_id,
-               coalesce((
-                   SELECT expired.local_id
-                   FROM channel_messages AS expired
-                   WHERE expired.channel_id = member.channel_id
-                     AND expired.deleted = false
-                     AND expired.ttl_period = lifetime.ttl_period
-                     AND lifetime.ttl_period <> 0
-                     AND expired.date < lifetime.live_after - coalesce(dated.skew, 0) * interval '1 microsecond'
-                   ORDER BY expired.date DESC, expired.local_id DESC
-                   LIMIT 1
-               ), 0)
-           ) AS floor_id,
+           member.available_min_id AS floor_id,
            -- Every id above a post this far past the cursor is past it too.
            coalesce((
                SELECT newer.local_id
@@ -46,8 +47,8 @@ WITH lifetimes AS (
                WHERE newer.channel_id = member.channel_id
                  AND newer.deleted = false
                  AND newer.ttl_period = lifetime.ttl_period
-                 AND $2::bool
-                 AND newer.date > $3::timestamptz + coalesce(dated.skew, 0) * interval '1 microsecond'
+                 AND $3::bool
+                 AND newer.date > $4::timestamptz + coalesce(dated.skew, 0) * interval '1 microsecond'
                ORDER BY newer.date, newer.local_id
                LIMIT 1
            ), 9223372036854775807) AS ceiling_id
@@ -55,9 +56,11 @@ WITH lifetimes AS (
     JOIN users AS viewer ON viewer.id = member.user_id AND viewer.deleted_at IS NULL
     JOIN channels AS channel ON channel.id = member.channel_id AND channel.deleted_at IS NULL
     LEFT JOIN channel_post_date_skews AS dated ON dated.channel_id = member.channel_id
+    LEFT JOIN late_joins AS late ON late.channel_id = member.channel_id
     CROSS JOIN lifetimes AS lifetime
-    WHERE member.user_id = $4::bigint
+    WHERE member.user_id = $2::bigint
       AND member.available_min_id > 0
+      AND NOT coalesce(lifetime.live_after >= late.joined_at, false)
       AND (member.banned_until IS NULL OR member.banned_until <= now())
 ), private_hits AS (
     SELECT hit.date AS date,
@@ -68,15 +71,15 @@ WITH lifetimes AS (
     CROSS JOIN LATERAL (
         SELECT m.date, m.peer_id, m.local_id
         FROM messages AS m
-        WHERE m.owner_id = $4::bigint
+        WHERE m.owner_id = $2::bigint
           AND m.peer_type = 1
           AND m.deleted = false
           AND (m.media_kinds & 2) <> 0
           AND m.ttl_period = lifetime.ttl_period
           AND m.date > lifetime.live_after
           AND (m.expires_at IS NULL OR m.expires_at > statement_timestamp())
-          AND m.date <= $3::timestamptz
-          AND ($2::bool = false
+          AND m.date <= $4::timestamptz
+          AND ($3::bool = false
                OR m.date < $5::timestamptz
                OR (1::smallint, m.peer_id, m.local_id)
                    < ($6::smallint, $7::bigint,
@@ -96,7 +99,7 @@ WITH lifetimes AS (
     CROSS JOIN LATERAL (
         SELECT m.date, m.local_id
         FROM messages AS m
-        WHERE m.owner_id = $4::bigint
+        WHERE m.owner_id = $2::bigint
           AND m.peer_type = 2
           AND m.peer_id = member.chat_id
           AND m.deleted = false
@@ -104,8 +107,8 @@ WITH lifetimes AS (
           AND m.ttl_period = lifetime.ttl_period
           AND m.date > lifetime.live_after
           AND (m.expires_at IS NULL OR m.expires_at > statement_timestamp())
-          AND m.date <= $3::timestamptz
-          AND ($2::bool = false
+          AND m.date <= $4::timestamptz
+          AND ($3::bool = false
                OR m.date < $5::timestamptz
                OR (2::smallint, m.peer_id, m.local_id)
                    < ($6::smallint, $7::bigint,
@@ -113,7 +116,7 @@ WITH lifetimes AS (
         ORDER BY m.date DESC, m.local_id DESC
         LIMIT $1::int
     ) AS hit
-    WHERE member.user_id = $4::bigint
+    WHERE member.user_id = $2::bigint
     ORDER BY hit.date DESC, member.chat_id DESC, hit.local_id DESC
     LIMIT $1::int
 ), post_hits AS (
@@ -124,6 +127,7 @@ WITH lifetimes AS (
     FROM channel_participants AS member
     JOIN users AS viewer ON viewer.id = member.user_id AND viewer.deleted_at IS NULL
     JOIN channels AS channel ON channel.id = member.channel_id AND channel.deleted_at IS NULL
+    LEFT JOIN late_joins AS late ON late.channel_id = member.channel_id
     CROSS JOIN lifetimes AS lifetime
     CROSS JOIN LATERAL (
         SELECT cm.date, cm.local_id
@@ -134,9 +138,10 @@ WITH lifetimes AS (
           AND (cm.media_kinds & 2) <> 0
           AND cm.ttl_period = lifetime.ttl_period
           AND cm.date >= lifetime.live_after
+          AND cm.local_id + 0 > member.available_min_id
           AND (cm.expires_at IS NULL OR cm.expires_at > statement_timestamp())
-          AND cm.date <= $3::timestamptz
-          AND ($2::bool = false
+          AND cm.date <= $4::timestamptz
+          AND ($3::bool = false
                OR cm.date < $5::timestamptz
                OR (3::smallint, cm.channel_id, cm.local_id)
                    < ($6::smallint, $7::bigint,
@@ -144,8 +149,8 @@ WITH lifetimes AS (
         ORDER BY cm.date DESC, cm.local_id DESC
         LIMIT $1::int
     ) AS hit
-    WHERE member.user_id = $4::bigint
-      AND member.available_min_id = 0
+    WHERE member.user_id = $2::bigint
+      AND (member.available_min_id = 0 OR lifetime.live_after >= late.joined_at)
       AND (member.banned_until IS NULL OR member.banned_until <= now())
     ORDER BY hit.date DESC, member.channel_id DESC, hit.local_id DESC
     LIMIT $1::int
@@ -182,8 +187,8 @@ WITH lifetimes AS (
               AND (cm.expires_at IS NULL OR cm.expires_at > statement_timestamp())
               -- Not indexable: the ids carry these ranges, never a date index.
               AND cm.date + interval '0' >= span.live_after
-              AND cm.date + interval '0' <= $3::timestamptz
-              AND ($2::bool = false
+              AND cm.date + interval '0' <= $4::timestamptz
+              AND ($3::bool = false
                    OR cm.date + interval '0' < $5::timestamptz
                    OR (3::smallint, cm.channel_id, cm.local_id)
                        < ($6::smallint, $7::bigint,
@@ -211,8 +216,8 @@ WITH lifetimes AS (
           AND (cm.expires_at IS NULL OR cm.expires_at > statement_timestamp())
           -- Not indexable: the ids carry these ranges, never a date index.
           AND cm.date + interval '0' >= edge.live_after
-          AND cm.date + interval '0' <= $3::timestamptz
-          AND ($2::bool = false
+          AND cm.date + interval '0' <= $4::timestamptz
+          AND ($3::bool = false
                OR cm.date + interval '0' < $5::timestamptz
                OR (3::smallint, cm.channel_id, cm.local_id)
                    < ($6::smallint, $7::bigint,
@@ -241,9 +246,9 @@ LIMIT $1::int
 
 type SearchGlobalDocumentsParams struct {
 	Lim            int32
+	OwnerID        int64
 	HasCursor      bool
 	TieHi          pgtype.Timestamptz
-	OwnerID        int64
 	TieLo          pgtype.Timestamptz
 	OffsetPeerType int16
 	OffsetPeerID   int64
@@ -275,24 +280,32 @@ type SearchGlobalDocumentsRow struct {
 // passes a date past every row.
 //
 // A member whose history starts late has hidden posts below their floor, and a
-// date range cannot leave them out: a post's date is when its transaction began
-// and its id comes later, so dates run slightly out of id order. Those channels
-// are read by id above the floor, from partial indexes keyed by id, so no hidden
-// post is read however the dates fall. Those indexes hold local_id + 0, so that
-// the range can come from them only, never from the primary key with the kind
-// filtered afterwards. channel_post_date_skews keeps the
-// furthest a post has ever been dated behind an earlier one. So the newest
-// matching ids are taken first; no id can outrank them once it is older than the
-// oldest date among them by more than that skew; and the ids above that bound
-// are ordered by date. The channel's date index turns each date into an id bound
-// with one row, also above the expired posts and, behind a cursor, below the
+// date range alone cannot leave them out: a post's date is when its transaction
+// began and its id comes later, so dates run slightly out of id order.
+// channel_post_date_skews keeps the furthest a post has ever been dated behind
+// an earlier one. So a late join reads each lifetime one of two ways, by the
+// date of the post it joined after.
+//
+// A lifetime whose oldest live date is no older than that post is read by date,
+// as for a member who sees all, above the floor. The only hidden posts in the
+// range are dated within one skew of its start, and no expired one is in it.
+//
+// The other lifetimes, the one that never expires among them, are read by id
+// above the floor, from partial indexes keyed by id, so no hidden post is read
+// however the dates fall. Every expired post there is dated within one skew of
+// the oldest live date. Those indexes hold local_id + 0, so that the range can
+// come from them only, never from the primary key with the kind filtered
+// afterwards. The newest matching ids are taken first; no id can outrank them
+// once it is older than the oldest date among them by more than the skew; and
+// the ids above that bound are ordered by date. The channel's date index turns
+// each date into an id bound with one row and, behind a cursor, stays below the
 // posts already served.
 func (q *Queries) SearchGlobalDocuments(ctx context.Context, arg SearchGlobalDocumentsParams) ([]SearchGlobalDocumentsRow, error) {
 	rows, err := q.db.Query(ctx, searchGlobalDocuments,
 		arg.Lim,
+		arg.OwnerID,
 		arg.HasCursor,
 		arg.TieHi,
-		arg.OwnerID,
 		arg.TieLo,
 		arg.OffsetPeerType,
 		arg.OffsetPeerID,
@@ -327,27 +340,28 @@ WITH lifetimes AS (
     UNION ALL SELECT 86400, statement_timestamp() - make_interval(secs => 86400)
     UNION ALL SELECT 604800, statement_timestamp() - make_interval(secs => 604800)
     UNION ALL SELECT 2592000, statement_timestamp() - make_interval(secs => 2592000)
+), late_joins AS MATERIALIZED (
+    -- Per channel joined late: the date of the post its history starts after.
+    SELECT member.channel_id AS channel_id,
+           (
+               SELECT floor_post.date
+               FROM channel_messages AS floor_post
+               WHERE floor_post.channel_id = member.channel_id
+                 AND floor_post.local_id >= member.available_min_id
+               ORDER BY floor_post.local_id
+               LIMIT 1
+           ) AS joined_at
+    FROM channel_participants AS member
+    WHERE member.user_id = $2::bigint
+      AND member.available_min_id > 0
 ), floored_spans AS (
-    -- Per channel joined late and lifetime: the ids that can hold a hit.
+    -- Per channel joined late, for the lifetimes that began before the join:
+    -- the ids that can hold a hit.
     SELECT member.channel_id AS channel_id,
            lifetime.ttl_period AS ttl_period,
            lifetime.live_after AS live_after,
            coalesce(dated.skew, 0) * interval '1 microsecond' AS skew,
-           -- Above the member's floor, and above every post already expired.
-           greatest(
-               member.available_min_id,
-               coalesce((
-                   SELECT expired.local_id
-                   FROM channel_messages AS expired
-                   WHERE expired.channel_id = member.channel_id
-                     AND expired.deleted = false
-                     AND expired.ttl_period = lifetime.ttl_period
-                     AND lifetime.ttl_period <> 0
-                     AND expired.date < lifetime.live_after - coalesce(dated.skew, 0) * interval '1 microsecond'
-                   ORDER BY expired.date DESC, expired.local_id DESC
-                   LIMIT 1
-               ), 0)
-           ) AS floor_id,
+           member.available_min_id AS floor_id,
            -- Every id above a post this far past the cursor is past it too.
            coalesce((
                SELECT newer.local_id
@@ -355,8 +369,8 @@ WITH lifetimes AS (
                WHERE newer.channel_id = member.channel_id
                  AND newer.deleted = false
                  AND newer.ttl_period = lifetime.ttl_period
-                 AND $2::bool
-                 AND newer.date > $3::timestamptz + coalesce(dated.skew, 0) * interval '1 microsecond'
+                 AND $3::bool
+                 AND newer.date > $4::timestamptz + coalesce(dated.skew, 0) * interval '1 microsecond'
                ORDER BY newer.date, newer.local_id
                LIMIT 1
            ), 9223372036854775807) AS ceiling_id
@@ -364,9 +378,11 @@ WITH lifetimes AS (
     JOIN users AS viewer ON viewer.id = member.user_id AND viewer.deleted_at IS NULL
     JOIN channels AS channel ON channel.id = member.channel_id AND channel.deleted_at IS NULL
     LEFT JOIN channel_post_date_skews AS dated ON dated.channel_id = member.channel_id
+    LEFT JOIN late_joins AS late ON late.channel_id = member.channel_id
     CROSS JOIN lifetimes AS lifetime
-    WHERE member.user_id = $4::bigint
+    WHERE member.user_id = $2::bigint
       AND member.available_min_id > 0
+      AND NOT coalesce(lifetime.live_after >= late.joined_at, false)
       AND (member.banned_until IS NULL OR member.banned_until <= now())
 ), private_hits AS (
     SELECT hit.date AS date,
@@ -377,15 +393,15 @@ WITH lifetimes AS (
     CROSS JOIN LATERAL (
         SELECT m.date, m.peer_id, m.local_id
         FROM messages AS m
-        WHERE m.owner_id = $4::bigint
+        WHERE m.owner_id = $2::bigint
           AND m.peer_type = 1
           AND m.deleted = false
           AND (m.media_kinds & 8) <> 0
           AND m.ttl_period = lifetime.ttl_period
           AND m.date > lifetime.live_after
           AND (m.expires_at IS NULL OR m.expires_at > statement_timestamp())
-          AND m.date <= $3::timestamptz
-          AND ($2::bool = false
+          AND m.date <= $4::timestamptz
+          AND ($3::bool = false
                OR m.date < $5::timestamptz
                OR (1::smallint, m.peer_id, m.local_id)
                    < ($6::smallint, $7::bigint,
@@ -405,7 +421,7 @@ WITH lifetimes AS (
     CROSS JOIN LATERAL (
         SELECT m.date, m.local_id
         FROM messages AS m
-        WHERE m.owner_id = $4::bigint
+        WHERE m.owner_id = $2::bigint
           AND m.peer_type = 2
           AND m.peer_id = member.chat_id
           AND m.deleted = false
@@ -413,8 +429,8 @@ WITH lifetimes AS (
           AND m.ttl_period = lifetime.ttl_period
           AND m.date > lifetime.live_after
           AND (m.expires_at IS NULL OR m.expires_at > statement_timestamp())
-          AND m.date <= $3::timestamptz
-          AND ($2::bool = false
+          AND m.date <= $4::timestamptz
+          AND ($3::bool = false
                OR m.date < $5::timestamptz
                OR (2::smallint, m.peer_id, m.local_id)
                    < ($6::smallint, $7::bigint,
@@ -422,7 +438,7 @@ WITH lifetimes AS (
         ORDER BY m.date DESC, m.local_id DESC
         LIMIT $1::int
     ) AS hit
-    WHERE member.user_id = $4::bigint
+    WHERE member.user_id = $2::bigint
     ORDER BY hit.date DESC, member.chat_id DESC, hit.local_id DESC
     LIMIT $1::int
 ), post_hits AS (
@@ -433,6 +449,7 @@ WITH lifetimes AS (
     FROM channel_participants AS member
     JOIN users AS viewer ON viewer.id = member.user_id AND viewer.deleted_at IS NULL
     JOIN channels AS channel ON channel.id = member.channel_id AND channel.deleted_at IS NULL
+    LEFT JOIN late_joins AS late ON late.channel_id = member.channel_id
     CROSS JOIN lifetimes AS lifetime
     CROSS JOIN LATERAL (
         SELECT cm.date, cm.local_id
@@ -443,9 +460,10 @@ WITH lifetimes AS (
           AND (cm.media_kinds & 8) <> 0
           AND cm.ttl_period = lifetime.ttl_period
           AND cm.date >= lifetime.live_after
+          AND cm.local_id + 0 > member.available_min_id
           AND (cm.expires_at IS NULL OR cm.expires_at > statement_timestamp())
-          AND cm.date <= $3::timestamptz
-          AND ($2::bool = false
+          AND cm.date <= $4::timestamptz
+          AND ($3::bool = false
                OR cm.date < $5::timestamptz
                OR (3::smallint, cm.channel_id, cm.local_id)
                    < ($6::smallint, $7::bigint,
@@ -453,8 +471,8 @@ WITH lifetimes AS (
         ORDER BY cm.date DESC, cm.local_id DESC
         LIMIT $1::int
     ) AS hit
-    WHERE member.user_id = $4::bigint
-      AND member.available_min_id = 0
+    WHERE member.user_id = $2::bigint
+      AND (member.available_min_id = 0 OR lifetime.live_after >= late.joined_at)
       AND (member.banned_until IS NULL OR member.banned_until <= now())
     ORDER BY hit.date DESC, member.channel_id DESC, hit.local_id DESC
     LIMIT $1::int
@@ -491,8 +509,8 @@ WITH lifetimes AS (
               AND (cm.expires_at IS NULL OR cm.expires_at > statement_timestamp())
               -- Not indexable: the ids carry these ranges, never a date index.
               AND cm.date + interval '0' >= span.live_after
-              AND cm.date + interval '0' <= $3::timestamptz
-              AND ($2::bool = false
+              AND cm.date + interval '0' <= $4::timestamptz
+              AND ($3::bool = false
                    OR cm.date + interval '0' < $5::timestamptz
                    OR (3::smallint, cm.channel_id, cm.local_id)
                        < ($6::smallint, $7::bigint,
@@ -520,8 +538,8 @@ WITH lifetimes AS (
           AND (cm.expires_at IS NULL OR cm.expires_at > statement_timestamp())
           -- Not indexable: the ids carry these ranges, never a date index.
           AND cm.date + interval '0' >= edge.live_after
-          AND cm.date + interval '0' <= $3::timestamptz
-          AND ($2::bool = false
+          AND cm.date + interval '0' <= $4::timestamptz
+          AND ($3::bool = false
                OR cm.date + interval '0' < $5::timestamptz
                OR (3::smallint, cm.channel_id, cm.local_id)
                    < ($6::smallint, $7::bigint,
@@ -550,9 +568,9 @@ LIMIT $1::int
 
 type SearchGlobalGifsParams struct {
 	Lim            int32
+	OwnerID        int64
 	HasCursor      bool
 	TieHi          pgtype.Timestamptz
-	OwnerID        int64
 	TieLo          pgtype.Timestamptz
 	OffsetPeerType int16
 	OffsetPeerID   int64
@@ -569,9 +587,9 @@ type SearchGlobalGifsRow struct {
 func (q *Queries) SearchGlobalGifs(ctx context.Context, arg SearchGlobalGifsParams) ([]SearchGlobalGifsRow, error) {
 	rows, err := q.db.Query(ctx, searchGlobalGifs,
 		arg.Lim,
+		arg.OwnerID,
 		arg.HasCursor,
 		arg.TieHi,
-		arg.OwnerID,
 		arg.TieLo,
 		arg.OffsetPeerType,
 		arg.OffsetPeerID,
@@ -606,27 +624,28 @@ WITH lifetimes AS (
     UNION ALL SELECT 86400, statement_timestamp() - make_interval(secs => 86400)
     UNION ALL SELECT 604800, statement_timestamp() - make_interval(secs => 604800)
     UNION ALL SELECT 2592000, statement_timestamp() - make_interval(secs => 2592000)
+), late_joins AS MATERIALIZED (
+    -- Per channel joined late: the date of the post its history starts after.
+    SELECT member.channel_id AS channel_id,
+           (
+               SELECT floor_post.date
+               FROM channel_messages AS floor_post
+               WHERE floor_post.channel_id = member.channel_id
+                 AND floor_post.local_id >= member.available_min_id
+               ORDER BY floor_post.local_id
+               LIMIT 1
+           ) AS joined_at
+    FROM channel_participants AS member
+    WHERE member.user_id = $2::bigint
+      AND member.available_min_id > 0
 ), floored_spans AS (
-    -- Per channel joined late and lifetime: the ids that can hold a hit.
+    -- Per channel joined late, for the lifetimes that began before the join:
+    -- the ids that can hold a hit.
     SELECT member.channel_id AS channel_id,
            lifetime.ttl_period AS ttl_period,
            lifetime.live_after AS live_after,
            coalesce(dated.skew, 0) * interval '1 microsecond' AS skew,
-           -- Above the member's floor, and above every post already expired.
-           greatest(
-               member.available_min_id,
-               coalesce((
-                   SELECT expired.local_id
-                   FROM channel_messages AS expired
-                   WHERE expired.channel_id = member.channel_id
-                     AND expired.deleted = false
-                     AND expired.ttl_period = lifetime.ttl_period
-                     AND lifetime.ttl_period <> 0
-                     AND expired.date < lifetime.live_after - coalesce(dated.skew, 0) * interval '1 microsecond'
-                   ORDER BY expired.date DESC, expired.local_id DESC
-                   LIMIT 1
-               ), 0)
-           ) AS floor_id,
+           member.available_min_id AS floor_id,
            -- Every id above a post this far past the cursor is past it too.
            coalesce((
                SELECT newer.local_id
@@ -634,8 +653,8 @@ WITH lifetimes AS (
                WHERE newer.channel_id = member.channel_id
                  AND newer.deleted = false
                  AND newer.ttl_period = lifetime.ttl_period
-                 AND $2::bool
-                 AND newer.date > $3::timestamptz + coalesce(dated.skew, 0) * interval '1 microsecond'
+                 AND $3::bool
+                 AND newer.date > $4::timestamptz + coalesce(dated.skew, 0) * interval '1 microsecond'
                ORDER BY newer.date, newer.local_id
                LIMIT 1
            ), 9223372036854775807) AS ceiling_id
@@ -643,9 +662,11 @@ WITH lifetimes AS (
     JOIN users AS viewer ON viewer.id = member.user_id AND viewer.deleted_at IS NULL
     JOIN channels AS channel ON channel.id = member.channel_id AND channel.deleted_at IS NULL
     LEFT JOIN channel_post_date_skews AS dated ON dated.channel_id = member.channel_id
+    LEFT JOIN late_joins AS late ON late.channel_id = member.channel_id
     CROSS JOIN lifetimes AS lifetime
-    WHERE member.user_id = $4::bigint
+    WHERE member.user_id = $2::bigint
       AND member.available_min_id > 0
+      AND NOT coalesce(lifetime.live_after >= late.joined_at, false)
       AND (member.banned_until IS NULL OR member.banned_until <= now())
 ), private_hits AS (
     SELECT hit.date AS date,
@@ -656,15 +677,15 @@ WITH lifetimes AS (
     CROSS JOIN LATERAL (
         SELECT m.date, m.peer_id, m.local_id
         FROM messages AS m
-        WHERE m.owner_id = $4::bigint
+        WHERE m.owner_id = $2::bigint
           AND m.peer_type = 1
           AND m.deleted = false
           AND m.message ~* '(^|[^[:alnum:]_@])(([[:alpha:]][[:alnum:]+.-]*://|www[.])[^[:space:]]+|[[:alnum:]-]+[.][[:alpha:]]{2,}(:[0-9]{1,5})?(/[[:graph:]]*)?)' -- noqa: LT05
           AND m.ttl_period = lifetime.ttl_period
           AND m.date > lifetime.live_after
           AND (m.expires_at IS NULL OR m.expires_at > statement_timestamp())
-          AND m.date <= $3::timestamptz
-          AND ($2::bool = false
+          AND m.date <= $4::timestamptz
+          AND ($3::bool = false
                OR m.date < $5::timestamptz
                OR (1::smallint, m.peer_id, m.local_id)
                    < ($6::smallint, $7::bigint,
@@ -684,7 +705,7 @@ WITH lifetimes AS (
     CROSS JOIN LATERAL (
         SELECT m.date, m.local_id
         FROM messages AS m
-        WHERE m.owner_id = $4::bigint
+        WHERE m.owner_id = $2::bigint
           AND m.peer_type = 2
           AND m.peer_id = member.chat_id
           AND m.deleted = false
@@ -692,8 +713,8 @@ WITH lifetimes AS (
           AND m.ttl_period = lifetime.ttl_period
           AND m.date > lifetime.live_after
           AND (m.expires_at IS NULL OR m.expires_at > statement_timestamp())
-          AND m.date <= $3::timestamptz
-          AND ($2::bool = false
+          AND m.date <= $4::timestamptz
+          AND ($3::bool = false
                OR m.date < $5::timestamptz
                OR (2::smallint, m.peer_id, m.local_id)
                    < ($6::smallint, $7::bigint,
@@ -701,7 +722,7 @@ WITH lifetimes AS (
         ORDER BY m.date DESC, m.local_id DESC
         LIMIT $1::int
     ) AS hit
-    WHERE member.user_id = $4::bigint
+    WHERE member.user_id = $2::bigint
     ORDER BY hit.date DESC, member.chat_id DESC, hit.local_id DESC
     LIMIT $1::int
 ), post_hits AS (
@@ -712,6 +733,7 @@ WITH lifetimes AS (
     FROM channel_participants AS member
     JOIN users AS viewer ON viewer.id = member.user_id AND viewer.deleted_at IS NULL
     JOIN channels AS channel ON channel.id = member.channel_id AND channel.deleted_at IS NULL
+    LEFT JOIN late_joins AS late ON late.channel_id = member.channel_id
     CROSS JOIN lifetimes AS lifetime
     CROSS JOIN LATERAL (
         SELECT cm.date, cm.local_id
@@ -722,9 +744,10 @@ WITH lifetimes AS (
           AND cm.message ~* '(^|[^[:alnum:]_@])(([[:alpha:]][[:alnum:]+.-]*://|www[.])[^[:space:]]+|[[:alnum:]-]+[.][[:alpha:]]{2,}(:[0-9]{1,5})?(/[[:graph:]]*)?)' -- noqa: LT05
           AND cm.ttl_period = lifetime.ttl_period
           AND cm.date >= lifetime.live_after
+          AND cm.local_id + 0 > member.available_min_id
           AND (cm.expires_at IS NULL OR cm.expires_at > statement_timestamp())
-          AND cm.date <= $3::timestamptz
-          AND ($2::bool = false
+          AND cm.date <= $4::timestamptz
+          AND ($3::bool = false
                OR cm.date < $5::timestamptz
                OR (3::smallint, cm.channel_id, cm.local_id)
                    < ($6::smallint, $7::bigint,
@@ -732,8 +755,8 @@ WITH lifetimes AS (
         ORDER BY cm.date DESC, cm.local_id DESC
         LIMIT $1::int
     ) AS hit
-    WHERE member.user_id = $4::bigint
-      AND member.available_min_id = 0
+    WHERE member.user_id = $2::bigint
+      AND (member.available_min_id = 0 OR lifetime.live_after >= late.joined_at)
       AND (member.banned_until IS NULL OR member.banned_until <= now())
     ORDER BY hit.date DESC, member.channel_id DESC, hit.local_id DESC
     LIMIT $1::int
@@ -770,8 +793,8 @@ WITH lifetimes AS (
               AND (cm.expires_at IS NULL OR cm.expires_at > statement_timestamp())
               -- Not indexable: the ids carry these ranges, never a date index.
               AND cm.date + interval '0' >= span.live_after
-              AND cm.date + interval '0' <= $3::timestamptz
-              AND ($2::bool = false
+              AND cm.date + interval '0' <= $4::timestamptz
+              AND ($3::bool = false
                    OR cm.date + interval '0' < $5::timestamptz
                    OR (3::smallint, cm.channel_id, cm.local_id)
                        < ($6::smallint, $7::bigint,
@@ -799,8 +822,8 @@ WITH lifetimes AS (
           AND (cm.expires_at IS NULL OR cm.expires_at > statement_timestamp())
           -- Not indexable: the ids carry these ranges, never a date index.
           AND cm.date + interval '0' >= edge.live_after
-          AND cm.date + interval '0' <= $3::timestamptz
-          AND ($2::bool = false
+          AND cm.date + interval '0' <= $4::timestamptz
+          AND ($3::bool = false
                OR cm.date + interval '0' < $5::timestamptz
                OR (3::smallint, cm.channel_id, cm.local_id)
                    < ($6::smallint, $7::bigint,
@@ -829,9 +852,9 @@ LIMIT $1::int
 
 type SearchGlobalLinksParams struct {
 	Lim            int32
+	OwnerID        int64
 	HasCursor      bool
 	TieHi          pgtype.Timestamptz
-	OwnerID        int64
 	TieLo          pgtype.Timestamptz
 	OffsetPeerType int16
 	OffsetPeerID   int64
@@ -848,9 +871,9 @@ type SearchGlobalLinksRow struct {
 func (q *Queries) SearchGlobalLinks(ctx context.Context, arg SearchGlobalLinksParams) ([]SearchGlobalLinksRow, error) {
 	rows, err := q.db.Query(ctx, searchGlobalLinks,
 		arg.Lim,
+		arg.OwnerID,
 		arg.HasCursor,
 		arg.TieHi,
-		arg.OwnerID,
 		arg.TieLo,
 		arg.OffsetPeerType,
 		arg.OffsetPeerID,
@@ -1239,27 +1262,28 @@ WITH lifetimes AS (
     UNION ALL SELECT 86400, statement_timestamp() - make_interval(secs => 86400)
     UNION ALL SELECT 604800, statement_timestamp() - make_interval(secs => 604800)
     UNION ALL SELECT 2592000, statement_timestamp() - make_interval(secs => 2592000)
+), late_joins AS MATERIALIZED (
+    -- Per channel joined late: the date of the post its history starts after.
+    SELECT member.channel_id AS channel_id,
+           (
+               SELECT floor_post.date
+               FROM channel_messages AS floor_post
+               WHERE floor_post.channel_id = member.channel_id
+                 AND floor_post.local_id >= member.available_min_id
+               ORDER BY floor_post.local_id
+               LIMIT 1
+           ) AS joined_at
+    FROM channel_participants AS member
+    WHERE member.user_id = $2::bigint
+      AND member.available_min_id > 0
 ), floored_spans AS (
-    -- Per channel joined late and lifetime: the ids that can hold a hit.
+    -- Per channel joined late, for the lifetimes that began before the join:
+    -- the ids that can hold a hit.
     SELECT member.channel_id AS channel_id,
            lifetime.ttl_period AS ttl_period,
            lifetime.live_after AS live_after,
            coalesce(dated.skew, 0) * interval '1 microsecond' AS skew,
-           -- Above the member's floor, and above every post already expired.
-           greatest(
-               member.available_min_id,
-               coalesce((
-                   SELECT expired.local_id
-                   FROM channel_messages AS expired
-                   WHERE expired.channel_id = member.channel_id
-                     AND expired.deleted = false
-                     AND expired.ttl_period = lifetime.ttl_period
-                     AND lifetime.ttl_period <> 0
-                     AND expired.date < lifetime.live_after - coalesce(dated.skew, 0) * interval '1 microsecond'
-                   ORDER BY expired.date DESC, expired.local_id DESC
-                   LIMIT 1
-               ), 0)
-           ) AS floor_id,
+           member.available_min_id AS floor_id,
            -- Every id above a post this far past the cursor is past it too.
            coalesce((
                SELECT newer.local_id
@@ -1267,8 +1291,8 @@ WITH lifetimes AS (
                WHERE newer.channel_id = member.channel_id
                  AND newer.deleted = false
                  AND newer.ttl_period = lifetime.ttl_period
-                 AND $2::bool
-                 AND newer.date > $3::timestamptz + coalesce(dated.skew, 0) * interval '1 microsecond'
+                 AND $3::bool
+                 AND newer.date > $4::timestamptz + coalesce(dated.skew, 0) * interval '1 microsecond'
                ORDER BY newer.date, newer.local_id
                LIMIT 1
            ), 9223372036854775807) AS ceiling_id
@@ -1276,9 +1300,11 @@ WITH lifetimes AS (
     JOIN users AS viewer ON viewer.id = member.user_id AND viewer.deleted_at IS NULL
     JOIN channels AS channel ON channel.id = member.channel_id AND channel.deleted_at IS NULL
     LEFT JOIN channel_post_date_skews AS dated ON dated.channel_id = member.channel_id
+    LEFT JOIN late_joins AS late ON late.channel_id = member.channel_id
     CROSS JOIN lifetimes AS lifetime
-    WHERE member.user_id = $4::bigint
+    WHERE member.user_id = $2::bigint
       AND member.available_min_id > 0
+      AND NOT coalesce(lifetime.live_after >= late.joined_at, false)
       AND (member.banned_until IS NULL OR member.banned_until <= now())
 ), private_hits AS (
     SELECT hit.date AS date,
@@ -1289,15 +1315,15 @@ WITH lifetimes AS (
     CROSS JOIN LATERAL (
         SELECT m.date, m.peer_id, m.local_id
         FROM messages AS m
-        WHERE m.owner_id = $4::bigint
+        WHERE m.owner_id = $2::bigint
           AND m.peer_type = 1
           AND m.deleted = false
           AND (m.media_kinds & 64) <> 0
           AND m.ttl_period = lifetime.ttl_period
           AND m.date > lifetime.live_after
           AND (m.expires_at IS NULL OR m.expires_at > statement_timestamp())
-          AND m.date <= $3::timestamptz
-          AND ($2::bool = false
+          AND m.date <= $4::timestamptz
+          AND ($3::bool = false
                OR m.date < $5::timestamptz
                OR (1::smallint, m.peer_id, m.local_id)
                    < ($6::smallint, $7::bigint,
@@ -1317,7 +1343,7 @@ WITH lifetimes AS (
     CROSS JOIN LATERAL (
         SELECT m.date, m.local_id
         FROM messages AS m
-        WHERE m.owner_id = $4::bigint
+        WHERE m.owner_id = $2::bigint
           AND m.peer_type = 2
           AND m.peer_id = member.chat_id
           AND m.deleted = false
@@ -1325,8 +1351,8 @@ WITH lifetimes AS (
           AND m.ttl_period = lifetime.ttl_period
           AND m.date > lifetime.live_after
           AND (m.expires_at IS NULL OR m.expires_at > statement_timestamp())
-          AND m.date <= $3::timestamptz
-          AND ($2::bool = false
+          AND m.date <= $4::timestamptz
+          AND ($3::bool = false
                OR m.date < $5::timestamptz
                OR (2::smallint, m.peer_id, m.local_id)
                    < ($6::smallint, $7::bigint,
@@ -1334,7 +1360,7 @@ WITH lifetimes AS (
         ORDER BY m.date DESC, m.local_id DESC
         LIMIT $1::int
     ) AS hit
-    WHERE member.user_id = $4::bigint
+    WHERE member.user_id = $2::bigint
     ORDER BY hit.date DESC, member.chat_id DESC, hit.local_id DESC
     LIMIT $1::int
 ), post_hits AS (
@@ -1345,6 +1371,7 @@ WITH lifetimes AS (
     FROM channel_participants AS member
     JOIN users AS viewer ON viewer.id = member.user_id AND viewer.deleted_at IS NULL
     JOIN channels AS channel ON channel.id = member.channel_id AND channel.deleted_at IS NULL
+    LEFT JOIN late_joins AS late ON late.channel_id = member.channel_id
     CROSS JOIN lifetimes AS lifetime
     CROSS JOIN LATERAL (
         SELECT cm.date, cm.local_id
@@ -1355,9 +1382,10 @@ WITH lifetimes AS (
           AND (cm.media_kinds & 64) <> 0
           AND cm.ttl_period = lifetime.ttl_period
           AND cm.date >= lifetime.live_after
+          AND cm.local_id + 0 > member.available_min_id
           AND (cm.expires_at IS NULL OR cm.expires_at > statement_timestamp())
-          AND cm.date <= $3::timestamptz
-          AND ($2::bool = false
+          AND cm.date <= $4::timestamptz
+          AND ($3::bool = false
                OR cm.date < $5::timestamptz
                OR (3::smallint, cm.channel_id, cm.local_id)
                    < ($6::smallint, $7::bigint,
@@ -1365,8 +1393,8 @@ WITH lifetimes AS (
         ORDER BY cm.date DESC, cm.local_id DESC
         LIMIT $1::int
     ) AS hit
-    WHERE member.user_id = $4::bigint
-      AND member.available_min_id = 0
+    WHERE member.user_id = $2::bigint
+      AND (member.available_min_id = 0 OR lifetime.live_after >= late.joined_at)
       AND (member.banned_until IS NULL OR member.banned_until <= now())
     ORDER BY hit.date DESC, member.channel_id DESC, hit.local_id DESC
     LIMIT $1::int
@@ -1403,8 +1431,8 @@ WITH lifetimes AS (
               AND (cm.expires_at IS NULL OR cm.expires_at > statement_timestamp())
               -- Not indexable: the ids carry these ranges, never a date index.
               AND cm.date + interval '0' >= span.live_after
-              AND cm.date + interval '0' <= $3::timestamptz
-              AND ($2::bool = false
+              AND cm.date + interval '0' <= $4::timestamptz
+              AND ($3::bool = false
                    OR cm.date + interval '0' < $5::timestamptz
                    OR (3::smallint, cm.channel_id, cm.local_id)
                        < ($6::smallint, $7::bigint,
@@ -1432,8 +1460,8 @@ WITH lifetimes AS (
           AND (cm.expires_at IS NULL OR cm.expires_at > statement_timestamp())
           -- Not indexable: the ids carry these ranges, never a date index.
           AND cm.date + interval '0' >= edge.live_after
-          AND cm.date + interval '0' <= $3::timestamptz
-          AND ($2::bool = false
+          AND cm.date + interval '0' <= $4::timestamptz
+          AND ($3::bool = false
                OR cm.date + interval '0' < $5::timestamptz
                OR (3::smallint, cm.channel_id, cm.local_id)
                    < ($6::smallint, $7::bigint,
@@ -1462,9 +1490,9 @@ LIMIT $1::int
 
 type SearchGlobalMusicParams struct {
 	Lim            int32
+	OwnerID        int64
 	HasCursor      bool
 	TieHi          pgtype.Timestamptz
-	OwnerID        int64
 	TieLo          pgtype.Timestamptz
 	OffsetPeerType int16
 	OffsetPeerID   int64
@@ -1481,9 +1509,9 @@ type SearchGlobalMusicRow struct {
 func (q *Queries) SearchGlobalMusic(ctx context.Context, arg SearchGlobalMusicParams) ([]SearchGlobalMusicRow, error) {
 	rows, err := q.db.Query(ctx, searchGlobalMusic,
 		arg.Lim,
+		arg.OwnerID,
 		arg.HasCursor,
 		arg.TieHi,
-		arg.OwnerID,
 		arg.TieLo,
 		arg.OffsetPeerType,
 		arg.OffsetPeerID,
@@ -1518,27 +1546,28 @@ WITH lifetimes AS (
     UNION ALL SELECT 86400, statement_timestamp() - make_interval(secs => 86400)
     UNION ALL SELECT 604800, statement_timestamp() - make_interval(secs => 604800)
     UNION ALL SELECT 2592000, statement_timestamp() - make_interval(secs => 2592000)
+), late_joins AS MATERIALIZED (
+    -- Per channel joined late: the date of the post its history starts after.
+    SELECT member.channel_id AS channel_id,
+           (
+               SELECT floor_post.date
+               FROM channel_messages AS floor_post
+               WHERE floor_post.channel_id = member.channel_id
+                 AND floor_post.local_id >= member.available_min_id
+               ORDER BY floor_post.local_id
+               LIMIT 1
+           ) AS joined_at
+    FROM channel_participants AS member
+    WHERE member.user_id = $2::bigint
+      AND member.available_min_id > 0
 ), floored_spans AS (
-    -- Per channel joined late and lifetime: the ids that can hold a hit.
+    -- Per channel joined late, for the lifetimes that began before the join:
+    -- the ids that can hold a hit.
     SELECT member.channel_id AS channel_id,
            lifetime.ttl_period AS ttl_period,
            lifetime.live_after AS live_after,
            coalesce(dated.skew, 0) * interval '1 microsecond' AS skew,
-           -- Above the member's floor, and above every post already expired.
-           greatest(
-               member.available_min_id,
-               coalesce((
-                   SELECT expired.local_id
-                   FROM channel_messages AS expired
-                   WHERE expired.channel_id = member.channel_id
-                     AND expired.deleted = false
-                     AND expired.ttl_period = lifetime.ttl_period
-                     AND lifetime.ttl_period <> 0
-                     AND expired.date < lifetime.live_after - coalesce(dated.skew, 0) * interval '1 microsecond'
-                   ORDER BY expired.date DESC, expired.local_id DESC
-                   LIMIT 1
-               ), 0)
-           ) AS floor_id,
+           member.available_min_id AS floor_id,
            -- Every id above a post this far past the cursor is past it too.
            coalesce((
                SELECT newer.local_id
@@ -1546,8 +1575,8 @@ WITH lifetimes AS (
                WHERE newer.channel_id = member.channel_id
                  AND newer.deleted = false
                  AND newer.ttl_period = lifetime.ttl_period
-                 AND $2::bool
-                 AND newer.date > $3::timestamptz + coalesce(dated.skew, 0) * interval '1 microsecond'
+                 AND $3::bool
+                 AND newer.date > $4::timestamptz + coalesce(dated.skew, 0) * interval '1 microsecond'
                ORDER BY newer.date, newer.local_id
                LIMIT 1
            ), 9223372036854775807) AS ceiling_id
@@ -1555,9 +1584,11 @@ WITH lifetimes AS (
     JOIN users AS viewer ON viewer.id = member.user_id AND viewer.deleted_at IS NULL
     JOIN channels AS channel ON channel.id = member.channel_id AND channel.deleted_at IS NULL
     LEFT JOIN channel_post_date_skews AS dated ON dated.channel_id = member.channel_id
+    LEFT JOIN late_joins AS late ON late.channel_id = member.channel_id
     CROSS JOIN lifetimes AS lifetime
-    WHERE member.user_id = $4::bigint
+    WHERE member.user_id = $2::bigint
       AND member.available_min_id > 0
+      AND NOT coalesce(lifetime.live_after >= late.joined_at, false)
       AND (member.banned_until IS NULL OR member.banned_until <= now())
 ), photo_private_hits AS (
     SELECT hit.date AS date,
@@ -1568,7 +1599,7 @@ WITH lifetimes AS (
     CROSS JOIN LATERAL (
         SELECT m.date, m.peer_id, m.local_id
         FROM messages AS m
-        WHERE m.owner_id = $4::bigint
+        WHERE m.owner_id = $2::bigint
           AND m.peer_type = 1
           AND m.deleted = false
           AND (m.media_kinds & 1) <> 0
@@ -1576,8 +1607,8 @@ WITH lifetimes AS (
           AND m.date > lifetime.live_after
           AND $5::bool
           AND (m.expires_at IS NULL OR m.expires_at > statement_timestamp())
-          AND m.date <= $3::timestamptz
-          AND ($2::bool = false
+          AND m.date <= $4::timestamptz
+          AND ($3::bool = false
                OR m.date < $6::timestamptz
                OR (1::smallint, m.peer_id, m.local_id)
                    < ($7::smallint, $8::bigint,
@@ -1597,7 +1628,7 @@ WITH lifetimes AS (
     CROSS JOIN LATERAL (
         SELECT m.date, m.local_id
         FROM messages AS m
-        WHERE m.owner_id = $4::bigint
+        WHERE m.owner_id = $2::bigint
           AND m.peer_type = 2
           AND m.peer_id = member.chat_id
           AND m.deleted = false
@@ -1606,8 +1637,8 @@ WITH lifetimes AS (
           AND m.date > lifetime.live_after
           AND $5::bool
           AND (m.expires_at IS NULL OR m.expires_at > statement_timestamp())
-          AND m.date <= $3::timestamptz
-          AND ($2::bool = false
+          AND m.date <= $4::timestamptz
+          AND ($3::bool = false
                OR m.date < $6::timestamptz
                OR (2::smallint, m.peer_id, m.local_id)
                    < ($7::smallint, $8::bigint,
@@ -1615,7 +1646,7 @@ WITH lifetimes AS (
         ORDER BY m.date DESC, m.local_id DESC
         LIMIT $1::int
     ) AS hit
-    WHERE member.user_id = $4::bigint
+    WHERE member.user_id = $2::bigint
     ORDER BY hit.date DESC, member.chat_id DESC, hit.local_id DESC
     LIMIT $1::int
 ), photo_post_hits AS (
@@ -1626,6 +1657,7 @@ WITH lifetimes AS (
     FROM channel_participants AS member
     JOIN users AS viewer ON viewer.id = member.user_id AND viewer.deleted_at IS NULL
     JOIN channels AS channel ON channel.id = member.channel_id AND channel.deleted_at IS NULL
+    LEFT JOIN late_joins AS late ON late.channel_id = member.channel_id
     CROSS JOIN lifetimes AS lifetime
     CROSS JOIN LATERAL (
         SELECT cm.date, cm.local_id
@@ -1636,10 +1668,11 @@ WITH lifetimes AS (
           AND (cm.media_kinds & 1) <> 0
           AND cm.ttl_period = lifetime.ttl_period
           AND cm.date >= lifetime.live_after
+          AND cm.local_id + 0 > member.available_min_id
           AND $5::bool
           AND (cm.expires_at IS NULL OR cm.expires_at > statement_timestamp())
-          AND cm.date <= $3::timestamptz
-          AND ($2::bool = false
+          AND cm.date <= $4::timestamptz
+          AND ($3::bool = false
                OR cm.date < $6::timestamptz
                OR (3::smallint, cm.channel_id, cm.local_id)
                    < ($7::smallint, $8::bigint,
@@ -1647,8 +1680,8 @@ WITH lifetimes AS (
         ORDER BY cm.date DESC, cm.local_id DESC
         LIMIT $1::int
     ) AS hit
-    WHERE member.user_id = $4::bigint
-      AND member.available_min_id = 0
+    WHERE member.user_id = $2::bigint
+      AND (member.available_min_id = 0 OR lifetime.live_after >= late.joined_at)
       AND (member.banned_until IS NULL OR member.banned_until <= now())
     ORDER BY hit.date DESC, member.channel_id DESC, hit.local_id DESC
     LIMIT $1::int
@@ -1686,8 +1719,8 @@ WITH lifetimes AS (
               AND (cm.expires_at IS NULL OR cm.expires_at > statement_timestamp())
               -- Not indexable: the ids carry these ranges, never a date index.
               AND cm.date + interval '0' >= span.live_after
-              AND cm.date + interval '0' <= $3::timestamptz
-              AND ($2::bool = false
+              AND cm.date + interval '0' <= $4::timestamptz
+              AND ($3::bool = false
                    OR cm.date + interval '0' < $6::timestamptz
                    OR (3::smallint, cm.channel_id, cm.local_id)
                        < ($7::smallint, $8::bigint,
@@ -1716,8 +1749,8 @@ WITH lifetimes AS (
           AND (cm.expires_at IS NULL OR cm.expires_at > statement_timestamp())
           -- Not indexable: the ids carry these ranges, never a date index.
           AND cm.date + interval '0' >= edge.live_after
-          AND cm.date + interval '0' <= $3::timestamptz
-          AND ($2::bool = false
+          AND cm.date + interval '0' <= $4::timestamptz
+          AND ($3::bool = false
                OR cm.date + interval '0' < $6::timestamptz
                OR (3::smallint, cm.channel_id, cm.local_id)
                    < ($7::smallint, $8::bigint,
@@ -1738,7 +1771,7 @@ WITH lifetimes AS (
     CROSS JOIN LATERAL (
         SELECT m.date, m.peer_id, m.local_id
         FROM messages AS m
-        WHERE m.owner_id = $4::bigint
+        WHERE m.owner_id = $2::bigint
           AND m.peer_type = 1
           AND m.deleted = false
           AND (m.media_kinds & 4) <> 0
@@ -1747,8 +1780,8 @@ WITH lifetimes AS (
           AND $10::bool
           AND ($5::bool = false OR (m.media_kinds & 1) = 0)
           AND (m.expires_at IS NULL OR m.expires_at > statement_timestamp())
-          AND m.date <= $3::timestamptz
-          AND ($2::bool = false
+          AND m.date <= $4::timestamptz
+          AND ($3::bool = false
                OR m.date < $6::timestamptz
                OR (1::smallint, m.peer_id, m.local_id)
                    < ($7::smallint, $8::bigint,
@@ -1768,7 +1801,7 @@ WITH lifetimes AS (
     CROSS JOIN LATERAL (
         SELECT m.date, m.local_id
         FROM messages AS m
-        WHERE m.owner_id = $4::bigint
+        WHERE m.owner_id = $2::bigint
           AND m.peer_type = 2
           AND m.peer_id = member.chat_id
           AND m.deleted = false
@@ -1778,8 +1811,8 @@ WITH lifetimes AS (
           AND $10::bool
           AND ($5::bool = false OR (m.media_kinds & 1) = 0)
           AND (m.expires_at IS NULL OR m.expires_at > statement_timestamp())
-          AND m.date <= $3::timestamptz
-          AND ($2::bool = false
+          AND m.date <= $4::timestamptz
+          AND ($3::bool = false
                OR m.date < $6::timestamptz
                OR (2::smallint, m.peer_id, m.local_id)
                    < ($7::smallint, $8::bigint,
@@ -1787,7 +1820,7 @@ WITH lifetimes AS (
         ORDER BY m.date DESC, m.local_id DESC
         LIMIT $1::int
     ) AS hit
-    WHERE member.user_id = $4::bigint
+    WHERE member.user_id = $2::bigint
     ORDER BY hit.date DESC, member.chat_id DESC, hit.local_id DESC
     LIMIT $1::int
 ), video_post_hits AS (
@@ -1798,6 +1831,7 @@ WITH lifetimes AS (
     FROM channel_participants AS member
     JOIN users AS viewer ON viewer.id = member.user_id AND viewer.deleted_at IS NULL
     JOIN channels AS channel ON channel.id = member.channel_id AND channel.deleted_at IS NULL
+    LEFT JOIN late_joins AS late ON late.channel_id = member.channel_id
     CROSS JOIN lifetimes AS lifetime
     CROSS JOIN LATERAL (
         SELECT cm.date, cm.local_id
@@ -1808,11 +1842,12 @@ WITH lifetimes AS (
           AND (cm.media_kinds & 4) <> 0
           AND cm.ttl_period = lifetime.ttl_period
           AND cm.date >= lifetime.live_after
+          AND cm.local_id + 0 > member.available_min_id
           AND $10::bool
           AND ($5::bool = false OR (cm.media_kinds & 1) = 0)
           AND (cm.expires_at IS NULL OR cm.expires_at > statement_timestamp())
-          AND cm.date <= $3::timestamptz
-          AND ($2::bool = false
+          AND cm.date <= $4::timestamptz
+          AND ($3::bool = false
                OR cm.date < $6::timestamptz
                OR (3::smallint, cm.channel_id, cm.local_id)
                    < ($7::smallint, $8::bigint,
@@ -1820,8 +1855,8 @@ WITH lifetimes AS (
         ORDER BY cm.date DESC, cm.local_id DESC
         LIMIT $1::int
     ) AS hit
-    WHERE member.user_id = $4::bigint
-      AND member.available_min_id = 0
+    WHERE member.user_id = $2::bigint
+      AND (member.available_min_id = 0 OR lifetime.live_after >= late.joined_at)
       AND (member.banned_until IS NULL OR member.banned_until <= now())
     ORDER BY hit.date DESC, member.channel_id DESC, hit.local_id DESC
     LIMIT $1::int
@@ -1860,8 +1895,8 @@ WITH lifetimes AS (
               AND (cm.expires_at IS NULL OR cm.expires_at > statement_timestamp())
               -- Not indexable: the ids carry these ranges, never a date index.
               AND cm.date + interval '0' >= span.live_after
-              AND cm.date + interval '0' <= $3::timestamptz
-              AND ($2::bool = false
+              AND cm.date + interval '0' <= $4::timestamptz
+              AND ($3::bool = false
                    OR cm.date + interval '0' < $6::timestamptz
                    OR (3::smallint, cm.channel_id, cm.local_id)
                        < ($7::smallint, $8::bigint,
@@ -1891,8 +1926,8 @@ WITH lifetimes AS (
           AND (cm.expires_at IS NULL OR cm.expires_at > statement_timestamp())
           -- Not indexable: the ids carry these ranges, never a date index.
           AND cm.date + interval '0' >= edge.live_after
-          AND cm.date + interval '0' <= $3::timestamptz
-          AND ($2::bool = false
+          AND cm.date + interval '0' <= $4::timestamptz
+          AND ($3::bool = false
                OR cm.date + interval '0' < $6::timestamptz
                OR (3::smallint, cm.channel_id, cm.local_id)
                    < ($7::smallint, $8::bigint,
@@ -1929,9 +1964,9 @@ LIMIT $1::int
 
 type SearchGlobalPhotoVideosParams struct {
 	Lim            int32
+	OwnerID        int64
 	HasCursor      bool
 	TieHi          pgtype.Timestamptz
-	OwnerID        int64
 	WantPhoto      bool
 	TieLo          pgtype.Timestamptz
 	OffsetPeerType int16
@@ -1950,9 +1985,9 @@ type SearchGlobalPhotoVideosRow struct {
 func (q *Queries) SearchGlobalPhotoVideos(ctx context.Context, arg SearchGlobalPhotoVideosParams) ([]SearchGlobalPhotoVideosRow, error) {
 	rows, err := q.db.Query(ctx, searchGlobalPhotoVideos,
 		arg.Lim,
+		arg.OwnerID,
 		arg.HasCursor,
 		arg.TieHi,
-		arg.OwnerID,
 		arg.WantPhoto,
 		arg.TieLo,
 		arg.OffsetPeerType,
@@ -1989,27 +2024,28 @@ WITH lifetimes AS (
     UNION ALL SELECT 86400, statement_timestamp() - make_interval(secs => 86400)
     UNION ALL SELECT 604800, statement_timestamp() - make_interval(secs => 604800)
     UNION ALL SELECT 2592000, statement_timestamp() - make_interval(secs => 2592000)
+), late_joins AS MATERIALIZED (
+    -- Per channel joined late: the date of the post its history starts after.
+    SELECT member.channel_id AS channel_id,
+           (
+               SELECT floor_post.date
+               FROM channel_messages AS floor_post
+               WHERE floor_post.channel_id = member.channel_id
+                 AND floor_post.local_id >= member.available_min_id
+               ORDER BY floor_post.local_id
+               LIMIT 1
+           ) AS joined_at
+    FROM channel_participants AS member
+    WHERE member.user_id = $2::bigint
+      AND member.available_min_id > 0
 ), floored_spans AS (
-    -- Per channel joined late and lifetime: the ids that can hold a hit.
+    -- Per channel joined late, for the lifetimes that began before the join:
+    -- the ids that can hold a hit.
     SELECT member.channel_id AS channel_id,
            lifetime.ttl_period AS ttl_period,
            lifetime.live_after AS live_after,
            coalesce(dated.skew, 0) * interval '1 microsecond' AS skew,
-           -- Above the member's floor, and above every post already expired.
-           greatest(
-               member.available_min_id,
-               coalesce((
-                   SELECT expired.local_id
-                   FROM channel_messages AS expired
-                   WHERE expired.channel_id = member.channel_id
-                     AND expired.deleted = false
-                     AND expired.ttl_period = lifetime.ttl_period
-                     AND lifetime.ttl_period <> 0
-                     AND expired.date < lifetime.live_after - coalesce(dated.skew, 0) * interval '1 microsecond'
-                   ORDER BY expired.date DESC, expired.local_id DESC
-                   LIMIT 1
-               ), 0)
-           ) AS floor_id,
+           member.available_min_id AS floor_id,
            -- Every id above a post this far past the cursor is past it too.
            coalesce((
                SELECT newer.local_id
@@ -2017,8 +2053,8 @@ WITH lifetimes AS (
                WHERE newer.channel_id = member.channel_id
                  AND newer.deleted = false
                  AND newer.ttl_period = lifetime.ttl_period
-                 AND $2::bool
-                 AND newer.date > $3::timestamptz + coalesce(dated.skew, 0) * interval '1 microsecond'
+                 AND $3::bool
+                 AND newer.date > $4::timestamptz + coalesce(dated.skew, 0) * interval '1 microsecond'
                ORDER BY newer.date, newer.local_id
                LIMIT 1
            ), 9223372036854775807) AS ceiling_id
@@ -2026,9 +2062,11 @@ WITH lifetimes AS (
     JOIN users AS viewer ON viewer.id = member.user_id AND viewer.deleted_at IS NULL
     JOIN channels AS channel ON channel.id = member.channel_id AND channel.deleted_at IS NULL
     LEFT JOIN channel_post_date_skews AS dated ON dated.channel_id = member.channel_id
+    LEFT JOIN late_joins AS late ON late.channel_id = member.channel_id
     CROSS JOIN lifetimes AS lifetime
-    WHERE member.user_id = $4::bigint
+    WHERE member.user_id = $2::bigint
       AND member.available_min_id > 0
+      AND NOT coalesce(lifetime.live_after >= late.joined_at, false)
       AND (member.banned_until IS NULL OR member.banned_until <= now())
 ), private_hits AS (
     SELECT hit.date AS date,
@@ -2039,15 +2077,15 @@ WITH lifetimes AS (
     CROSS JOIN LATERAL (
         SELECT m.date, m.peer_id, m.local_id
         FROM messages AS m
-        WHERE m.owner_id = $4::bigint
+        WHERE m.owner_id = $2::bigint
           AND m.peer_type = 1
           AND m.deleted = false
           AND (m.media_kinds & 48) <> 0
           AND m.ttl_period = lifetime.ttl_period
           AND m.date > lifetime.live_after
           AND (m.expires_at IS NULL OR m.expires_at > statement_timestamp())
-          AND m.date <= $3::timestamptz
-          AND ($2::bool = false
+          AND m.date <= $4::timestamptz
+          AND ($3::bool = false
                OR m.date < $5::timestamptz
                OR (1::smallint, m.peer_id, m.local_id)
                    < ($6::smallint, $7::bigint,
@@ -2067,7 +2105,7 @@ WITH lifetimes AS (
     CROSS JOIN LATERAL (
         SELECT m.date, m.local_id
         FROM messages AS m
-        WHERE m.owner_id = $4::bigint
+        WHERE m.owner_id = $2::bigint
           AND m.peer_type = 2
           AND m.peer_id = member.chat_id
           AND m.deleted = false
@@ -2075,8 +2113,8 @@ WITH lifetimes AS (
           AND m.ttl_period = lifetime.ttl_period
           AND m.date > lifetime.live_after
           AND (m.expires_at IS NULL OR m.expires_at > statement_timestamp())
-          AND m.date <= $3::timestamptz
-          AND ($2::bool = false
+          AND m.date <= $4::timestamptz
+          AND ($3::bool = false
                OR m.date < $5::timestamptz
                OR (2::smallint, m.peer_id, m.local_id)
                    < ($6::smallint, $7::bigint,
@@ -2084,7 +2122,7 @@ WITH lifetimes AS (
         ORDER BY m.date DESC, m.local_id DESC
         LIMIT $1::int
     ) AS hit
-    WHERE member.user_id = $4::bigint
+    WHERE member.user_id = $2::bigint
     ORDER BY hit.date DESC, member.chat_id DESC, hit.local_id DESC
     LIMIT $1::int
 ), post_hits AS (
@@ -2095,6 +2133,7 @@ WITH lifetimes AS (
     FROM channel_participants AS member
     JOIN users AS viewer ON viewer.id = member.user_id AND viewer.deleted_at IS NULL
     JOIN channels AS channel ON channel.id = member.channel_id AND channel.deleted_at IS NULL
+    LEFT JOIN late_joins AS late ON late.channel_id = member.channel_id
     CROSS JOIN lifetimes AS lifetime
     CROSS JOIN LATERAL (
         SELECT cm.date, cm.local_id
@@ -2105,9 +2144,10 @@ WITH lifetimes AS (
           AND (cm.media_kinds & 48) <> 0
           AND cm.ttl_period = lifetime.ttl_period
           AND cm.date >= lifetime.live_after
+          AND cm.local_id + 0 > member.available_min_id
           AND (cm.expires_at IS NULL OR cm.expires_at > statement_timestamp())
-          AND cm.date <= $3::timestamptz
-          AND ($2::bool = false
+          AND cm.date <= $4::timestamptz
+          AND ($3::bool = false
                OR cm.date < $5::timestamptz
                OR (3::smallint, cm.channel_id, cm.local_id)
                    < ($6::smallint, $7::bigint,
@@ -2115,8 +2155,8 @@ WITH lifetimes AS (
         ORDER BY cm.date DESC, cm.local_id DESC
         LIMIT $1::int
     ) AS hit
-    WHERE member.user_id = $4::bigint
-      AND member.available_min_id = 0
+    WHERE member.user_id = $2::bigint
+      AND (member.available_min_id = 0 OR lifetime.live_after >= late.joined_at)
       AND (member.banned_until IS NULL OR member.banned_until <= now())
     ORDER BY hit.date DESC, member.channel_id DESC, hit.local_id DESC
     LIMIT $1::int
@@ -2153,8 +2193,8 @@ WITH lifetimes AS (
               AND (cm.expires_at IS NULL OR cm.expires_at > statement_timestamp())
               -- Not indexable: the ids carry these ranges, never a date index.
               AND cm.date + interval '0' >= span.live_after
-              AND cm.date + interval '0' <= $3::timestamptz
-              AND ($2::bool = false
+              AND cm.date + interval '0' <= $4::timestamptz
+              AND ($3::bool = false
                    OR cm.date + interval '0' < $5::timestamptz
                    OR (3::smallint, cm.channel_id, cm.local_id)
                        < ($6::smallint, $7::bigint,
@@ -2182,8 +2222,8 @@ WITH lifetimes AS (
           AND (cm.expires_at IS NULL OR cm.expires_at > statement_timestamp())
           -- Not indexable: the ids carry these ranges, never a date index.
           AND cm.date + interval '0' >= edge.live_after
-          AND cm.date + interval '0' <= $3::timestamptz
-          AND ($2::bool = false
+          AND cm.date + interval '0' <= $4::timestamptz
+          AND ($3::bool = false
                OR cm.date + interval '0' < $5::timestamptz
                OR (3::smallint, cm.channel_id, cm.local_id)
                    < ($6::smallint, $7::bigint,
@@ -2212,9 +2252,9 @@ LIMIT $1::int
 
 type SearchGlobalVoicesParams struct {
 	Lim            int32
+	OwnerID        int64
 	HasCursor      bool
 	TieHi          pgtype.Timestamptz
-	OwnerID        int64
 	TieLo          pgtype.Timestamptz
 	OffsetPeerType int16
 	OffsetPeerID   int64
@@ -2231,9 +2271,9 @@ type SearchGlobalVoicesRow struct {
 func (q *Queries) SearchGlobalVoices(ctx context.Context, arg SearchGlobalVoicesParams) ([]SearchGlobalVoicesRow, error) {
 	rows, err := q.db.Query(ctx, searchGlobalVoices,
 		arg.Lim,
+		arg.OwnerID,
 		arg.HasCursor,
 		arg.TieHi,
-		arg.OwnerID,
 		arg.TieLo,
 		arg.OffsetPeerType,
 		arg.OffsetPeerID,

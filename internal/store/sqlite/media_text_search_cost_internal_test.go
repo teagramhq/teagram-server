@@ -221,3 +221,72 @@ func TestMediaSearchCostDoesNotGrowWithHiddenHistory(t *testing.T) {
 		}
 	}
 }
+
+// A member who joined long ago pays nothing for expired files waiting for the
+// sweeper, also when they are all within the skew of the oldest date still alive.
+func TestMediaSearchCostDoesNotGrowWithExpiredHistory(t *testing.T) {
+	ctx := t.Context()
+	steps := func(expired int) map[string]int {
+		db, err := Open(filepath.Join(t.TempDir(), "media-expired-cost.db"), testKey(), Options{})
+		if err != nil {
+			t.Fatalf("open database: %v", err)
+		}
+		t.Cleanup(func() { closeTestDB(t, db) })
+		// The hidden history and the join are ten days old; one post is dated three
+		// days behind the one before it; the rest expired an hour ago.
+		for _, seed := range []string{
+			`UPDATE server_administration SET election_closed = 1 WHERE singleton_id = 1`,
+			`INSERT INTO users (id, kind) VALUES (1, 'human'), (2, 'human')`,
+			`INSERT INTO files (id, uploader_id, access_hash, size, mime_type, file_name, stored, subtype_rights, media_kind, width, height)
+			 VALUES (7, 2, 1, 1, 'video/mp4', 'all.mp4', true,
+			         '["send_videos","send_gifs","send_voices","send_audios"]', 'document', NULL, NULL),
+			        (8, 2, 2, 1, 'image/jpeg', 'photo.jpg', true, '["send_photos"]', 'photo', 16, 16)`,
+			`INSERT INTO channels (id, title, creator_id, megagroup) VALUES (9, 'Expired', 2, false)`,
+			`INSERT INTO channel_state (channel_id, pts, next_local_id) VALUES (9, 1, 1)`,
+			`INSERT INTO channel_messages (channel_id, local_id, from_id, message, date)
+			 VALUES (9, 1, 2, 'old', sqlite_now_unix_micros() - 864000000000)`,
+			`INSERT INTO channel_participants (channel_id, user_id, role, join_pts, available_min_id) VALUES (9, 1, 0, 1, 1)`,
+			`INSERT INTO channel_messages (channel_id, local_id, from_id, message, date)
+			 VALUES (9, 2, 2, 'new', sqlite_now_unix_micros() - 3600000000)`,
+			`INSERT INTO channel_messages (channel_id, local_id, from_id, message, date)
+			 VALUES (9, 3, 2, 'late', sqlite_now_unix_micros() - 259200000000)`,
+			// A trigger stamps each later post with the channel's lifetime.
+			`UPDATE channels SET ttl_period = 86400 WHERE id = 9`,
+			fmt.Sprintf(`WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < %d),
+			 clock(now) AS MATERIALIZED (SELECT sqlite_now_unix_micros())
+			 INSERT INTO channel_messages (channel_id, local_id, from_id, message, file_id, date, ttl_period, expires_at)
+			 SELECT 9, 3 + i, 2, 'www.example.org', 7 + (i %% 2), now - 90000000000 + i, 86400, now - 3600000000 + i
+			 FROM n, clock`, expired),
+		} {
+			if _, err := db.ExecContext(ctx, seed); err != nil {
+				t.Fatalf("seed: %v", err)
+			}
+		}
+		values := map[string]any{
+			"owner_id": int64(1), "want_photo": int64(1), "want_video": int64(1),
+			"has_cursor": int64(0), "tie_lo": int64(math.MaxInt64), "tie_hi": int64(math.MaxInt64),
+			"offset_peer_type": int64(0), "offset_peer_id": int64(0), "offset_id": int64(0), "lim": int64(20),
+		}
+		used := map[string]int{}
+		for name, query := range map[string]string{
+			"documents": searchGlobalDocumentsSQL, "photos and videos": searchGlobalPhotoVideosSQL,
+			"gifs": searchGlobalGifsSQL, "voices": searchGlobalVoicesSQL, "music": searchGlobalMusicSQL,
+			"links": searchGlobalLinksSQL,
+		} {
+			rows, n := pairingSteps(t, db, query, values)
+			if rows != 0 {
+				t.Fatalf("%s returns %d rows of expired posts", name, rows)
+			}
+			used[name] = n
+		}
+		return used
+	}
+
+	few, many := steps(500), steps(8000)
+	t.Logf("VM steps with 500 and 8,000 expired posts: %v and %v", few, many)
+	for name, used := range many {
+		if used > few[name]+200 {
+			t.Errorf("%s: %d VM steps past 500 expired posts, %d past 8,000", name, few[name], used)
+		}
+	}
+}
