@@ -447,8 +447,8 @@ func runSinglePostSurvivesBatch(t *testing.T, first string) {
 	}
 }
 
-// Each write publishes after its own commit, so an earlier post's notification
-// can arrive after a later batch was pushed. The connection must never be sent
+// Each write publishes after its own commit, so an earlier write's notification
+// can arrive after a later one was pushed. The connection must never be sent
 // an older pts after a newer one.
 func TestDeliverChannelPostNeverGoesBackOnALateNotification(t *testing.T) {
 	t.Parallel()
@@ -458,7 +458,9 @@ func TestDeliverChannelPostNeverGoesBackOnALateNotification(t *testing.T) {
 		// before the batch or before the late notification.
 		otherBeforeBatch bool
 		otherBeforeLate  bool
-		want             []int // pts pushed, counted from the channel's pts at the start
+		// The batch commits before the single post, and notifies after it.
+		lateBatch bool
+		want      []int // pts pushed, counted from the channel's pts at the start
 	}{
 		// The replica knows where it stopped, so the batch carries the post.
 		"after an earlier delivery": {deliveredBefore: true, want: []int{1, 2, 3, 3}},
@@ -467,6 +469,8 @@ func TestDeliverChannelPostNeverGoesBackOnALateNotification(t *testing.T) {
 		// Each channel keeps its own progress.
 		"another channel before the batch":             {otherBeforeBatch: true, want: []int{2, 3, 3}},
 		"another channel before the late notification": {otherBeforeLate: true, want: []int{2, 3, 3}},
+		// Its posts went out with the later one, so only the newest repeats.
+		"a late batch after an earlier delivery": {deliveredBefore: true, lateBatch: true, want: []int{1, 2, 3, 3}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -488,25 +492,40 @@ func TestDeliverChannelPostNeverGoesBackOnALateNotification(t *testing.T) {
 			}
 
 			// No listener runs: the notifications are delivered by hand below.
-			callHandler(t, h.handleSendMessage, admin.ID, &tg.MessagesSendMessageRequest{
-				Peer: InputPeerChannel(admin.ID, channel.ID), Message: "typed", RandomID: 1,
-			})
-			sources := make([]store.ForwardSource, 2)
-			for i := range sources {
-				sources[i] = store.ForwardSource{FromID: admin.ID, Date: time.Now(), Text: "forwarded", SourceID: int64(i + 1)}
+			send := func() {
+				callHandler(t, h.handleSendMessage, admin.ID, &tg.MessagesSendMessageRequest{
+					Peer: InputPeerChannel(admin.ID, channel.ID), Message: "typed", RandomID: 1,
+				})
 			}
-			if _, err = s.ForwardChannelMessages(ctx, channel.ID, admin.ID, sources, []int64{2, 3}, store.ChannelForwardOptions{}); err != nil {
-				t.Fatalf("forward: %v", err)
+			forward := func() {
+				sources := make([]store.ForwardSource, 2)
+				for i := range sources {
+					sources[i] = store.ForwardSource{FromID: admin.ID, Date: time.Now(), Text: "forwarded", SourceID: int64(i + 1)}
+				}
+				if _, err := s.ForwardChannelMessages(ctx, channel.ID, admin.ID, sources, []int64{2, 3}, store.ChannelForwardOptions{}); err != nil {
+					t.Fatalf("forward: %v", err)
+				}
+			}
+			// Where each notification's posts start: the later write's arrives
+			// first.
+			first, late := start+1, start
+			if c.lateBatch {
+				forward()
+				send()
+				first = start + 2
+			} else {
+				send()
+				forward()
 			}
 			other := channel.ID + 1<<14
 			if c.otherBeforeBatch {
 				u.rememberChannelPushed(other, 1)
 			}
-			deliver(store.WithChannelPostBatch(ctx, start+1)) // the forward's
+			deliver(store.WithChannelPostBatch(ctx, first))
 			if c.otherBeforeLate {
 				u.rememberChannelPushed(other, 1)
 			}
-			deliver(store.WithChannelPostBatch(ctx, start)) // the post's, late
+			deliver(store.WithChannelPostBatch(ctx, late))
 
 			want := make([]int, len(c.want))
 			for i, offset := range c.want {

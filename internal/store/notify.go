@@ -1331,7 +1331,10 @@ func parseChannelPostPayload(payload string) (channelID int64, afterPts int, bat
 type channelPostBatchContextKey struct{}
 
 // WithChannelPostBatch marks a channel post delivery as covering every post
-// after afterPts, not only the newest.
+// after afterPts, not only the newest, as far as one push window reaches. Once
+// the replica has delivered the channel, the window starts where that delivery
+// ended instead, whatever afterPts says, so a late notification repeats only the
+// newest post and never goes back.
 func WithChannelPostBatch(ctx context.Context, afterPts int) context.Context {
 	return context.WithValue(ctx, channelPostBatchContextKey{}, afterPts)
 }
