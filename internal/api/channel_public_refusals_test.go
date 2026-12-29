@@ -1000,9 +1000,10 @@ func (c *reactionQueryCounter) TraceQueryStart(ctx context.Context, _ *pgx.Conn,
 
 func (*reactionQueryCounter) TraceQueryEnd(context.Context, *pgx.Conn, pgx.TraceQueryEndData) {}
 
-// A difference renders no reactions, so it must not count them: a non-member
-// polls it every few seconds with no rate limit.
-func TestPublicChannelReactionsAreReadOnlyForHistoryAndByID(t *testing.T) {
+// Every read that returns a post counts its reactions once. A non-member polls
+// the difference every few seconds with no rate limit, so a poll that has no
+// new events must count nothing.
+func TestPublicChannelReactionsAreCountedOnlyForReturnedPosts(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 	counter := &reactionQueryCounter{}
@@ -1019,7 +1020,7 @@ func TestPublicChannelReactionsAreReadOnlyForHistoryAndByID(t *testing.T) {
 	f.channel = f.publicChannel(t, "publicreactionreads", false)
 	postID := f.text(t, f.channel.ID, creator.ID, 1, "post")
 
-	want := map[string]int64{"getHistory": 2, "getMessages": 2, "getChannelDifference": 0}
+	want := map[string]int64{"getHistory": 2, "getMessages": 2, "getChannelDifference": 2}
 	got := map[string]int64{}
 	for name, req := range f.reads(f.channel.ID, postID) {
 		if name == "getPeerSettings" {
@@ -1044,5 +1045,20 @@ func TestPublicChannelReactionsAreReadOnlyForHistoryAndByID(t *testing.T) {
 	}
 	if !maps.Equal(got, want) {
 		t.Errorf("reaction queries = %v, want %v", got, want)
+	}
+
+	head, err := s.ChannelState(ctx, f.channel.ID)
+	if err != nil {
+		t.Fatalf("channel state: %v", err)
+	}
+	counter.queries.Store(0)
+	if _, err = api.PublicChannelReadForTest(s, reader.ID, &tg.UpdatesGetChannelDifferenceRequest{
+		Channel: api.InputChannel(reader.ID, f.channel.ID),
+		Filter:  &tg.ChannelMessagesFilterEmpty{}, Pts: head, Limit: 10,
+	}, nil); err != nil {
+		t.Fatalf("difference at the head: %v", err)
+	}
+	if polled := counter.queries.Load(); polled != 0 {
+		t.Errorf("a difference with no new events ran %d reaction queries, want none", polled)
 	}
 }

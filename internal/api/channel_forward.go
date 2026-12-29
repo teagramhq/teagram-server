@@ -236,16 +236,26 @@ func (h *handlers) channelForwardReply(
 		return nil, nil, errInternal
 	}
 	updates := make([]tg.UpdateClass, 0, len(posts)*2)
+	var replayed []tg.MessageClass
 	for i, post := range posts {
 		message, err := h.channelMessageToTL(post.Message, r.UserID, files, broadcast, h.dcID)
 		if err != nil {
 			h.log.Error("render forwarded post", "channel_id", channelID, "local_id", post.Message.LocalID, "err", err)
 			return nil, nil, errInternal
 		}
+		if post.Duplicate {
+			replayed = append(replayed, message)
+		}
 		updates = append(updates,
 			&tg.UpdateMessageID{ID: int(post.Message.LocalID), RandomID: randomIDs[i]},
 			&tg.UpdateNewChannelMessage{Message: message, Pts: post.Pts, PtsCount: 1},
 		)
+	}
+	if len(replayed) > 0 {
+		if err := h.loadPostReactions(r.Ctx, channelID, r.UserID, !broadcast, replayed...); err != nil {
+			h.log.Error("load forwarded post reactions", "channel_id", channelID, "err", err)
+			return nil, nil, errInternal
+		}
 	}
 	date := int(time.Now().Unix())
 	if len(messages) > 0 {

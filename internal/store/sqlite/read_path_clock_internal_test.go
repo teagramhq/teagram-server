@@ -105,6 +105,7 @@ func TestReadPathStatementsReadOneInstant(t *testing.T) {
 		fmt.Sprintf(`INSERT INTO channel_participants (channel_id, user_id, banned_until) VALUES (1, 1, %d)`, expiry),
 		`INSERT INTO channel_messages (channel_id, local_id, from_id, message) VALUES (1, 1, 1, 'post')`,
 		fmt.Sprintf(`UPDATE channel_messages SET expires_at = %d`, expiry),
+		`INSERT INTO channel_message_reactions (channel_id, local_id, reactor_id, reaction) VALUES (1, 1, 1, 'x')`,
 		`INSERT INTO cloud_drafts (owner_id, peer_type, peer_id, message, reply_to_msg_id, updated_at) VALUES (1, 3, 1, 'd', 1, 1)`,
 	} {
 		if _, err := store.ExecContext(t.Context(), statement); err != nil {
@@ -130,6 +131,9 @@ func TestReadPathStatementsReadOneInstant(t *testing.T) {
 			"user_id": int64(1), "channel_id": int64(1), "local_id": int64(1),
 			"reaction": "", "offset_reactor_id": int64(0), "page_size": int64(10),
 		}, 0, []int64{0}, []int64{0}}, // message_visible
+		{"ChannelReactionsByPosts", channelReactionsByPostsSQL, map[string]any{
+			"viewer_id": int64(1), "channel_ids": "[1]", "local_ids": "[1]",
+		}, 3, nil, nil}, // reaction_count
 		// The ban and the replied post end together: a draft that is listed has
 		// no reply target.
 		{"CloudDraftsForPeers", cloudDraftsForPeersSQL, map[string]any{
