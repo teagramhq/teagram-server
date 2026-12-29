@@ -126,11 +126,12 @@ func demoGeneralForwardAdmit(
 				return nil, errMessageTooLong
 			}
 		}
-		if len(unhashed) > 0 {
-			return nil, &unhashedPhotosError{fileIDs: unhashed}
-		}
+		// A batch no budget could take is refused before any photo of it is read.
 		if err := policy.preflight(tailnet, texts, len(items), identities...); err != nil {
 			return nil, err
+		}
+		if len(unhashed) > 0 {
+			return nil, &unhashedPhotosError{fileIDs: unhashed}
 		}
 		return policy.charges(tailnet, texts, len(items), identities...), nil
 	}
@@ -150,10 +151,6 @@ func (h *handlers) forwardPhotoDigests(r *mtproto.Request, fileIDs []int64) (map
 		if len(file.ContentSHA256) != sha256.Size {
 			missing = append(missing, file)
 		}
-	}
-	// More photos than a minute allows are refused without reading them.
-	if err := staticDemoGeneralChatRateLimitError(h.demoGeneralChatPolicy.perMinute, len(missing)); err != nil {
-		return nil, err
 	}
 	digests := make(map[int64][]byte, len(missing))
 	for _, file := range missing {

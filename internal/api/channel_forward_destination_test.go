@@ -1711,6 +1711,45 @@ func TestForwardRetryIntoDemoGeneralChatHashesOnlyNewItems(t *testing.T) {
 	}
 }
 
+// A batch General's minute limit can never take is refused before any photo of
+// it is read.
+func TestForwardOverMinuteLimitIntoDemoGeneralChatReadsNoBlob(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	s := openStore(t)
+	general := createGeneralChat(t, s)
+	other := mustUser(t, s, "+15555662106")
+	member := mustUser(t, s, "+15555662107")
+	if _, _, err := s.JoinChannelByUsername(ctx, general.ID, member.ID); err != nil {
+		t.Fatalf("join General: %v", err)
+	}
+	ids, randomIDs := make([]int, 0, 6), make([]int64, 0, 6)
+	for i := range int64(5) {
+		ids = append(ids, chatText(t, s, member.ID, other.ID, i+1, fmt.Sprintf("text %d", i), 0))
+		randomIDs = append(randomIDs, 9401+i)
+	}
+	// The photo has no bytes in the blob store, so any read of it fails.
+	ids = append(ids, chatText(t, s, member.ID, other.ID, 6, "", photoWithoutDigest(t, s, other.ID, 10).ID))
+	randomIDs = append(randomIDs, 9406)
+	before, err := s.ChannelState(ctx, general.ID)
+	if err != nil {
+		t.Fatalf("General pts: %v", err)
+	}
+
+	blobs := &readCountingBlobs{Store: newBlobs(t)}
+	_, err = api.ForwardMessagesForTestWithDemoGeneralChat(s, member.ID, &tg.MessagesForwardMessagesRequest{
+		FromPeer: api.InputPeerUser(member.ID, other.ID), ToPeer: api.InputPeerChannel(member.ID, general.ID),
+		ID: ids, RandomID: randomIDs,
+	}, blobs)
+	rpcError(t, err, "FLOOD_WAIT_60")
+	if got := blobs.reads.Load(); got != 0 {
+		t.Errorf("blob reads = %d, want 0", got)
+	}
+	if after, err := s.ChannelState(ctx, general.ID); err != nil || after != before {
+		t.Fatalf("refused forward moved pts %d to %d: %v", before, after, err)
+	}
+}
+
 // General's sticker exception goes with its reserved handle, for a forward as
 // for a send, while the replica still takes the channel for General.
 func TestForwardStickerAfterGeneralLosesItsHandle(t *testing.T) {
