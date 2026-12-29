@@ -20,6 +20,8 @@ var (
 	calendarPageSQL string
 	//go:embed queries/SearchResultsCalendarPeriods.sql
 	calendarPeriodsSQL string
+	//go:embed queries/ChannelReactionsByPosts.sql
+	channelReactionsByPostsSQL string
 	//go:embed queries/ChannelHistoryUsersForViewer.sql
 	channelHistoryUsersSQL string
 	//go:embed queries/CloudDraftsForPeers.sql
@@ -266,6 +268,59 @@ func TestReadPathQueryCostFollowsOwnRows(t *testing.T) {
 			if crowded > small+slack {
 				t.Errorf("VM steps grew from %d to %d for sixteen times the unrelated rows", small, crowded)
 			}
+		})
+	}
+}
+
+// Access is checked before reactions are read, so the reactions on a post the
+// viewer cannot read cost nothing.
+func TestChannelReactionsByPostsCostIgnoresHiddenPosts(t *testing.T) {
+	for _, hidden := range []struct{ name, statement string }{
+		{"BelowHistoryFloor", `UPDATE channel_participants SET available_min_id = 1`},
+		{"Banned", `UPDATE channel_participants SET banned_until = 9000000000000000`},
+		{"Expired", `UPDATE channel_messages SET expires_at = 1`},
+		{"Deleted", `UPDATE channel_messages SET deleted = 1`},
+		{"NotAMember", `DELETE FROM channel_participants`},
+	} {
+		t.Run(hidden.name, func(t *testing.T) {
+			measure := func(reactions int) int {
+				store, err := Open(filepath.Join(t.TempDir(), "hidden-reactions.db"), make([]byte, 32), Options{})
+				if err != nil {
+					t.Fatalf("open SQLite store: %v", err)
+				}
+				t.Cleanup(func() {
+					if err := store.Close(); err != nil {
+						t.Errorf("close SQLite store: %v", err)
+					}
+				})
+				seq := fmt.Sprintf(`WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < %d) `, reactions)
+				for _, statement := range []string{
+					seq + `INSERT INTO users (id, kind) SELECT n, 'bot' FROM seq`,
+					`INSERT INTO channels (id, title, creator_id, megagroup) VALUES (1, 'group', 1, 1)`,
+					`INSERT INTO channel_state (channel_id) VALUES (1)`,
+					`INSERT INTO channel_participants (channel_id, user_id) VALUES (1, 1)`,
+					`INSERT INTO channel_messages (channel_id, local_id, from_id, message) VALUES (1, 1, 1, 'post')`,
+					seq + `INSERT INTO channel_message_reactions (channel_id, local_id, reactor_id, reaction)
+						SELECT 1, 1, n, 'x' FROM seq`,
+					hidden.statement,
+				} {
+					if _, err := store.ExecContext(t.Context(), statement); err != nil {
+						t.Fatalf("seed hidden post %q: %v", statement, err)
+					}
+				}
+				rows, steps := pairingSteps(t, store, channelReactionsByPostsSQL, map[string]any{
+					"viewer_id": int64(1), "channel_ids": "[1]", "local_ids": "[1]",
+				})
+				if rows != 0 {
+					t.Fatalf("rows = %d for a hidden post, want 0", rows)
+				}
+				return steps
+			}
+			few, many := measure(10), measure(1000)
+			if many > few+few/4+10 {
+				t.Errorf("VM steps grew from %d to %d for a hundred times the reactions", few, many)
+			}
+			t.Logf("VM steps: %d with 10 reactions, %d with 1000", few, many)
 		})
 	}
 }
