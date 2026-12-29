@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"errors"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -80,7 +81,7 @@ func TestRunCommandMaintenanceReseedErasureJournal(t *testing.T) {
 		if err := runCommand([]string{"maintenance", "reseed-erasure-journal"}, slog.New(slog.DiscardHandler), &stdout, &stderr); err != nil {
 			t.Fatalf("maintenance command: %v", err)
 		}
-		if stderr.String() != want {
+		if want = "Warning: " + erasure.ReseedWarning + "\n" + want; stderr.String() != want {
 			t.Fatalf("stderr = %q, want %q", stderr.String(), want)
 		}
 	}
@@ -193,5 +194,25 @@ func seedMaintenanceOperator(t *testing.T, dsn string) {
 		WHERE singleton_id = 1
 	`); err != nil {
 		t.Fatalf("close unassigned election fixture: %v", err)
+	}
+}
+
+func TestErasureFailureEndsServing(t *testing.T) {
+	t.Parallel()
+	failed, failures := make(chan error, 1), make(chan error, 1)
+	go forwardErasureFailure(t.Context(), failed, failures)
+	want := errors.New("database no longer matches the journal")
+	failed <- want
+
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	// Serving returns cleanly once told to stop; the error that reaches main,
+	// and makes it exit non-zero, is the tripwire's.
+	err := serveUntilBotAPIError(ctx, failures, func(serveCtx context.Context) error {
+		<-serveCtx.Done()
+		return nil
+	})
+	if !errors.Is(err, want) || ctx.Err() != nil {
+		t.Fatalf("serve = %v (context %v), want the tripwire error", err, ctx.Err())
 	}
 }

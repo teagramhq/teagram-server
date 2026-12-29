@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"maps"
 	"slices"
+	"sync/atomic"
 	"time"
 
 	"github.com/teagramhq/teagram-server/internal/store"
@@ -16,6 +17,14 @@ import (
 // retries pending records. A restore to a point older than this is detected.
 const DefaultBeatInterval = time.Minute
 
+// reseedQuiet is how old the heartbeat must be before a reseed runs. A running
+// server rewrites it every DefaultBeatInterval.
+const reseedQuiet = 2 * DefaultBeatInterval
+
+// ReseedWarning is what an operator has to know before reseeding.
+const ReseedWarning = "reseed builds the journal from the database's rows only: " +
+	"an erasure that only the lost journal held is never replayed, and that account stays un-erased"
+
 // flushTimeout bounds the database work of a flush, which is detached from the
 // caller: the erasure it records has already committed.
 const flushTimeout = 30 * time.Second
@@ -24,7 +33,9 @@ var (
 	// ErrJournalUnavailable is returned while the journal cannot be written.
 	ErrJournalUnavailable = errors.New("erasure journal cannot be written")
 
-	errStopped = errors.New("erasure service is stopped")
+	errStopped        = errors.New("erasure service is stopped")
+	errNotStarted     = errors.New("erasure service is not started")
+	errAlreadyStarted = errors.New("erasure service is already started")
 )
 
 // Option configures a Service.
@@ -46,6 +57,7 @@ type Service struct {
 	requests chan eraseRequest
 	failed   chan error
 	stopped  chan struct{}
+	started  atomic.Bool
 
 	// Owned by the flusher goroutine.
 	breakerOpen bool
@@ -103,7 +115,8 @@ func (s *Service) Recover(ctx context.Context) error {
 	if !exists {
 		if len(rows) > 0 {
 			return fmt.Errorf("erasure journal is missing but the database holds %d erasure records; "+
-				"put the journal directory back or run `teagramd maintenance reseed-erasure-journal`", len(rows))
+				"restore the journal directory. Only if no copy of it exists, run "+
+				"`teagramd maintenance reseed-erasure-journal`: %s", len(rows), ReseedWarning)
 		}
 		if err := s.journal.Create(); err != nil {
 			return err
@@ -115,11 +128,14 @@ func (s *Service) Recover(ctx context.Context) error {
 		inDatabase[row.Seq] = true
 		held, ok := records[row.Seq]
 		switch {
-		case ok && !samePayload(held, row):
-			return fmt.Errorf("erasure sequence %d differs between the database and the journal", row.Seq)
+		case ok && !samePayload(held, row.AccountErasure):
+			return fmt.Errorf("erasure sequence %d differs between the database and the journal; "+
+				"keep both, restore the journal from its own backup if it is the damaged side, "+
+				"and never run reseed over a differing record", row.Seq)
 		case !ok && row.Flushed:
 			return fmt.Errorf("database has erasure sequence %d the journal lacks; "+
-				"run `teagramd maintenance reseed-erasure-journal` after checking the journal directory", row.Seq)
+				"keep both and restore the journal from its own backup. Only if no copy of it exists, run "+
+				"`teagramd maintenance reseed-erasure-journal`: %s", row.Seq, ReseedWarning)
 		}
 	}
 	if err := s.flush(ctx, s.journal.Backfill); err != nil {
@@ -167,14 +183,18 @@ func (s *Service) Recover(ctx context.Context) error {
 	return s.journal.writeBeat(beat)
 }
 
-// Start runs the flusher until the returned function is called.
-func (s *Service) Start() (stop func()) {
+// Start runs the flusher until the returned function is called. A service
+// starts once.
+func (s *Service) Start() (stop func(), err error) {
+	if !s.started.CompareAndSwap(false, true) {
+		return nil, errAlreadyStarted
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	go s.run(ctx)
 	return func() {
 		cancel()
 		<-s.stopped
-	}
+	}, nil
 }
 
 // Failed reports that the database no longer matches the journal. The server
@@ -185,6 +205,9 @@ func (s *Service) Failed() <-chan error { return s.failed }
 // record on disk. After an error the erasure may still have committed, in which
 // case its record stays pending and is flushed later.
 func (s *Service) EraseAccount(ctx context.Context, userID int64, deletedAt time.Time) error {
+	if !s.started.Load() {
+		return errNotStarted
+	}
 	request := eraseRequest{ctx: ctx, userID: userID, deletedAt: deletedAt, reply: make(chan error, 1)}
 	select {
 	case s.requests <- request:
@@ -235,6 +258,10 @@ func (s *Service) tick(ctx context.Context) {
 	}
 	if err := s.flushPending(ctx); err != nil {
 		s.log.Error("flush pending erasure records", "err", err)
+	}
+	// The heartbeat also tells a reseed that this server is running, so a
+	// journal that cannot be written does not stop it.
+	if s.tripped != nil {
 		return
 	}
 	if err := s.beat(ctx); err != nil {
@@ -250,7 +277,10 @@ func (s *Service) flushPending(ctx context.Context) error {
 	switch {
 	case errors.Is(err, ErrDiverged):
 		s.trip(err)
-	case errors.Is(err, ErrJournalUnavailable):
+	case errors.Is(err, ErrJournalUnavailable), errors.Is(err, ErrJournalCorrupt):
+		if !s.breakerOpen {
+			s.log.Error("erasure journal breaker opened; refusing new erasures", "err", err)
+		}
 		s.breakerOpen = true
 	case err == nil:
 		s.breakerOpen = false
@@ -266,7 +296,7 @@ func (s *Service) flush(ctx context.Context, write func(store.AccountErasure) er
 	}
 	for _, r := range pending {
 		if err := write(r); err != nil {
-			if errors.Is(err, ErrDiverged) {
+			if errors.Is(err, ErrDiverged) || errors.Is(err, ErrJournalCorrupt) {
 				return err
 			}
 			return fmt.Errorf("%w: %w", ErrJournalUnavailable, err)
@@ -280,11 +310,19 @@ func (s *Service) flush(ctx context.Context, write func(store.AccountErasure) er
 
 // beat advances the heartbeat in the database, then in the journal directory. A
 // database behind the directory was rolled back under this server; advancing it
-// would hide that from the next start.
+// would hide that from the next start. So would replacing a heartbeat that is
+// unreadable or gone, which Recover left in place.
 func (s *Service) beat(ctx context.Context) error {
 	fileBeat, err := s.journal.readBeat()
-	if err != nil && !errors.Is(err, errBeatCorrupt) {
+	switch {
+	case errors.Is(err, errBeatCorrupt):
+		s.trip(fmt.Errorf("%w: %w", ErrDiverged, err))
+		return nil
+	case err != nil:
 		return err
+	case fileBeat == 0:
+		s.trip(fmt.Errorf("%w: the journal heartbeat is gone", ErrDiverged))
+		return nil
 	}
 	dbBeat, _, err := s.st.AccountErasureState(ctx)
 	if err != nil {
@@ -309,8 +347,18 @@ func (s *Service) trip(err error) {
 
 // Reseed appends the database's records that the journal lacks and returns how
 // many. It never removes or replaces a record on either side; a sequence the two
-// hold differently is ErrDiverged and nothing is written.
+// hold differently is ErrDiverged and nothing is written. It refuses while the
+// heartbeat is fresh, as the server is then writing the journal. See
+// ReseedWarning for what it cannot recover.
 func Reseed(ctx context.Context, st *store.Store, journal *Journal) (int, error) {
+	age, beating, err := journal.beatAge()
+	if err != nil {
+		return 0, err
+	}
+	if beating && age < reseedQuiet {
+		return 0, fmt.Errorf("the journal heartbeat is %s old: stop teagramd and wait until it is %s old",
+			age.Truncate(time.Second), reseedQuiet)
+	}
 	rows, err := st.AccountErasures(ctx)
 	if err != nil {
 		return 0, err
@@ -320,7 +368,7 @@ func Reseed(ctx context.Context, st *store.Store, journal *Journal) (int, error)
 		return 0, err
 	}
 	for _, row := range rows {
-		if held, ok := records[row.Seq]; ok && !samePayload(held, row) {
+		if held, ok := records[row.Seq]; ok && !samePayload(held, row.AccountErasure) {
 			return 0, fmt.Errorf("%w: sequence %d", ErrDiverged, row.Seq)
 		}
 	}
@@ -332,7 +380,7 @@ func Reseed(ctx context.Context, st *store.Store, journal *Journal) (int, error)
 	added := 0
 	for _, row := range rows {
 		if _, ok := records[row.Seq]; !ok {
-			if err := journal.Backfill(row); err != nil {
+			if err := journal.Backfill(row.AccountErasure); err != nil {
 				return added, err
 			}
 			added++

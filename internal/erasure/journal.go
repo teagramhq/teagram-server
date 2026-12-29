@@ -32,49 +32,80 @@ var (
 	// database handed out a sequence the journal already covers, for something
 	// else. It means the database was replaced or rolled back.
 	ErrDiverged = errors.New("erasure journal disagrees with the database at or below its latest sequence")
+	// ErrJournalCorrupt reports a journal line that does not decode. Nothing is
+	// appended to such a journal.
+	ErrJournalCorrupt = errors.New("erasure journal is corrupt")
 
 	errBeatCorrupt = errors.New("erasure journal heartbeat is unreadable")
 
 	castagnoli = crc32.MakeTable(crc32.Castagnoli)
 )
 
-// Journal is the node-local erasure journal. It has one writer at a time.
-type Journal struct{ dir string }
+// dirSetting is the setting that names the journal directory.
+const dirSetting = "TG_ERASURE_JOURNAL_DIR"
+
+// Journal is the node-local erasure journal. It has one writer at a time: the
+// server's flusher, or a reseed, which refuses to run beside the server.
+type Journal struct {
+	dir string
+	// syncFile is (*os.File).Sync, replaced by tests to fail an append.
+	syncFile func(*os.File) error
+}
 
 // OpenJournal prepares dir and fails unless it can be written.
 func OpenJournal(dir string) (*Journal, error) {
 	if dir == "" {
-		return nil, errors.New("erasure journal: directory required")
+		return nil, errors.New("erasure journal: " + dirSetting + " names no directory")
+	}
+	fail := func(step string, err error) (*Journal, error) {
+		return nil, fmt.Errorf("erasure journal: %s (%s=%s): %w", step, dirSetting, dir, err)
 	}
 	_, statErr := os.Stat(dir)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return nil, fmt.Errorf("erasure journal: create directory: %w", err)
+		return fail("create the directory", err)
 	}
 	if errors.Is(statErr, fs.ErrNotExist) {
 		if err := syncDir(filepath.Dir(dir)); err != nil {
-			return nil, fmt.Errorf("erasure journal: sync parent directory: %w", err)
+			return fail("sync the parent directory", err)
 		}
 	}
 	probe, err := os.CreateTemp(dir, ".probe-*")
 	if err != nil {
-		return nil, fmt.Errorf("erasure journal: directory is not writable: %w", err)
+		return fail("create a file in the directory", err)
 	}
-	_, writeErr := probe.WriteString("probe\n")
-	if err := errors.Join(writeErr, probe.Sync(), probe.Close(), os.Remove(probe.Name())); err != nil {
-		return nil, fmt.Errorf("erasure journal: directory is not writable: %w", err)
+	discard := func(step string, err error) (*Journal, error) {
+		return fail(step, errors.Join(err, probe.Close(), os.Remove(probe.Name())))
 	}
-	j := &Journal{dir: dir}
+	if _, err := probe.WriteString("probe\n"); err != nil {
+		return discard("write a file in the directory", err)
+	}
+	if err := probe.Sync(); err != nil {
+		return discard("sync a file in the directory", err)
+	}
+	if err := errors.Join(probe.Close(), os.Remove(probe.Name())); err != nil {
+		return fail("close and remove a file in the directory", err)
+	}
+	j := &Journal{dir: dir, syncFile: (*os.File).Sync}
 	file, err := os.OpenFile(j.path(), os.O_RDWR, 0) // #nosec G304 -- operator-configured directory, fixed name.
 	switch {
 	case errors.Is(err, fs.ErrNotExist):
 		return j, nil
 	case err != nil:
-		return nil, fmt.Errorf("erasure journal: file is not writable: %w", err)
+		return fail("open the journal for writing", err)
 	}
 	if err := file.Close(); err != nil {
-		return nil, fmt.Errorf("erasure journal: %w", err)
+		return fail("close the journal", err)
 	}
 	return j, nil
+}
+
+// usable rejects a Journal that OpenJournal did not return, whose files would
+// land in the working directory.
+func (j *Journal) usable() error {
+	if j.dir == "" {
+		return errors.New("erasure journal: no directory")
+	}
+	return nil
 }
 
 func (j *Journal) path() string { return filepath.Join(j.dir, JournalFile) }
@@ -98,6 +129,9 @@ func (j *Journal) Load() (map[int64]store.AccountErasure, bool, error) {
 
 // Create makes an empty journal if there is none. It never truncates one.
 func (j *Journal) Create() error {
+	if err := j.usable(); err != nil {
+		return err
+	}
 	file, err := os.OpenFile(j.path(), os.O_CREATE|os.O_WRONLY, 0o600) // #nosec G304 -- operator-configured directory, fixed name.
 	if err != nil {
 		return fmt.Errorf("erasure journal: create: %w", err)
@@ -117,6 +151,12 @@ func (j *Journal) Append(r store.AccountErasure) error { return j.write(r, true)
 func (j *Journal) Backfill(r store.AccountErasure) error { return j.write(r, false) }
 
 func (j *Journal) write(r store.AccountErasure, ordered bool) (err error) {
+	if err := j.usable(); err != nil {
+		return err
+	}
+	if err := validRecord(r); err != nil {
+		return fmt.Errorf("erasure journal: refuse record: %w", err)
+	}
 	// No O_CREATE: a journal that has vanished has lost its history.
 	file, err := os.OpenFile(j.path(), os.O_RDWR|os.O_APPEND, 0) // #nosec G304 -- operator-configured directory, fixed name.
 	if err != nil {
@@ -140,7 +180,7 @@ func (j *Journal) write(r store.AccountErasure, ordered bool) (err error) {
 			return fmt.Errorf("%w: sequence %d", ErrDiverged, r.Seq)
 		}
 		// The line may have been written but never synced before a crash.
-		if err := file.Sync(); err != nil {
+		if err := j.syncFile(file); err != nil {
 			return fmt.Errorf("erasure journal: sync: %w", err)
 		}
 		return nil
@@ -155,12 +195,26 @@ func (j *Journal) write(r store.AccountErasure, ordered bool) (err error) {
 	}
 	_, err = file.WriteString(encodeRecord(r))
 	if err == nil {
-		err = file.Sync()
+		err = j.syncFile(file)
 	}
 	if err != nil {
 		// Take the line back: after a failed sync a later sync can succeed
 		// without the bytes ever reaching disk.
 		return fmt.Errorf("erasure journal: append: %w", errors.Join(err, file.Truncate(int64(complete))))
+	}
+	return nil
+}
+
+// validRecord holds the values a journal line can carry, for the writer and the
+// decoder alike.
+func validRecord(r store.AccountErasure) error {
+	switch {
+	case r.Seq <= 0:
+		return fmt.Errorf("sequence %d is not positive", r.Seq)
+	case r.UserID <= 0:
+		return fmt.Errorf("user id %d is not positive", r.UserID)
+	case r.DeletedAt.IsZero():
+		return errors.New("no deletion time")
 	}
 	return nil
 }
@@ -184,8 +238,11 @@ func decodeRecord(line string) (store.AccountErasure, error) {
 		return store.AccountErasure{}, err
 	}
 	r := store.AccountErasure{Seq: seq, UserID: userID, DeletedAt: time.UnixMicro(micros).UTC()}
+	if err := validRecord(r); err != nil {
+		return store.AccountErasure{}, err
+	}
 	// Re-encoding checks the kind, the checksum and the exact spelling at once.
-	if seq <= 0 || userID <= 0 || encodeRecord(r) != line+"\n" {
+	if encodeRecord(r) != line+"\n" {
 		return store.AccountErasure{}, errors.New("unknown kind, bad checksum or malformed value")
 	}
 	return r, nil
@@ -203,10 +260,10 @@ func decodeJournal(data []byte) (map[int64]store.AccountErasure, int, error) {
 	for i, line := range strings.Split(string(data[:complete-1]), "\n") {
 		r, err := decodeRecord(line)
 		if err != nil {
-			return nil, 0, fmt.Errorf("erasure journal: decode line %d: %w", i+1, err)
+			return nil, 0, fmt.Errorf("%w: decode line %d: %w", ErrJournalCorrupt, i+1, err)
 		}
 		if held, ok := records[r.Seq]; ok && !samePayload(held, r) {
-			return nil, 0, fmt.Errorf("erasure journal: decode line %d: sequence %d appears twice", i+1, r.Seq)
+			return nil, 0, fmt.Errorf("%w: decode line %d: sequence %d appears twice", ErrJournalCorrupt, i+1, r.Seq)
 		}
 		records[r.Seq] = r
 	}
@@ -227,7 +284,8 @@ func maxSeq(records map[int64]store.AccountErasure) int64 {
 
 // readBeat returns the stored heartbeat, or zero when none was written yet.
 func (j *Journal) readBeat() (int64, error) {
-	data, err := os.ReadFile(filepath.Join(j.dir, beatFile)) // #nosec G304 -- operator-configured directory, fixed name.
+	path := filepath.Join(j.dir, beatFile)
+	data, err := os.ReadFile(path) // #nosec G304 -- operator-configured directory, fixed name.
 	if errors.Is(err, fs.ErrNotExist) {
 		return 0, nil
 	}
@@ -235,14 +293,33 @@ func (j *Journal) readBeat() (int64, error) {
 		return 0, fmt.Errorf("erasure journal: read heartbeat: %w", err)
 	}
 	beat, err := strconv.ParseInt(strings.TrimSuffix(string(data), "\n"), 10, 64)
-	if err != nil || beat < 0 {
-		return 0, errBeatCorrupt
+	if err != nil {
+		return 0, fmt.Errorf("%w: %s: %w", errBeatCorrupt, path, err)
+	}
+	if beat < 0 {
+		return 0, fmt.Errorf("%w: %s: negative value %d", errBeatCorrupt, path, beat)
 	}
 	return beat, nil
 }
 
+// beatAge returns how long ago the heartbeat was written, and false when there
+// is none.
+func (j *Journal) beatAge() (time.Duration, bool, error) {
+	info, err := os.Stat(filepath.Join(j.dir, beatFile))
+	if errors.Is(err, fs.ErrNotExist) {
+		return 0, false, nil
+	}
+	if err != nil {
+		return 0, false, fmt.Errorf("erasure journal: stat heartbeat: %w", err)
+	}
+	return time.Since(info.ModTime()), true, nil
+}
+
 // writeBeat replaces the stored heartbeat atomically.
 func (j *Journal) writeBeat(beat int64) error {
+	if err := j.usable(); err != nil {
+		return err
+	}
 	file, err := os.CreateTemp(j.dir, ".beat-*")
 	if err != nil {
 		return fmt.Errorf("erasure journal: write heartbeat: %w", err)

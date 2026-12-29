@@ -94,7 +94,10 @@ func TestErasedAccountStaysErasedAfterDatabaseRestore(t *testing.T) {
 	if err := eraser.Recover(ctx); err != nil {
 		t.Fatalf("recover: %v", err)
 	}
-	stopEraser := eraser.Start()
+	stopEraser, err := eraser.Start()
+	if err != nil {
+		t.Fatalf("start eraser: %v", err)
+	}
 	if err := eraser.EraseAccount(ctx, bob.ID, time.Now()); err != nil {
 		t.Fatalf("erase: %v", err)
 	}
@@ -175,6 +178,9 @@ func newErasureDeployment(t *testing.T) erasureDeployment {
 type erasureDaemon struct {
 	command *osexec.Cmd
 	done    chan struct{}
+	// waitErr is how the process ended, readable once done is closed.
+	waitErr error
+	stopped bool
 	output  *bytes.Buffer
 	port    int
 	key     *rsa.PrivateKey
@@ -205,8 +211,7 @@ func (d erasureDeployment) start(t *testing.T, ctx context.Context, dsn string) 
 	}
 	go func() {
 		defer close(daemon.done)
-		// The exit status is irrelevant: the daemon is stopped by signal.
-		_ = command.Wait() //nolint:errcheck // see above
+		daemon.waitErr = command.Wait()
 	}()
 	t.Cleanup(func() {
 		daemon.stop(t)
@@ -218,8 +223,24 @@ func (d erasureDeployment) start(t *testing.T, ctx context.Context, dsn string) 
 	return daemon
 }
 
+// stop ends the daemon once and fails the test unless it exited cleanly or on
+// the signal sent here.
 func (d *erasureDaemon) stop(t *testing.T) {
 	t.Helper()
+	if d.stopped {
+		return
+	}
+	d.stopped = true
+	defer func() {
+		if exit, ok := errors.AsType[*osexec.ExitError](d.waitErr); ok {
+			if status, ok := exit.Sys().(syscall.WaitStatus); ok && status.Signaled() && status.Signal() == syscall.SIGTERM {
+				return
+			}
+		}
+		if d.waitErr != nil {
+			t.Errorf("teagramd exit: %v", d.waitErr)
+		}
+	}()
 	select {
 	case <-d.done:
 		return

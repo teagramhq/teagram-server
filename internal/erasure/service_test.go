@@ -1,6 +1,7 @@
 package erasure_test
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -8,7 +9,10 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
+	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -78,18 +82,27 @@ func closeStore(t *testing.T, st *store.Store) {
 
 func start(t *testing.T, dsn, dir string, opts ...erasure.Option) *server {
 	t.Helper()
+	return startLogging(t, slog.New(slog.DiscardHandler), dsn, dir, opts...)
+}
+
+func startLogging(t *testing.T, log *slog.Logger, dsn, dir string, opts ...erasure.Option) *server {
+	t.Helper()
 	st := openStore(t, dsn)
 	journal, err := erasure.OpenJournal(dir)
 	if err != nil {
 		t.Fatalf("open journal: %v", err)
 	}
-	service := erasure.NewService(st, journal, slog.New(slog.DiscardHandler), opts...)
+	service := erasure.NewService(st, journal, log, opts...)
 	if err := service.Recover(t.Context()); err != nil {
 		closeStore(t, st)
 		t.Fatalf("recover: %v", err)
 	}
 	s := &server{t: t, st: st, service: service}
-	stopService := service.Start()
+	stopService, err := service.Start()
+	if err != nil {
+		closeStore(t, st)
+		t.Fatalf("start: %v", err)
+	}
 	stopped := false
 	s.stop = func() {
 		if stopped {
@@ -128,7 +141,7 @@ func (s *server) erase(userID int64, at time.Time) {
 	}
 }
 
-func (s *server) outbox() []store.AccountErasure {
+func (s *server) outbox() []store.AccountErasureRow {
 	s.t.Helper()
 	records, err := s.st.AccountErasures(s.t.Context())
 	if err != nil {
@@ -393,6 +406,55 @@ func TestHeartbeatRollbackUnderARunningServerTrips(t *testing.T) {
 	expectFailure(t, s)
 }
 
+func TestCorruptHeartbeatUnderARunningServerTrips(t *testing.T) {
+	t.Parallel()
+	dsn, dir := newDeployment(t)
+	s := start(t, dsn, dir, erasure.WithBeatInterval(20*time.Millisecond))
+	beatPath := filepath.Join(dir, "beat")
+	err := damageUntilFailure(t, s, func() { writeFile(t, beatPath, "12x\n") })
+	var syntax *strconv.NumError
+	if !errors.Is(err, erasure.ErrDiverged) || !errors.As(err, &syntax) || !strings.Contains(err.Error(), beatPath) {
+		t.Fatalf("failure = %v, want ErrDiverged with the parse error and %s", err, beatPath)
+	}
+	// Several beats later the damage is still there to be examined.
+	time.Sleep(100 * time.Millisecond)
+	if got := readFile(t, beatPath); got != "12x\n" {
+		t.Fatalf("the unreadable heartbeat was overwritten with %q", got)
+	}
+}
+
+func TestMissingHeartbeatUnderARunningServerTrips(t *testing.T) {
+	t.Parallel()
+	dsn, dir := newDeployment(t)
+	s := start(t, dsn, dir, erasure.WithBeatInterval(20*time.Millisecond))
+	err := damageUntilFailure(t, s, func() {
+		if err := os.Remove(filepath.Join(dir, "beat")); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			t.Fatal(err)
+		}
+	})
+	if !errors.Is(err, erasure.ErrDiverged) {
+		t.Fatalf("failure = %v, want ErrDiverged", err)
+	}
+}
+
+// damageUntilFailure repeats damage until the service reports a failure: one
+// call could land between a beat's read and its write, which would undo it.
+func damageUntilFailure(t *testing.T, s *server, damage func()) error {
+	t.Helper()
+	deadline := time.After(10 * time.Second)
+	for {
+		damage()
+		select {
+		case err := <-s.service.Failed():
+			damage()
+			return err
+		case <-deadline:
+			t.Fatal("the service did not report the damaged heartbeat")
+		case <-time.After(50 * time.Millisecond):
+		}
+	}
+}
+
 // pend commits an erasure whose record the journal has not received.
 func pend(t *testing.T, dsn string, userID int64) store.AccountErasure {
 	t.Helper()
@@ -449,6 +511,7 @@ func TestRecoverReplaysErasuresLostToARestore(t *testing.T) {
 	s := start(t, dsn, dir)
 	b := s.user("+15551820001")
 	kept := s.user("+15551820002")
+	late := s.user("+15551820006")
 	if err := s.st.ClaimUsername(t.Context(), b.ID, "replayedhandle"); err != nil {
 		t.Fatal(err)
 	}
@@ -461,6 +524,10 @@ func TestRecoverReplaysErasuresLostToARestore(t *testing.T) {
 	s.user("+15551820003")
 	short := s.user("+15551820004")
 	s.erase(short.ID, erasedAt.Add(time.Minute))
+	if err := s.st.ClaimUsername(t.Context(), late.ID, "lostwindowhandle"); err != nil {
+		t.Fatal(err)
+	}
+	s.erase(late.ID, erasedAt.Add(2*time.Minute))
 	lost := s.outbox()
 	s.stop()
 
@@ -472,7 +539,7 @@ func TestRecoverReplaysErasuresLostToARestore(t *testing.T) {
 		t.Fatal("replay erased an account that was never erased")
 	}
 	replayed := s.outbox()
-	if len(replayed) != 2 {
+	if len(replayed) != 3 || !s.account(late.ID).IsDeleted() {
 		t.Fatalf("outbox = %+v", replayed)
 	}
 	for i, record := range replayed {
@@ -488,6 +555,14 @@ func TestRecoverReplaysErasuresLostToARestore(t *testing.T) {
 	if ok {
 		t.Fatalf("erased handle still resolves: %+v", handle)
 	}
+	// A name the restored database still had is held. One first taken inside
+	// the loss window is unknown to it and to the journal, so it is free.
+	if err := s.st.ClaimUsername(t.Context(), kept.ID, "replayedhandle"); !errors.Is(err, store.ErrUsernameOccupied) {
+		t.Fatalf("claim of the held handle = %v, want ErrUsernameOccupied", err)
+	}
+	if err := s.st.ClaimUsername(t.Context(), kept.ID, "lostwindowhandle"); err != nil {
+		t.Fatalf("claim of a handle first taken inside the loss window: %v", err)
+	}
 	if s.lastRestore().IsZero() {
 		t.Fatal("restore was not recorded")
 	}
@@ -497,8 +572,8 @@ func TestRecoverReplaysErasuresLostToARestore(t *testing.T) {
 		t.Fatalf("new user id %d reuses the loss window up to %d", next.ID, short.ID)
 	}
 	s.erase(next.ID, erasedAt)
-	if records := s.outbox(); records[2].Seq <= lost[1].Seq {
-		t.Fatalf("new sequence %d is not past %d", records[2].Seq, lost[1].Seq)
+	if records := s.outbox(); records[3].Seq <= lost[2].Seq {
+		t.Fatalf("new sequence %d is not past %d", records[3].Seq, lost[2].Seq)
 	}
 }
 
@@ -565,16 +640,21 @@ func journaled(t *testing.T) (dsn, dir string, record store.AccountErasure) {
 	s := start(t, dsn, dir)
 	b := s.user("+15551820001")
 	s.erase(b.ID, erasedAt)
-	record = s.outbox()[0]
+	record = s.outbox()[0].AccountErasure
 	s.stop()
 	return dsn, dir, record
 }
 
-func expectRefusal(t *testing.T, dsn, dir, want string) {
+func expectRefusal(t *testing.T, dsn, dir string, wants ...string) {
 	t.Helper()
 	err := recoverGate(t, dsn, dir)
-	if err == nil || !strings.Contains(err.Error(), want) {
-		t.Fatalf("recover = %v, want an error naming %q", err, want)
+	if err == nil {
+		t.Fatalf("recover succeeded, want an error naming %q", wants)
+	}
+	for _, want := range wants {
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("recover = %v, want an error naming %q", err, want)
+		}
 	}
 }
 
@@ -582,7 +662,7 @@ func TestRecoverRefusesADatabaseSequenceTheJournalLacks(t *testing.T) {
 	t.Parallel()
 	dsn, dir, _ := journaled(t)
 	writeFile(t, journalPath(dir), "")
-	expectRefusal(t, dsn, dir, "journal lacks")
+	expectRefusal(t, dsn, dir, "journal lacks", "keep both", "never replayed")
 }
 
 func TestRecoverRefusesADifferingPayload(t *testing.T) {
@@ -590,7 +670,7 @@ func TestRecoverRefusesADifferingPayload(t *testing.T) {
 	dsn, dir, record := journaled(t)
 	record.UserID++
 	writeFile(t, journalPath(dir), recordLine(t, record))
-	expectRefusal(t, dsn, dir, "differs")
+	expectRefusal(t, dsn, dir, "differs", "keep both", "never run reseed")
 }
 
 func TestRecoverRefusesAMissingJournalWithRecords(t *testing.T) {
@@ -599,7 +679,7 @@ func TestRecoverRefusesAMissingJournalWithRecords(t *testing.T) {
 	if err := os.Remove(journalPath(dir)); err != nil {
 		t.Fatal(err)
 	}
-	expectRefusal(t, dsn, dir, "reseed-erasure-journal")
+	expectRefusal(t, dsn, dir, "restore the journal directory", "reseed-erasure-journal", "never replayed")
 	if _, err := os.Stat(journalPath(dir)); !errors.Is(err, fs.ErrNotExist) {
 		t.Fatalf("a refused start left a journal behind: %v", err)
 	}
@@ -635,6 +715,7 @@ func TestReseedAppendsMissingRecordsAndDiscardsNone(t *testing.T) {
 	// The journal lost the database's record and holds one of its own.
 	other := store.AccountErasure{Seq: record.Seq + 5, UserID: 4242, DeletedAt: erasedAt}
 	writeFile(t, journalPath(dir), recordLine(t, other))
+	ageHeartbeat(t, dir)
 
 	st := openStore(t, dsn)
 	defer closeStore(t, st)
@@ -672,6 +753,7 @@ func TestReseedRecreatesAMissingJournal(t *testing.T) {
 	if err := os.Remove(journalPath(dir)); err != nil {
 		t.Fatal(err)
 	}
+	ageHeartbeat(t, dir)
 	st := openStore(t, dsn)
 	journal, err := erasure.OpenJournal(dir)
 	if err != nil {
@@ -685,5 +767,208 @@ func TestReseedRecreatesAMissingJournal(t *testing.T) {
 	start(t, dsn, dir)
 	if got := journalRecords(t, dir); got[record.Seq].UserID != record.UserID {
 		t.Fatalf("journal = %+v", got)
+	}
+}
+
+// ageHeartbeat makes the journal directory look as it does once the server has
+// been stopped for a while.
+func ageHeartbeat(t *testing.T, dir string) {
+	t.Helper()
+	past := time.Now().Add(-time.Hour)
+	if err := os.Chtimes(filepath.Join(dir, "beat"), past, past); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestReseedRefusesWhileTheServerMayBeRunning(t *testing.T) {
+	t.Parallel()
+	dsn, dir, record := journaled(t)
+	// The server beats even while the journal cannot take records.
+	s := start(t, dsn, dir, erasure.WithBeatInterval(20*time.Millisecond))
+	c := s.user("+15551820002")
+	repair := breakJournal(t, dir)
+	if err := s.service.EraseAccount(t.Context(), c.ID, erasedAt); err == nil {
+		t.Fatal("erase with an unwritable journal succeeded")
+	}
+	ageHeartbeat(t, dir)
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		info, err := os.Stat(filepath.Join(dir, "beat"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if time.Since(info.ModTime()) < time.Minute {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("no heartbeat while the journal cannot be written")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	s.stop()
+	repair()
+
+	writeFile(t, journalPath(dir), "")
+	st := openStore(t, dsn)
+	defer closeStore(t, st)
+	journal, err := erasure.OpenJournal(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := erasure.Reseed(t.Context(), st, journal); err == nil || !strings.Contains(err.Error(), "stop teagramd") {
+		t.Fatalf("reseed beside a running server = %v", err)
+	}
+	if got := loadRecords(t, journal); len(got) != 0 {
+		t.Fatalf("a refused reseed wrote %+v", got)
+	}
+	ageHeartbeat(t, dir)
+	if added, err := erasure.Reseed(t.Context(), st, journal); err != nil || added != 2 {
+		t.Fatalf("reseed once stopped = %d, %v", added, err)
+	}
+	if got := loadRecords(t, journal); got[record.Seq].UserID != record.UserID {
+		t.Fatalf("journal = %+v", got)
+	}
+}
+
+func TestBreakerOpeningIsLoggedOnceWithItsCause(t *testing.T) {
+	t.Parallel()
+	dsn, dir := newDeployment(t)
+	var log bytes.Buffer
+	s := startLogging(t, slog.New(slog.NewTextHandler(&log, nil)), dsn, dir, erasure.WithBeatInterval(time.Hour))
+	b, c := s.user("+15551820001"), s.user("+15551820002")
+
+	breakJournal(t, dir)
+	for _, id := range []int64{b.ID, c.ID} {
+		if err := s.service.EraseAccount(t.Context(), id, erasedAt); err == nil {
+			t.Fatal("erase with an unwritable journal succeeded")
+		}
+	}
+	s.stop()
+	var opened []string
+	for line := range strings.Lines(log.String()) {
+		if strings.Contains(line, "level=ERROR") && strings.Contains(line, "breaker opened") {
+			opened = append(opened, line)
+		}
+	}
+	if len(opened) != 1 || !strings.Contains(opened[0], erasure.JournalFile) {
+		t.Fatalf("breaker lines = %q, want one naming the cause", opened)
+	}
+}
+
+func TestEraseAccountBeforeStartFails(t *testing.T) {
+	t.Parallel()
+	dsn, dir := newDeployment(t)
+	st := openStore(t, dsn)
+	defer closeStore(t, st)
+	journal, err := erasure.OpenJournal(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	service := erasure.NewService(st, journal, slog.New(slog.DiscardHandler))
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	if err := service.EraseAccount(ctx, 1, erasedAt); err == nil || errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("erase before Start = %v, want an immediate error", err)
+	}
+}
+
+func TestStartRunsOnce(t *testing.T) {
+	t.Parallel()
+	dsn, dir := newDeployment(t)
+	s := start(t, dsn, dir)
+	if _, err := s.service.Start(); err == nil {
+		t.Fatal("a second Start succeeded")
+	}
+}
+
+func TestCorruptJournalUnderARunningServerIsItsOwnError(t *testing.T) {
+	t.Parallel()
+	dsn, dir := newDeployment(t)
+	var log bytes.Buffer
+	s := startLogging(t, slog.New(slog.NewTextHandler(&log, nil)), dsn, dir, erasure.WithBeatInterval(time.Hour))
+	b, c := s.user("+15551820001"), s.user("+15551820002")
+
+	writeFile(t, journalPath(dir), "junk\n")
+	err := s.service.EraseAccount(t.Context(), b.ID, erasedAt)
+	if !errors.Is(err, erasure.ErrJournalCorrupt) || errors.Is(err, erasure.ErrJournalUnavailable) {
+		t.Fatalf("erase over a corrupt journal = %v, want ErrJournalCorrupt", err)
+	}
+	// The breaker holds new erasures back here too.
+	if err := s.service.EraseAccount(t.Context(), c.ID, erasedAt); !errors.Is(err, erasure.ErrJournalCorrupt) {
+		t.Fatalf("erase with the breaker open = %v", err)
+	}
+	if s.account(c.ID).IsDeleted() {
+		t.Fatal("the open breaker let an erasure commit")
+	}
+	s.stop()
+	if n := strings.Count(log.String(), "breaker opened"); n != 1 {
+		t.Fatalf("breaker logged %d times", n)
+	}
+	if got := readFile(t, journalPath(dir)); got != "junk\n" {
+		t.Fatalf("the corrupt journal was changed to %q", got)
+	}
+}
+
+func TestConcurrentErasuresAreSerialized(t *testing.T) {
+	t.Parallel()
+	dsn, dir := newDeployment(t)
+	s := start(t, dsn, dir, erasure.WithBeatInterval(5*time.Millisecond))
+	ids := make([]int64, 8)
+	for i := range ids {
+		ids[i] = s.user(fmt.Sprintf("+1555182001%d", i)).ID
+	}
+	var wg sync.WaitGroup
+	for _, id := range ids {
+		wg.Go(func() {
+			if err := s.service.EraseAccount(t.Context(), id, erasedAt); err != nil {
+				t.Errorf("erase %d: %v", id, err)
+			}
+		})
+	}
+	wg.Wait()
+
+	records, journal := s.outbox(), journalRecords(t, dir)
+	if len(records) != len(ids) || len(journal) != len(ids) {
+		t.Fatalf("outbox = %+v, journal = %+v", records, journal)
+	}
+	erased := make([]int64, 0, len(records))
+	for i, r := range records {
+		if r.Seq != records[0].Seq+int64(i) || !r.Flushed || journal[r.Seq].UserID != r.UserID || !journal[r.Seq].DeletedAt.Equal(r.DeletedAt) {
+			t.Fatalf("record %d = %+v, journal holds %+v", i, r, journal[r.Seq])
+		}
+		erased = append(erased, r.UserID)
+	}
+	slices.Sort(erased)
+	if !slices.Equal(erased, ids) {
+		t.Fatalf("erased = %v, want %v", erased, ids)
+	}
+}
+
+func TestRecoverIgnoresACrashBetweenTheTwoHeartbeatWrites(t *testing.T) {
+	t.Parallel()
+	dsn, dir := newDeployment(t)
+	start(t, dsn, dir).stop()
+	// The database advanced and the directory never heard of it.
+	st := openStore(t, dsn)
+	if _, err := st.AdvanceAccountErasureBeat(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	closeStore(t, st)
+	if at := start(t, dsn, dir).lastRestore(); !at.IsZero() {
+		t.Fatalf("restore recorded at %v after a crash between the heartbeat writes", at)
+	}
+}
+
+func TestRecoverRecordsARestoreWhenTheHeartbeatIsUnreadable(t *testing.T) {
+	t.Parallel()
+	dsn, dir := newDeployment(t)
+	start(t, dsn, dir).stop()
+	writeFile(t, filepath.Join(dir, "beat"), "junk\n")
+	s := start(t, dsn, dir)
+	if s.lastRestore().IsZero() {
+		t.Fatal("an unreadable heartbeat did not record a restore")
+	}
+	if got := readFile(t, filepath.Join(dir, "beat")); got == "junk\n" {
+		t.Fatal("the startup gate left the heartbeat unreadable")
 	}
 }

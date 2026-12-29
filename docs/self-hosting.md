@@ -367,11 +367,18 @@ its default path, `/var/lib/teagram/erasure-journal`. If you set
 `ReadWritePaths`. On the next start the
 server applies again every account erasure the restored database predates,
 before it accepts a connection. Restore only with `teagramd` stopped, and start a
-release that has the journal afterwards. If the server refuses to start because
-the journal and database disagree, keep both and read the logged reason. When the
-journal is missing or behind the database,
-`teagramd maintenance reseed-erasure-journal`, run as the `teagram` user with the
-service's environment, appends the database's records to it.
+release that has the journal afterwards.
+
+If the server refuses to start because the journal and database disagree, keep
+both and read the logged reason. A journal that is missing or behind the database
+has itself lost data: if you keep a copy of its directory apart from the backups
+above, put that back. Never reseed over a record the two hold differently.
+
+Only if no copy of the journal exists, run
+`teagramd maintenance reseed-erasure-journal` as the `teagram` user with the
+service's environment. It appends the database's records and nothing else: an
+erasure that only the lost journal held is never replayed, and that account stays
+un-erased. It refuses to run until the server has been stopped for two minutes.
 
 After restore, check the service status and HTTPS discovery endpoint as above.
 Never delete the Postgres volume as a substitute for restoring a dump.

@@ -472,6 +472,9 @@ func runMaintenanceCommand(args []string, log *slog.Logger, _ io.Writer, stderr 
 		if err != nil {
 			return err
 		}
+		if _, err := fmt.Fprintf(stderr, "Warning: %s\n", erasure.ReseedWarning); err != nil {
+			return fmt.Errorf("write erasure journal warning: %w", err)
+		}
 		added, err := erasure.Reseed(ctx, st, journal)
 		if err != nil {
 			return fmt.Errorf("reseed erasure journal: %w", err)
@@ -1199,7 +1202,10 @@ func runAtBlobModePath(log *slog.Logger, blobModePath string) (runErr error) {
 	if err := erasures.Recover(ctx); err != nil {
 		return fmt.Errorf("erasure journal gate: %w", err)
 	}
-	stopErasures := erasures.Start()
+	stopErasures, err := erasures.Start()
+	if err != nil {
+		return err
+	}
 	defer stopErasures()
 	if err := st.RefreshCatalogSnapshot(ctx); err != nil {
 		// Catalog data is optional for the built-in English behavior. A failed
@@ -1580,19 +1586,21 @@ func runAtBlobModePath(log *slog.Logger, blobModePath string) (runErr error) {
 		publicWebSocket = newPublicWebSocketListener(cfg, publicLn, publicHandler, publicClientDiscovery)
 	}
 
-	// The erasure tripwire ends serving like a failed listener does: every
-	// listener closes and the process exits non-zero.
-	go func() {
-		select {
-		case err := <-erasures.Failed():
-			botAPIErrors <- err
-		case <-serviceCtx.Done():
-		}
-	}()
+	go forwardErasureFailure(serviceCtx, erasures.Failed(), botAPIErrors)
 
 	return serveUntilBotAPIError(ctx, botAPIErrors, func(ctx context.Context) error {
 		return serveMTProto(ctx, server, ln, websocketLn, publicWebSocket)
 	})
+}
+
+// forwardErasureFailure makes the erasure tripwire end serving like a failed
+// listener does: every listener closes and the process exits non-zero.
+func forwardErasureFailure(ctx context.Context, failed <-chan error, failures chan<- error) {
+	select {
+	case err := <-failed:
+		failures <- err
+	case <-ctx.Done():
+	}
 }
 
 func closeStoreOnReturn(log *slog.Logger, closeStore func() error, runErr *error) {

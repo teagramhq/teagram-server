@@ -38,7 +38,7 @@ var (
 // account owns, because it is what initial basic-chat membership and key
 // binding, which take no owner lock, wait on.
 func (s *Store) EraseAccount(ctx context.Context, userID int64, deletedAt time.Time) error {
-	return s.eraseAccount(ctx, userID, deletedAt, erasureOutbox{})
+	return s.eraseAccount(ctx, userID, deletedAt, erasureOutbox{mode: erasureUnrecorded})
 }
 
 // EraseAccountRecorded is EraseAccount with the outbox record committed in the
@@ -47,25 +47,36 @@ func (s *Store) EraseAccount(ctx context.Context, userID int64, deletedAt time.T
 // than report success from here. An account erased without a record gets one
 // with its original deletion time.
 func (s *Store) EraseAccountRecorded(ctx context.Context, userID int64, deletedAt time.Time) error {
-	return s.eraseAccount(ctx, userID, deletedAt, erasureOutbox{record: true})
+	return s.eraseAccount(ctx, userID, deletedAt, erasureOutbox{mode: erasureRecorded})
 }
 
 // ReplayAccountErasure applies a journal record the database no longer has and
 // writes the record back under its sequence. An account that was created after
 // the restore point has no row, so it gets a tombstone that keeps its id.
 func (s *Store) ReplayAccountErasure(ctx context.Context, r AccountErasure) error {
-	return s.eraseAccount(ctx, r.UserID, r.DeletedAt, erasureOutbox{record: true, restoreSeq: r.Seq})
+	return s.eraseAccount(ctx, r.UserID, r.DeletedAt, erasureOutbox{mode: erasureReplayed, seq: r.Seq})
 }
 
-// erasureOutbox says what an erase writes to the erasure outbox.
+// erasureMode is what an erase writes to the erasure outbox.
+type erasureMode int
+
+const (
+	// erasureUnrecorded writes no record.
+	erasureUnrecorded erasureMode = iota
+	// erasureRecorded writes a record under a new sequence.
+	erasureRecorded
+	// erasureReplayed writes back the journal's record under its sequence.
+	erasureReplayed
+)
+
 type erasureOutbox struct {
-	record bool
-	// restoreSeq is set on replay, to the journal's sequence for the record.
-	restoreSeq int64
+	mode erasureMode
+	// seq is the journal's sequence, used only by erasureReplayed.
+	seq int64
 }
 
 func (o erasureOutbox) write(ctx context.Context, qtx Querier, userID int64, deletedAt time.Time) error {
-	if !o.record {
+	if o.mode == erasureUnrecorded {
 		return nil
 	}
 	at := pgtype.Timestamptz{Time: deletedAt, Valid: true}
@@ -73,8 +84,8 @@ func (o erasureOutbox) write(ctx context.Context, qtx Querier, userID int64, del
 		held int64
 		err  error
 	)
-	if o.restoreSeq != 0 {
-		held, err = qtx.CountAccountErasuresBySeq(ctx, o.restoreSeq)
+	if o.mode == erasureReplayed {
+		held, err = qtx.CountAccountErasuresBySeq(ctx, o.seq)
 	} else {
 		held, err = qtx.CountAccountErasuresForUser(ctx, userID)
 	}
@@ -83,8 +94,8 @@ func (o erasureOutbox) write(ctx context.Context, qtx Querier, userID int64, del
 		return fmt.Errorf("read erasure record: %w", err)
 	case held != 0:
 		return nil
-	case o.restoreSeq != 0:
-		err = qtx.RestoreAccountErasure(ctx, db.RestoreAccountErasureParams{Seq: o.restoreSeq, UserID: userID, DeletedAt: at})
+	case o.mode == erasureReplayed:
+		err = qtx.RestoreAccountErasure(ctx, db.RestoreAccountErasureParams{Seq: o.seq, UserID: userID, DeletedAt: at})
 	default:
 		err = qtx.InsertAccountErasure(ctx, db.InsertAccountErasureParams{UserID: userID, DeletedAt: at})
 	}
@@ -117,7 +128,7 @@ func (s *Store) eraseAccount(ctx context.Context, userID int64, deletedAt time.T
 		return commitAuthKeyRevocation(ctx, tx, "erase account")
 	}
 	switch {
-	case errors.Is(err, pgx.ErrNoRows) && outbox.restoreSeq != 0:
+	case errors.Is(err, pgx.ErrNoRows) && outbox.mode == erasureReplayed:
 		if err := qtx.InsertUserTombstone(ctx, db.InsertUserTombstoneParams{
 			UserID:    userID,
 			DeletedAt: pgtype.Timestamptz{Time: deletedAt, Valid: true},
@@ -131,10 +142,10 @@ func (s *Store) eraseAccount(ctx context.Context, userID int64, deletedAt time.T
 		return fmt.Errorf("erase account: load account: %w", err)
 	case account.Kind == UserKindBot:
 		return ErrBotAccount
-	case account.DeletedAt.Valid && !outbox.record:
+	case account.DeletedAt.Valid && outbox.mode == erasureUnrecorded:
 		return nil
 	case account.DeletedAt.Valid:
-		if outbox.restoreSeq == 0 {
+		if outbox.mode == erasureRecorded {
 			deletedAt = account.DeletedAt.Time
 		}
 		return recordOnly(deletedAt)

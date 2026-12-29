@@ -104,11 +104,16 @@ func TestJournalLoadReportsMissingFile(t *testing.T) {
 
 func TestOpenJournalRefusesUnwritableDirectory(t *testing.T) {
 	t.Parallel()
+	refused := func(dir string) {
+		t.Helper()
+		_, err := erasure.OpenJournal(dir)
+		if err == nil || !strings.Contains(err.Error(), "TG_ERASURE_JOURNAL_DIR") || !strings.Contains(err.Error(), dir) {
+			t.Fatalf("open %s = %v, want an error naming the setting and the path", dir, err)
+		}
+	}
 	file := filepath.Join(t.TempDir(), "occupied")
 	writeFile(t, file, "")
-	if _, err := erasure.OpenJournal(file); err == nil {
-		t.Fatal("open over a regular file succeeded")
-	}
+	refused(file)
 	if os.Geteuid() == 0 {
 		return
 	}
@@ -116,9 +121,7 @@ func TestOpenJournalRefusesUnwritableDirectory(t *testing.T) {
 	if err := os.Mkdir(readOnly, 0o500); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := erasure.OpenJournal(readOnly); err == nil {
-		t.Fatal("open of a read-only directory succeeded")
-	}
+	refused(readOnly)
 }
 
 func TestJournalAppendOfHeldRecordChangesNothing(t *testing.T) {
@@ -205,5 +208,65 @@ func TestJournalDiscardsAnUnfinishedAppend(t *testing.T) {
 	appendRecords(t, j, record(2, 11))
 	if got := loadRecords(t, j); len(got) != 2 || got[2] != record(2, 11) {
 		t.Fatalf("records after append = %+v", got)
+	}
+}
+
+func TestJournalRefusesRecordsItCouldNotReadBack(t *testing.T) {
+	t.Parallel()
+	j, path := newJournal(t)
+	for name, r := range map[string]store.AccountErasure{
+		"no sequence":      record(0, 10),
+		"no user":          record(1, 0),
+		"no deletion time": {Seq: 1, UserID: 10},
+	} {
+		if err := j.Append(r); err == nil {
+			t.Errorf("%s: append succeeded", name)
+		}
+		if err := j.Backfill(r); err == nil {
+			t.Errorf("%s: backfill succeeded", name)
+		}
+	}
+	if content := readFile(t, path); content != "" {
+		t.Fatalf("journal content %q", content)
+	}
+}
+
+func TestZeroJournalWritesNothing(t *testing.T) {
+	t.Parallel()
+	var j erasure.Journal
+	if err := j.Create(); err == nil {
+		t.Error("create without a directory succeeded")
+	}
+	if err := j.Append(record(1, 10)); err == nil {
+		t.Error("append without a directory succeeded")
+	}
+}
+
+func TestJournalTakesBackAnAppendItCouldNotSync(t *testing.T) {
+	t.Parallel()
+	j, path := newJournal(t)
+	appendRecords(t, j, record(1, 10))
+	before := readFile(t, path)
+
+	failure := errors.New("sync failed")
+	var synced string
+	erasure.SetSync(j, func(*os.File) error {
+		synced = readFile(t, path)
+		return failure
+	})
+	if err := j.Append(record(2, 11)); !errors.Is(err, failure) {
+		t.Fatalf("append = %v, want the sync failure", err)
+	}
+	if synced == before {
+		t.Fatal("the sync ran before the line was written")
+	}
+	if after := readFile(t, path); after != before {
+		t.Fatalf("a failed append left %q", after)
+	}
+
+	erasure.SetSync(j, (*os.File).Sync)
+	appendRecords(t, j, record(2, 11))
+	if got := loadRecords(t, j); len(got) != 2 || got[2] != record(2, 11) {
+		t.Fatalf("records = %+v", got)
 	}
 }

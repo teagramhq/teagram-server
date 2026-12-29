@@ -9,28 +9,38 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
-// AccountErasure is one account erasure as the outbox and the node-local
-// journal both hold it. It names no one: only the id, the time and the order.
+// AccountErasure is one account erasure as the node-local journal holds it. It
+// names no one: only the id, the time and the order.
 type AccountErasure struct {
 	// Seq is the database sequence number, the record's identity.
 	Seq    int64
 	UserID int64
 	// DeletedAt is the original deletion time, at microsecond precision.
 	DeletedAt time.Time
-	// Flushed reports that the journal holds the record. The journal itself
-	// does not store it.
+}
+
+// AccountErasureRow is an erasure in the database outbox.
+type AccountErasureRow struct {
+	AccountErasure
+
+	// Flushed reports that the journal holds the record.
 	Flushed bool
 }
 
 // AccountErasures returns every outbox record in sequence order.
-func (s *Store) AccountErasures(ctx context.Context) ([]AccountErasure, error) {
+func (s *Store) AccountErasures(ctx context.Context) ([]AccountErasureRow, error) {
 	rows, err := s.q.AccountErasures(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("list account erasures: %w", err)
 	}
-	erasures := make([]AccountErasure, len(rows))
+	erasures := make([]AccountErasureRow, len(rows))
 	for i, row := range rows {
-		erasures[i] = AccountErasure{Seq: row.Seq, UserID: row.UserID, DeletedAt: row.DeletedAt.Time.UTC(), Flushed: row.Flushed}
+		erasures[i] = AccountErasureRow{
+			Seq:       row.Seq,
+			UserID:    row.UserID,
+			DeletedAt: row.DeletedAt.Time.UTC(),
+			Flushed:   row.Flushed,
+		}
 	}
 	return erasures, nil
 }
