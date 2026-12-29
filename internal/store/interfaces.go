@@ -106,6 +106,20 @@ type Querier interface {
 	DeletePrivacyRulesForOwner(ctx context.Context, ownerID int64) error
 	DeleteSRPChallengesForUser(ctx context.Context, userID int64) error
 	DeleteTemporaryAuthKeysForUser(ctx context.Context, userID int64) error
+	AccountErasureState(ctx context.Context) (db.AccountErasureStateRow, error)
+	AccountErasures(ctx context.Context) ([]db.AccountErasuresRow, error)
+	AdvanceAccountErasureBeat(ctx context.Context) (int64, error)
+	AdvanceAccountErasureSequence(ctx context.Context, seq int64) error
+	AdvanceUserIDSequence(ctx context.Context, userID int64) error
+	CountAccountErasuresBySeq(ctx context.Context, seq int64) (int64, error)
+	CountAccountErasuresForUser(ctx context.Context, userID int64) (int64, error)
+	InsertAccountErasure(ctx context.Context, arg db.InsertAccountErasureParams) error
+	InsertUserTombstone(ctx context.Context, arg db.InsertUserTombstoneParams) error
+	MarkAccountErasureFlushed(ctx context.Context, seq int64) error
+	PendingAccountErasures(ctx context.Context) ([]db.PendingAccountErasuresRow, error)
+	RecordAccountErasureRestore(ctx context.Context) error
+	RestoreAccountErasure(ctx context.Context, arg db.RestoreAccountErasureParams) error
+	RaiseAccountErasureBeat(ctx context.Context, beat int64) error
 	EraseSecretChatsForUser(ctx context.Context, userID int64) error
 	FrameAuthKeyByID(ctx context.Context, arg db.FrameAuthKeyByIDParams) (db.FrameAuthKeyByIDRow, error)
 	AuthKeysByUser(ctx context.Context, userID *int64) ([]db.AuthKey, error)

@@ -266,6 +266,16 @@ func allocatorInventory() []allocatorFact {
 			noReuse: "owner-only monotone non-cycling sequence drawn after the enrollment writer barrier; backup restoration remains outside the cut contract",
 		},
 		{
+			// The erasure journal's record identity. A restore rewinds it, so the
+			// startup gate moves it past the journal before serving.
+			name: "public.account_erasures.seq", sequence: "public.account_erasures_seq_seq",
+			table: "account_erasures", column: "seq",
+			kind: kindSequenceDefault, owned: true, columnDefault: defaultNextval,
+			colType: "bigint", widthBits: 64, class: classCrossReplica,
+			guard: guardSequenceCeiling, wire: "",
+			noReuse: "monotone non-cycling sequence",
+		},
+		{
 			// No sequence and no schema signature: a random draw whose only
 			// discoverable property is the unique index that refuses a repeat.
 			name: "public.polls.id", sequence: "",
@@ -949,6 +959,7 @@ func TestAllocatorInventoryExposureClasses(t *testing.T) {
 		classCrossReplica: {
 			"public.messages.fanout_id", "public.chat_admin_events.id",
 			"public.browser_acceptance_binding_evidence.epoch", "public.user_sticker_set_reports.id",
+			"public.account_erasures.seq",
 		},
 		classInternalOnly: {
 			"public.phone_codes.id", "public.registration_invites.id",

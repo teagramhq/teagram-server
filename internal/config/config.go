@@ -208,6 +208,11 @@ type Config struct {
 	// BlobDir is where uploaded file bodies are stored. It must be outside the
 	// repository and outside anything a future HTTP surface serves statically.
 	BlobDir string
+	// ErasureJournalDir holds the account erasure journal. It must survive a
+	// database restore, so it is never part of what a restore replaces. It
+	// defaults to erasure-journal beside the RSA key, which is writable
+	// wherever the server already keeps its identity.
+	ErasureJournalDir string
 	// BlobS3 selects the S3-compatible blob backend when any TG_BLOB_S3_*
 	// setting is non-empty. A nil value keeps the local filesystem backend as
 	// the default. The secret is resolved during Load so startup can reject a
@@ -1110,6 +1115,7 @@ func load(log *slog.Logger, allowKeyGeneration bool) (Config, error) {
 		DemoGeneralChatEnabled:        demoGeneralChatEnabled,
 		DCID:                          identity.DCID,
 		BlobDir:                       envOr("TG_BLOB_DIR", "blobs"),
+		ErasureJournalDir:             envOr("TG_ERASURE_JOURNAL_DIR", filepath.Join(filepath.Dir(identity.RSAKeyPath), "erasure-journal")),
 
 		MaxFileBytes:           100 << 20,
 		MaxUserStorageBytes:    2 << 30,

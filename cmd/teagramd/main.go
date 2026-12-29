@@ -41,6 +41,7 @@ import (
 	"github.com/teagramhq/teagram-server/internal/botapi"
 	"github.com/teagramhq/teagram-server/internal/config"
 	"github.com/teagramhq/teagram-server/internal/discovery"
+	"github.com/teagramhq/teagram-server/internal/erasure"
 	"github.com/teagramhq/teagram-server/internal/fleet"
 	"github.com/teagramhq/teagram-server/internal/mtproto"
 	"github.com/teagramhq/teagram-server/internal/peerhash"
@@ -371,7 +372,7 @@ func runMaintenanceCommand(args []string, log *slog.Logger, _ io.Writer, stderr 
 		return maintenanceUsageError()
 	}
 	switch args[0] {
-	case "assign-operator":
+	case "assign-operator", reseedErasureJournal:
 		if len(args) != 1 {
 			return maintenanceUsageError()
 		}
@@ -466,6 +467,20 @@ func runMaintenanceCommand(args []string, log *slog.Logger, _ io.Writer, stderr 
 		}
 		return nil
 	}
+	if args[0] == reseedErasureJournal {
+		journal, err := erasure.OpenJournal(cfg.ErasureJournalDir)
+		if err != nil {
+			return err
+		}
+		added, err := erasure.Reseed(ctx, st, journal)
+		if err != nil {
+			return fmt.Errorf("reseed erasure journal: %w", err)
+		}
+		if _, err := fmt.Fprintf(stderr, "Erasure journal reseeded: %d records added\n", added); err != nil {
+			return fmt.Errorf("write erasure journal confirmation: %w", err)
+		}
+		return nil
+	}
 	if err := st.AssignOperatorServerAdministrator(ctx); err != nil {
 		return fmt.Errorf("assign operator server administrator: %w", err)
 	}
@@ -475,8 +490,10 @@ func runMaintenanceCommand(args []string, log *slog.Logger, _ io.Writer, stderr 
 	return nil
 }
 
+const reseedErasureJournal = "reseed-erasure-journal"
+
 func maintenanceUsageError() error {
-	return errors.New("usage: teagramd maintenance assign-operator | initialize-channel-post-summaries --channel-id <positive-id> | initialize-channel-post-expiring-summaries [--batch-size <1-1000>] | initialize-message-search-postings [--batch-size <1-1000>]")
+	return errors.New("usage: teagramd maintenance assign-operator | initialize-channel-post-summaries --channel-id <positive-id> | initialize-channel-post-expiring-summaries [--batch-size <1-1000>] | initialize-message-search-postings [--batch-size <1-1000>] | " + reseedErasureJournal)
 }
 
 func writeClientConfigUsage(w io.Writer) error {
@@ -1172,6 +1189,18 @@ func runAtBlobModePath(log *slog.Logger, blobModePath string) (runErr error) {
 		log.Warn("group history still scans expired unswept posts for channels awaiting the expiring-summary rollout; run `teagramd maintenance initialize-channel-post-expiring-summaries` until it reports 0 remaining",
 			"pending_channels", pending)
 	}
+	// Before any listener opens: erasures a restore removed are applied again,
+	// and a database that cannot be reconciled with the journal is not served.
+	journal, err := erasure.OpenJournal(cfg.ErasureJournalDir)
+	if err != nil {
+		return err
+	}
+	erasures := erasure.NewService(st, journal, log)
+	if err := erasures.Recover(ctx); err != nil {
+		return fmt.Errorf("erasure journal gate: %w", err)
+	}
+	stopErasures := erasures.Start()
+	defer stopErasures()
 	if err := st.RefreshCatalogSnapshot(ctx); err != nil {
 		// Catalog data is optional for the built-in English behavior. A failed
 		// refresh must not prevent the core server from starting.
@@ -1550,6 +1579,16 @@ func runAtBlobModePath(log *slog.Logger, blobModePath string) (runErr error) {
 		)
 		publicWebSocket = newPublicWebSocketListener(cfg, publicLn, publicHandler, publicClientDiscovery)
 	}
+
+	// The erasure tripwire ends serving like a failed listener does: every
+	// listener closes and the process exits non-zero.
+	go func() {
+		select {
+		case err := <-erasures.Failed():
+			botAPIErrors <- err
+		case <-serviceCtx.Done():
+		}
+	}()
 
 	return serveUntilBotAPIError(ctx, botAPIErrors, func(ctx context.Context) error {
 		return serveMTProto(ctx, server, ln, websocketLn, publicWebSocket)

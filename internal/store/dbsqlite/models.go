@@ -10,6 +10,20 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
+type AccountErasure struct {
+	Seq       int64
+	Kind      string
+	UserID    int64
+	DeletedAt pgtype.Timestamptz
+	Flushed   bool
+}
+
+type AccountErasureState struct {
+	SingletonID   int16
+	Beat          int64
+	LastRestoreAt pgtype.Timestamptz
+}
+
 type AdminSession struct {
 	SessionHash      []byte
 	TokenFingerprint []byte

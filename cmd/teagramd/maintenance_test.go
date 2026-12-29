@@ -8,10 +8,12 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 
 	"github.com/teagramhq/teagram-server/internal/blob"
+	"github.com/teagramhq/teagram-server/internal/erasure"
 	"github.com/teagramhq/teagram-server/internal/pgtest"
 	"github.com/teagramhq/teagram-server/internal/store"
 )
@@ -44,6 +46,51 @@ func TestRunCommandMaintenanceAssignOperator(t *testing.T) {
 	}
 	if _, err := os.Stat(blobDir); !os.IsNotExist(err) {
 		t.Fatalf("maintenance command created blob directory, stat error = %v", err)
+	}
+}
+
+func TestRunCommandMaintenanceReseedErasureJournal(t *testing.T) {
+	dsn := pgtest.DSN(t)
+	t.Setenv("TG_POSTGRES_DSN", dsn)
+	t.Setenv("TG_AUTHKEY_ENC_KEY", strings.Repeat("2a", 32))
+	t.Setenv("TG_AUTHKEY_ENC_KEY_FILE", "")
+	journalDir := filepath.Join(t.TempDir(), "journal")
+	t.Setenv("TG_ERASURE_JOURNAL_DIR", journalDir)
+
+	st, err := store.Open(t.Context(), dsn, pgtest.EncKey(), store.WithoutBlobStore())
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	// The first account becomes the administrator, which cannot be erased.
+	var last store.User
+	for _, phone := range []string{"+15551820101", "+15551820102"} {
+		if last, err = st.CreateUser(t.Context(), phone); err != nil {
+			t.Fatalf("create user: %v", err)
+		}
+	}
+	if err := st.EraseAccountRecorded(t.Context(), last.ID, time.Now()); err != nil {
+		t.Fatalf("erase: %v", err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatalf("close store: %v", err)
+	}
+
+	for _, want := range []string{"Erasure journal reseeded: 1 records added\n", "Erasure journal reseeded: 0 records added\n"} {
+		var stdout, stderr bytes.Buffer
+		if err := runCommand([]string{"maintenance", "reseed-erasure-journal"}, slog.New(slog.DiscardHandler), &stdout, &stderr); err != nil {
+			t.Fatalf("maintenance command: %v", err)
+		}
+		if stderr.String() != want {
+			t.Fatalf("stderr = %q, want %q", stderr.String(), want)
+		}
+	}
+	journal, err := erasure.OpenJournal(journalDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	records, exists, err := journal.Load()
+	if err != nil || !exists || len(records) != 1 {
+		t.Fatalf("journal = %+v, exists=%v, err=%v", records, exists, err)
 	}
 }
 

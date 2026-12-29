@@ -826,6 +826,189 @@ func (q *sqliteQuerier) DeleteTemporaryAuthKeysForUser(ctx context.Context, user
 	return normalizeSQLiteQueryError(err)
 }
 
+func (q *sqliteQuerier) AccountErasureState(ctx context.Context) (db.AccountErasureStateRow, error) {
+	sqliteResult, err := q.queries.AccountErasureState(ctx)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero db.AccountErasureStateRow
+		return zero, err
+	}
+	convertedResult, err := sqliteConvert[db.AccountErasureStateRow](sqliteResult)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero db.AccountErasureStateRow
+		return zero, err
+	}
+	return convertedResult, nil
+}
+
+func (q *sqliteQuerier) AccountErasures(ctx context.Context) ([]db.AccountErasuresRow, error) {
+	sqliteResult, err := q.queries.AccountErasures(ctx)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []db.AccountErasuresRow
+		return zero, err
+	}
+	convertedResult, err := sqliteConvert[[]db.AccountErasuresRow](sqliteResult)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []db.AccountErasuresRow
+		return zero, err
+	}
+	return convertedResult, nil
+}
+
+func (q *sqliteQuerier) AdvanceAccountErasureBeat(ctx context.Context) (int64, error) {
+	sqliteResult, err := q.queries.AdvanceAccountErasureBeat(ctx)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero int64
+		return zero, err
+	}
+	convertedResult, err := sqliteConvert[int64](sqliteResult)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero int64
+		return zero, err
+	}
+	return convertedResult, nil
+}
+
+func (q *sqliteQuerier) AdvanceAccountErasureSequence(ctx context.Context, seq int64) error {
+	sqliteArg0, err := sqliteConvert[int64](seq)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		return err
+	}
+	err = q.queries.AdvanceAccountErasureSequence(ctx, sqliteArg0)
+	return normalizeSQLiteQueryError(err)
+}
+
+func (q *sqliteQuerier) AdvanceUserIDSequence(ctx context.Context, userID int64) error {
+	sqliteArg0, err := sqliteConvert[int64](userID)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		return err
+	}
+	err = q.queries.AdvanceUserIDSequence(ctx, sqliteArg0)
+	return normalizeSQLiteQueryError(err)
+}
+
+func (q *sqliteQuerier) CountAccountErasuresBySeq(ctx context.Context, seq int64) (int64, error) {
+	sqliteArg0, err := sqliteConvert[int64](seq)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero int64
+		return zero, err
+	}
+	sqliteResult, err := q.queries.CountAccountErasuresBySeq(ctx, sqliteArg0)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero int64
+		return zero, err
+	}
+	convertedResult, err := sqliteConvert[int64](sqliteResult)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero int64
+		return zero, err
+	}
+	return convertedResult, nil
+}
+
+func (q *sqliteQuerier) CountAccountErasuresForUser(ctx context.Context, userID int64) (int64, error) {
+	sqliteArg0, err := sqliteConvert[int64](userID)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero int64
+		return zero, err
+	}
+	sqliteResult, err := q.queries.CountAccountErasuresForUser(ctx, sqliteArg0)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero int64
+		return zero, err
+	}
+	convertedResult, err := sqliteConvert[int64](sqliteResult)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero int64
+		return zero, err
+	}
+	return convertedResult, nil
+}
+
+func (q *sqliteQuerier) InsertAccountErasure(ctx context.Context, arg db.InsertAccountErasureParams) error {
+	sqliteArg0, err := sqliteConvert[dbsqlite.InsertAccountErasureParams](arg)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		return err
+	}
+	err = q.queries.InsertAccountErasure(ctx, sqliteArg0)
+	return normalizeSQLiteQueryError(err)
+}
+
+func (q *sqliteQuerier) InsertUserTombstone(ctx context.Context, arg db.InsertUserTombstoneParams) error {
+	sqliteArg0, err := sqliteConvert[dbsqlite.InsertUserTombstoneParams](arg)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		return err
+	}
+	err = q.queries.InsertUserTombstone(ctx, sqliteArg0)
+	return normalizeSQLiteQueryError(err)
+}
+
+func (q *sqliteQuerier) MarkAccountErasureFlushed(ctx context.Context, seq int64) error {
+	sqliteArg0, err := sqliteConvert[int64](seq)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		return err
+	}
+	err = q.queries.MarkAccountErasureFlushed(ctx, sqliteArg0)
+	return normalizeSQLiteQueryError(err)
+}
+
+func (q *sqliteQuerier) PendingAccountErasures(ctx context.Context) ([]db.PendingAccountErasuresRow, error) {
+	sqliteResult, err := q.queries.PendingAccountErasures(ctx)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []db.PendingAccountErasuresRow
+		return zero, err
+	}
+	convertedResult, err := sqliteConvert[[]db.PendingAccountErasuresRow](sqliteResult)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []db.PendingAccountErasuresRow
+		return zero, err
+	}
+	return convertedResult, nil
+}
+
+func (q *sqliteQuerier) RecordAccountErasureRestore(ctx context.Context) error {
+	err := q.queries.RecordAccountErasureRestore(ctx)
+	return normalizeSQLiteQueryError(err)
+}
+
+func (q *sqliteQuerier) RestoreAccountErasure(ctx context.Context, arg db.RestoreAccountErasureParams) error {
+	sqliteArg0, err := sqliteConvert[dbsqlite.RestoreAccountErasureParams](arg)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		return err
+	}
+	err = q.queries.RestoreAccountErasure(ctx, sqliteArg0)
+	return normalizeSQLiteQueryError(err)
+}
+
+func (q *sqliteQuerier) RaiseAccountErasureBeat(ctx context.Context, beat int64) error {
+	sqliteArg0, err := sqliteConvert[int64](beat)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		return err
+	}
+	err = q.queries.RaiseAccountErasureBeat(ctx, sqliteArg0)
+	return normalizeSQLiteQueryError(err)
+}
+
 func (q *sqliteQuerier) EraseSecretChatsForUser(ctx context.Context, userID int64) error {
 	sqliteArg0, err := sqliteConvert[int64](userID)
 	if err != nil {
