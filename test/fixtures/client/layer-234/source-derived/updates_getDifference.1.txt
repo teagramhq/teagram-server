@@ -1,0 +1,7 @@
+# source: github.com/telegramdesktop/tdesktop v7.4.6 (4f0d56441f3ff57e8597b5c89b369a11f84007d3), layer 234
+# Telegram/SourceFiles/api/api_updates.cpp:790-798
+body: { updates.getDifference flags: 0
+  pts: <N>,
+  date: <N>,
+  qts: <N>,
+}

@@ -229,6 +229,81 @@ func TestChangedLayerReplayOutsideSourceWindowIsDropped(t *testing.T) {
 	}
 }
 
+// TestResentDifferenceUsesReceivingLayerForm pins that one stored
+// updates.difference is replayed in the form of the layer the connection
+// declares when it resends.
+func TestResentDifferenceUsesReceivingLayerForm(t *testing.T) {
+	t.Parallel()
+	key := rebindTestKey()
+	const (
+		sessionID = 42
+		firstID   = 1 << 32
+	)
+	h := &countingHandler{reply: sendDifferenceReplayReply}
+	declare := func(msgID int64, layer int) []byte {
+		return clientFrame(t, key, sessionID, msgID, &tg.InvokeWithLayerRequest{Layer: layer, Query: &tg.HelpGetConfigRequest{}})
+	}
+	srv := mtproto.New(exchange.PrivateKey{}, 2, &bindingKeyStore{key: key, users: []int64{7}}, mtproto.UnpackInvoke(h), nil)
+	conn := &recordingFrameConn{frames: [][]byte{
+		declare(firstID, 233),
+		declare(firstID+4, 234),
+		declare(firstID, 234),
+		declare(firstID+8, 231),
+		declare(firstID, 231),
+	}}
+	if err := srv.ServeConn(context.Background(), conn); !errors.Is(err, io.EOF) {
+		t.Fatalf("ServeConn = %v, want io.EOF once the script is exhausted", err)
+	}
+	if got := h.calls[firstID]; got != 1 {
+		t.Fatalf("handler ran %d times for one msg_id, want 1", got)
+	}
+	results := resultsFor(conn.replies(t, key), firstID)
+	want := []uint32{0x00f49ca0, 0xb78fca40, 0x00f49ca0}
+	if len(results) != len(want) {
+		t.Fatalf("got %d results, want %d", len(results), len(want))
+	}
+	for i, result := range results {
+		if got := binary.LittleEndian.Uint32(result); got != want[i] {
+			t.Errorf("result %d constructor = %#08x, want %#08x", i, got, want[i])
+		}
+	}
+}
+
+// TestLayer233ReplayOutsideSourceWindowIsDropped pins that a 233-form result
+// whose source aged out is never sent to the connection after it declares 234.
+func TestLayer233ReplayOutsideSourceWindowIsDropped(t *testing.T) {
+	t.Parallel()
+	key := rebindTestKey()
+	const (
+		sessionID = 42
+		firstID   = 1 << 32
+	)
+	h := &countingHandler{reply: sendDifferenceReplayReply}
+	frames := make([][]byte, 0, 36)
+	for i := range 34 {
+		frames = append(frames, clientFrame(t, key, sessionID, firstID+int64(i)*4, &tg.InvokeWithLayerRequest{Layer: 233, Query: &tg.HelpGetConfigRequest{}}))
+	}
+	frames = append(frames,
+		clientFrame(t, key, sessionID, firstID+34*4, &tg.InvokeWithLayerRequest{Layer: 234, Query: &tg.HelpGetConfigRequest{}}),
+		clientFrame(t, key, sessionID, firstID, &tg.InvokeWithLayerRequest{Layer: 234, Query: &tg.HelpGetConfigRequest{}}),
+	)
+	srv := mtproto.New(exchange.PrivateKey{}, 2, &bindingKeyStore{key: key, users: []int64{7}}, mtproto.UnpackInvoke(h), nil)
+	conn := &recordingFrameConn{frames: frames}
+	if err := srv.ServeConn(context.Background(), conn); !errors.Is(err, io.EOF) {
+		t.Fatalf("ServeConn = %v, want io.EOF once the script is exhausted", err)
+	}
+	if got := h.calls[firstID]; got != 1 {
+		t.Fatalf("handler ran %d times for one msg_id, want 1", got)
+	}
+	if results := resultsFor(conn.replies(t, key), firstID); len(results) != 1 {
+		t.Fatalf("got %d results, want only the original", len(results))
+	}
+}
+
+func sendDifferenceReplayReply(c *mtproto.Conn, req *mtproto.Request, _ int) error {
+	return c.SendResult(req, &tg.UpdatesDifference{})
+}
+
 func sendLayeredReplayReply(c *mtproto.Conn, req *mtproto.Request, _ int) error {
 	return c.SendResult(req, &tg.Updates{
 		Updates: []tg.UpdateClass{&tg.UpdateNewMessage{

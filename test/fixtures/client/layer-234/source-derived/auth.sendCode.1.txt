@@ -1,0 +1,8 @@
+# source: github.com/telegramdesktop/tdesktop v7.4.6 (4f0d56441f3ff57e8597b5c89b369a11f84007d3), layer 234
+# Telegram/SourceFiles/intro/intro_phone.cpp:206-215
+body: { auth.sendCode
+  phone_number: REDACTED,
+  api_id: <N>,
+  api_hash: REDACTED,
+  settings: { codeSettings flags: 0 },
+}

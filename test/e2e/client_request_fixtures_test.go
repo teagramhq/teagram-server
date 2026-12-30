@@ -39,6 +39,8 @@ func validClientFixtureMetadata(fixture clientRequestFixture) bool {
 		return fixture.Client == "gotd/td v0.162.0" || fixture.Client == "Teagram Web 1c6fcb83" || fixture.Client == "Teagram Desktop 7.2.9"
 	case 233:
 		return fixture.Client == "gotd v0.166.1"
+	case 234:
+		return fixture.Client == "Telegram Desktop 7.4.6"
 	default:
 		return false
 	}
@@ -59,7 +61,8 @@ func TestValidClientFixtureMetadata(t *testing.T) {
 		{name: "gotd layer 229", layer: 229, client: "gotd/td v0.162.0", want: true},
 		{name: "gotd layer 233", layer: 233, client: "gotd v0.166.1", want: true},
 		{name: "unsupported client", layer: 228, client: "unknown", want: false},
-		{name: "unsupported layer", layer: 234, client: "gotd v0.166.1", want: false},
+		{name: "desktop layer 234", layer: 234, client: "Telegram Desktop 7.4.6", want: true},
+		{name: "unsupported layer", layer: 235, client: "gotd v0.166.1", want: false},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
@@ -712,6 +715,48 @@ func bindShapeAuthKey(t *testing.T) crypto.AuthKey {
 	return raw.WithID()
 }
 
+// replayLayer234Difference replays Telegram Desktop's getDifference and checks
+// that it returns what arrived after the state it starts from. The checker runs
+// no updates manager, so no other getDifference can be the one compared.
+func replayLayer234Difference(t *testing.T, creator, checker *smokeClient) {
+	t.Helper()
+	const text = "Layer 234 difference"
+	var state *tg.UpdatesState
+	if err := checker.call(checker.lifecycle.ctx, func(ctx context.Context, api *tg.Client) error {
+		var err error
+		state, err = api.UpdatesGetState(ctx)
+		return err
+	}); err != nil {
+		t.Fatalf("state before layer-234 difference: %v", err)
+	}
+	if err := creator.call(creator.lifecycle.ctx, func(ctx context.Context, api *tg.Client) error {
+		_, err := api.MessagesSendMessage(ctx, &tg.MessagesSendMessageRequest{
+			Peer: peerUser(creator.id, checker.id), Message: text, RandomID: 23400001,
+		})
+		return err
+	}); err != nil {
+		t.Fatalf("send before layer-234 difference: %v", err)
+	}
+	if err := fixtureClientCall(t, checker, "layer-234/updates_getDifference.1", func(ctx context.Context, api *tg.Client) error {
+		result, err := api.UpdatesGetDifference(ctx, &tg.UpdatesGetDifferenceRequest{Pts: state.Pts, Date: state.Date, Qts: state.Qts})
+		if err != nil {
+			return err
+		}
+		difference, ok := result.(*tg.UpdatesDifference)
+		if !ok {
+			return fmt.Errorf("updates.getDifference = %T, want *tg.UpdatesDifference", result)
+		}
+		for _, candidate := range difference.NewMessages {
+			if message, ok := candidate.(*tg.Message); ok && message.Message == text {
+				return nil
+			}
+		}
+		return fmt.Errorf("updates.getDifference omitted %q", text)
+	}); err != nil {
+		t.Fatalf("replay layer-234 getDifference fixture: %v", err)
+	}
+}
+
 func testSmokeClientRequestFixtures(t *testing.T) {
 	t.Helper()
 	// This replay covers many RPCs; allow room for the parallel CI smoke load.
@@ -734,6 +779,9 @@ func testSmokeClientRequestFixtures(t *testing.T) {
 		}
 		if err := creator.requests.matchFixtureSince(0, filepath.Join("layer-233", fixtureName)); err != nil {
 			t.Fatalf("replay layer-233 login fixture %s: %v", fixtureName, err)
+		}
+		if err := creator.requests.matchFixtureSince(0, filepath.Join("layer-234", fixtureName)); err != nil {
+			t.Fatalf("replay layer-234 login fixture %s: %v", fixtureName, err)
 		}
 	}
 	replayBindTempAuthKeyShape(t, creator.requests)
@@ -1350,6 +1398,9 @@ func testSmokeClientRequestFixtures(t *testing.T) {
 		if i == 0 {
 			if err := creator.requests.matchFixtureSince(start, "layer-233/messages_getDialogs.1"); err != nil {
 				t.Fatalf("replay layer-233 dialogs fixture: %v", err)
+			}
+			if err := creator.requests.matchFixtureSince(start, "layer-234/messages_getDialogs.1"); err != nil {
+				t.Fatalf("replay layer-234 dialogs fixture: %v", err)
 			}
 		}
 	}
@@ -2322,6 +2373,7 @@ func testSmokeClientRequestFixtures(t *testing.T) {
 		}
 		// Last, so its channel cannot shift the dialogs the replays above count.
 		replayPublicChannelDifference(t, f, creator, checker)
+		replayLayer234Difference(t, creator, checker)
 		return
 	}
 	t.Fatal("poll answer web-page fixture response omitted updateNewMessage")
@@ -2633,4 +2685,19 @@ func assertSmokeClientPollSend(result tg.UpdatesClass, wantMessage string) error
 		return nil
 	}
 	return errors.New("sendMedia response omitted updateNewMessage")
+}
+
+func TestSmokeClientRequestFixturesAreLayer234Shapes(t *testing.T) {
+	for _, name := range []string{
+		"layer-234/auth.sendCode.1",
+		"layer-234/auth.signIn.1",
+		"layer-234/messages_getDialogs.1",
+		"layer-234/updates_getDifference.1",
+	} {
+		t.Run(name, func(t *testing.T) {
+			if _, err := readClientRequestFixture(name); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
 }

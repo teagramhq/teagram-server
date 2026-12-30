@@ -186,6 +186,58 @@ func TestSendResultUsesDeclaredLayerReplyHeaderForm(t *testing.T) {
 	}
 }
 
+func TestPushAndResultUseDeclaredLayer234Boundary(t *testing.T) {
+	key := layerCompatTestKey()
+	push := &tg.Updates{Updates: []tg.UpdateClass{&tg.UpdateDraftMessage{
+		Peer:  &tg.PeerUser{UserID: 8},
+		Draft: &tg.DraftMessage{Message: "draft", Date: 1},
+	}}}
+	dialogs := &tg.MessagesDialogs{Dialogs: []tg.DialogClass{&tg.Dialog{
+		Peer:  &tg.PeerUser{UserID: 8},
+		Draft: &tg.DraftMessage{Message: "draft", Date: 1},
+	}}}
+	id := func(v uint32) []byte { return binary.LittleEndian.AppendUint32(nil, v) }
+	for _, test := range []struct {
+		name           string
+		layer          int
+		dialogs, draft uint32
+	}{
+		{name: "layer 231", layer: 231, dialogs: 0x15ba6c40, draft: 0x60fe3294},
+		{name: "layer 233", layer: 233, dialogs: 0x15ba6c40, draft: 0x60fe3294},
+		{name: "layer 234", layer: 234, dialogs: 0x2dfdd993, draft: 0x9cb1d4fa},
+		{name: "unknown", dialogs: 0x2dfdd993, draft: 0x9cb1d4fa},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			transport := &layerCompatTransport{}
+			conn := NewTestConn(transport, key)
+			conn.SetOwner(7)
+			if test.layer != 0 {
+				conn.setDeclaredLayer(test.layer)
+			}
+			if pushed, err := conn.PushTo(context.Background(), 7, push, 0); err != nil || !pushed {
+				t.Fatalf("PushTo = (%t, %v), want successful write", pushed, err)
+			}
+			if err := conn.SendResult(&Request{Ctx: context.Background(), MsgID: 1 << 32, SessionID: 123}, dialogs); err != nil {
+				t.Fatalf("SendResult: %v", err)
+			}
+			if len(transport.frames) != 2 {
+				t.Fatalf("captured %d frames, want 2", len(transport.frames))
+			}
+			if body := pushedBody(t, transport.frames[0], key); !bytes.Contains(body, id(test.draft)) {
+				t.Errorf("push lacks draft constructor %#08x: %x", test.draft, body)
+			}
+			// rpc_result: constructor, request msg_id, then the result.
+			body := pushedBody(t, transport.frames[1], key)
+			if got := binary.LittleEndian.Uint32(body[12:16]); got != test.dialogs {
+				t.Errorf("result constructor = %#08x, want %#08x", got, test.dialogs)
+			}
+			if !bytes.Contains(body, id(test.draft)) {
+				t.Errorf("result lacks draft constructor %#08x: %x", test.draft, body)
+			}
+		})
+	}
+}
+
 type layerChangeBlockingEncoder struct {
 	entered chan struct{}
 	release chan struct{}

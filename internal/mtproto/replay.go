@@ -97,9 +97,9 @@ type rpcReplayExpiryBatch struct {
 }
 
 type rpcReplayResult struct {
-	wire        []byte
-	message     bin.Encoder
-	legacyLayer bool
+	wire    []byte
+	message bin.Encoder
+	tier    layercompat.Tier
 }
 
 func (r *rpcReplayCache) reset(authKey, session int64) {
@@ -113,7 +113,7 @@ func (r *rpcReplayCache) reset(authKey, session int64) {
 // constructor set. An evicted request is also dropped while its msg_id remains
 // within the accepted time window; an unseen low-water msg_id gets the usual
 // too-low response.
-func (r *rpcReplayCache) begin(authKey, session, msgID int64, legacyLayer bool) (rpcReplayVerdict, *rpcReplayResult) {
+func (r *rpcReplayCache) begin(authKey, session, msgID int64, tier layercompat.Tier) (rpcReplayVerdict, *rpcReplayResult) {
 	if r.authKey != authKey || r.session != session {
 		r.reset(authKey, session)
 	}
@@ -122,7 +122,7 @@ func (r *rpcReplayCache) begin(authKey, session, msgID int64, legacyLayer bool) 
 		if result == nil {
 			return rpcReplayDrop, nil
 		}
-		if legacyLayer != result.legacyLayer && result.message == nil {
+		if tier != result.tier && result.message == nil {
 			return rpcReplayDrop, nil
 		}
 		return rpcReplayAnswer, result
@@ -157,14 +157,14 @@ func (r *rpcReplayCache) awaiting(authKey, session, msgID int64) bool {
 
 // record stores the encoded rpc_result sent for msgID. A result over the
 // per-entry cap stays unrecorded, leaving the request answered without a body.
-func (r *rpcReplayCache) record(authKey, session, msgID int64, result []byte, message bin.Encoder, legacyLayer bool) {
+func (r *rpcReplayCache) record(authKey, session, msgID int64, result []byte, message bin.Encoder, tier layercompat.Tier) {
 	if !r.awaiting(authKey, session, msgID) || len(result) > rpcReplayMaxEntryBytes {
 		return
 	}
 	if len(result) == 0 {
 		return
 	}
-	r.results[msgID] = &rpcReplayResult{wire: result, message: message, legacyLayer: legacyLayer}
+	r.results[msgID] = &rpcReplayResult{wire: result, message: message, tier: tier}
 	r.bytes += len(result)
 	if message != nil {
 		r.sourceOrder = append(r.sourceOrder, msgID)
@@ -309,8 +309,8 @@ func (c *Conn) admitContentRPC(req *Request) (bool, error) {
 	var sendErr error
 	c.writeMu.Lock()
 	layer, known := c.DeclaredLayer()
-	legacyLayer := layercompat.NeedsLegacyConstructors(layer, known)
-	verdict, result := c.rpcReplay.begin(requestCipherKeyID(req), req.SessionID, req.MsgID, legacyLayer)
+	tier := layercompat.TierFor(layer, known)
+	verdict, result := c.rpcReplay.begin(requestCipherKeyID(req), req.SessionID, req.MsgID, tier)
 	switch verdict {
 	case rpcReplayExecute:
 		c.writeMu.Unlock()
@@ -326,7 +326,7 @@ func (c *Conn) admitContentRPC(req *Request) (bool, error) {
 		// constructor family while keeping the original request deduplicated.
 		wire := result.wire
 		layer, known = c.DeclaredLayer()
-		if layercompat.NeedsLegacyConstructors(layer, known) != result.legacyLayer {
+		if layercompat.TierFor(layer, known) != result.tier {
 			if result.message == nil {
 				c.writeMu.Unlock()
 				return false, nil

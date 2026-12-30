@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -828,6 +829,25 @@ type observedManagerHandler struct {
 func (h observedManagerHandler) Handle(ctx context.Context, upd tg.UpdatesClass) error {
 	if err := h.observer.Handle(ctx, upd); err != nil {
 		return err
+	}
+	return managerHandler{h.manager}.Handle(ctx, upd)
+}
+
+// managerHandler feeds pushed updates to an updates manager. The manager sorts
+// a batch in place while gotd still reads it for its timing metrics, so it gets
+// its own slice.
+type managerHandler struct{ manager telegram.UpdateHandler }
+
+func (h managerHandler) Handle(ctx context.Context, upd tg.UpdatesClass) error {
+	switch u := upd.(type) {
+	case *tg.Updates:
+		own := *u
+		own.Updates = slices.Clone(u.Updates)
+		upd = &own
+	case *tg.UpdatesCombined:
+		own := *u
+		own.Updates = slices.Clone(u.Updates)
+		upd = &own
 	}
 	return h.manager.Handle(ctx, upd)
 }

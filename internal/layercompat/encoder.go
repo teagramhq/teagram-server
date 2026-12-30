@@ -10,7 +10,35 @@ import (
 	"github.com/gotd/td/tg"
 )
 
-const firstLayerWithNewConstructors = 232
+const (
+	firstLayerWithNewConstructors = 232
+	firstLayerWithLayer234Forms   = 234
+)
+
+// Tier is the constructor set that a connection's declared layer decodes.
+type Tier uint8
+
+const (
+	// TierCurrent is the current schema: layer 234 and up, or no declared layer.
+	TierCurrent Tier = iota
+	// TierLayer233 covers layers 232 and 233.
+	TierLayer233
+	// TierLayer231 covers layer 231 and below.
+	TierLayer231
+)
+
+// TierFor maps a declared layer to its constructor set. Unknown and future
+// layers use the current schema.
+func TierFor(layer int64, known bool) Tier {
+	switch {
+	case !known || layer >= firstLayerWithLayer234Forms:
+		return TierCurrent
+	case layer >= firstLayerWithNewConstructors:
+		return TierLayer233
+	default:
+		return TierLayer231
+	}
+}
 
 var (
 	channelType            = reflect.TypeFor[*tg.Channel]()
@@ -20,6 +48,7 @@ var (
 	chatClassSliceType     = reflect.TypeFor[[]tg.ChatClass]()
 	userClassSliceType     = reflect.TypeFor[[]tg.UserClass]()
 	messageReplyHeaderType = reflect.TypeFor[*tg.MessageReplyHeader]()
+	inputReplyToType       = reflect.TypeFor[*tg.InputReplyToMessage]()
 	updateClassSliceType   = reflect.TypeFor[[]tg.UpdateClass]()
 	updateShortMessageType = reflect.TypeFor[*tg.UpdateShortMessage]()
 	updateShortChatType    = reflect.TypeFor[*tg.UpdateShortChatMessage]()
@@ -27,7 +56,7 @@ var (
 )
 
 // ForLayer returns an encoder for the constructor set understood by the
-// connection. Unknown and future layers use the current schema.
+// connection, as chosen by TierFor.
 func ForLayer(enc bin.Encoder, layer int64, known bool) bin.Encoder {
 	if enc == nil {
 		return enc
@@ -37,24 +66,20 @@ func ForLayer(enc bin.Encoder, layer int64, known bool) bin.Encoder {
 	}); ok {
 		return layered.ForLayer(layer, known)
 	}
-	if !NeedsLegacyConstructors(layer, known) {
+	tier := TierFor(layer, known)
+	if tier == TierCurrent {
 		return enc
 	}
-	return legacyEncoder{enc: enc}
-}
-
-// NeedsLegacyConstructors reports whether a declared layer uses the
-// pre-232 constructor set adapted by ForLayer.
-func NeedsLegacyConstructors(layer int64, known bool) bool {
-	return known && layer < firstLayerWithNewConstructors
+	return legacyEncoder{enc: enc, tier: tier}
 }
 
 type legacyEncoder struct {
-	enc bin.Encoder
+	enc  bin.Encoder
+	tier Tier
 }
 
 func (e legacyEncoder) Encode(b *bin.Buffer) error {
-	adapted, _ := adapt(reflect.ValueOf(e.enc))
+	adapted, _ := e.tier.adapt(reflect.ValueOf(e.enc))
 	if !adapted.IsValid() || !adapted.CanInterface() {
 		return fmt.Errorf("cannot adapt response encoder %T", e.enc)
 	}
@@ -126,8 +151,24 @@ func (m *legacyMessageReplyHeader) EncodeBare(b *bin.Buffer) error {
 	return m.MessageReplyHeader.EncodeBare(b)
 }
 
+type legacyInputReplyToMessage struct {
+	*tg.InputReplyToMessage
+}
+
+func (r *legacyInputReplyToMessage) TypeID() uint32 { return 0x3bd4b7c2 }
+
+func (r *legacyInputReplyToMessage) Encode(b *bin.Buffer) error {
+	if r == nil || r.InputReplyToMessage == nil {
+		return errors.New("can't encode inputReplyToMessage#3bd4b7c2 as nil")
+	}
+	b.PutID(r.TypeID())
+	return r.EncodeBare(b)
+}
+
 type legacyUsersUserFull struct {
 	*tg.UsersUserFull
+
+	tier Tier
 }
 
 func (u *legacyUsersUserFull) Encode(b *bin.Buffer) error {
@@ -143,13 +184,17 @@ func (u *legacyUsersUserFull) EncodeBare(b *bin.Buffer) error {
 		return errors.New("can't encode users.userFull as nil")
 	}
 	full := u.FullUser
-	full.WalletCard = tg.WalletCard{}
-	full.ShareTheme = nil
-	full.Flags2.Unset(19)
-	full.Flags2.Unset(27)
-	full.SetFlags()
-	b.PutID(0x06cbe645)
-	if err := full.EncodeBare(b); err != nil {
+	if u.tier == TierLayer231 {
+		full.WalletCard = tg.WalletCard{}
+		full.ShareTheme = nil
+		full.Flags2.Unset(19)
+		full.Flags2.Unset(27)
+		full.SetFlags()
+		b.PutID(0x06cbe645)
+	} else {
+		b.PutID(tg.UserFullTypeID)
+	}
+	if err := encodeUserFull(b, &full); err != nil {
 		return fmt.Errorf("encode legacy userFull: %w", err)
 	}
 	b.PutVectorHeader(len(u.Chats))
@@ -157,7 +202,7 @@ func (u *legacyUsersUserFull) EncodeBare(b *bin.Buffer) error {
 		if chat == nil {
 			return fmt.Errorf("encode legacy users.userFull chat %d: invalid object", i)
 		}
-		adapted, _ := adaptChatClass(chat)
+		adapted, _ := u.tier.adaptChatClass(chat)
 		if err := adapted.Encode(b); err != nil {
 			return fmt.Errorf("encode legacy users.userFull chat %d: %w", i, err)
 		}
@@ -184,9 +229,9 @@ func isLeafKind(kind reflect.Kind) bool {
 	}
 }
 
-func adaptReplyHeader(reply tg.MessageReplyHeaderClass) (tg.MessageReplyHeaderClass, bool) {
+func (t Tier) adaptReplyHeader(reply tg.MessageReplyHeaderClass) (tg.MessageReplyHeaderClass, bool) {
 	header, ok := reply.(*tg.MessageReplyHeader)
-	if !ok || header == nil {
+	if t != TierLayer231 || !ok || header == nil {
 		return reply, false
 	}
 	return adaptLegacyMessageReplyHeader(header), true
@@ -200,11 +245,11 @@ func adaptLegacyMessageReplyHeader(header *tg.MessageReplyHeader) *legacyMessage
 	return &legacyMessageReplyHeader{MessageReplyHeader: result}
 }
 
-func adaptMessage(message *tg.Message) (*tg.Message, bool) {
+func (t Tier) adaptMessage(message *tg.Message) (*tg.Message, bool) {
 	if message == nil {
 		return message, false
 	}
-	reply, changed := adaptReplyHeader(message.ReplyTo)
+	reply, changed := t.adaptReplyHeader(message.ReplyTo)
 	if !changed {
 		return message, false
 	}
@@ -213,14 +258,14 @@ func adaptMessage(message *tg.Message) (*tg.Message, bool) {
 	return &result, true
 }
 
-func adaptReplyBearingMessage(value reflect.Value) (reflect.Value, bool) {
+func (t Tier) adaptReplyBearingMessage(value reflect.Value) (reflect.Value, bool) {
 	if !value.IsValid() || !value.CanInterface() {
 		return value, false
 	}
-	// These message constructors have no other layer-specific fields at v0.166.1.
+	// These message constructors have no other layer-specific fields at v0.168.0.
 	switch message := value.Interface().(type) {
 	case *tg.Message:
-		adapted, changed := adaptMessage(message)
+		adapted, changed := t.adaptMessage(message)
 		if changed {
 			return reflect.ValueOf(adapted), true
 		}
@@ -228,7 +273,7 @@ func adaptReplyBearingMessage(value reflect.Value) (reflect.Value, bool) {
 		if message == nil {
 			return value, false
 		}
-		reply, changed := adaptReplyHeader(message.ReplyTo)
+		reply, changed := t.adaptReplyHeader(message.ReplyTo)
 		if !changed {
 			return value, false
 		}
@@ -239,7 +284,7 @@ func adaptReplyBearingMessage(value reflect.Value) (reflect.Value, bool) {
 		if message == nil {
 			return value, false
 		}
-		reply, changed := adaptReplyHeader(message.ReplyTo)
+		reply, changed := t.adaptReplyHeader(message.ReplyTo)
 		if !changed {
 			return value, false
 		}
@@ -250,11 +295,11 @@ func adaptReplyBearingMessage(value reflect.Value) (reflect.Value, bool) {
 	return value, false
 }
 
-func adaptMessageClass(message tg.MessageClass) (tg.MessageClass, bool) {
+func (t Tier) adaptMessageClass(message tg.MessageClass) (tg.MessageClass, bool) {
 	if current, ok := message.(*tg.Message); ok {
-		return adaptMessage(current)
+		return t.adaptMessage(current)
 	}
-	adapted, changed := adapt(reflect.ValueOf(message))
+	adapted, changed := t.adapt(reflect.ValueOf(message))
 	if !changed {
 		return message, false
 	}
@@ -265,10 +310,10 @@ func adaptMessageClass(message tg.MessageClass) (tg.MessageClass, bool) {
 	return result, true
 }
 
-func adaptMessageClasses(messages []tg.MessageClass) ([]tg.MessageClass, bool) {
+func (t Tier) adaptMessageClasses(messages []tg.MessageClass) ([]tg.MessageClass, bool) {
 	var result []tg.MessageClass
 	for i, message := range messages {
-		adapted, changed := adaptMessageClass(message)
+		adapted, changed := t.adaptMessageClass(message)
 		if !changed {
 			continue
 		}
@@ -284,18 +329,18 @@ func adaptMessageClasses(messages []tg.MessageClass) ([]tg.MessageClass, bool) {
 	return result, true
 }
 
-func adaptChatClass(chat tg.ChatClass) (tg.ChatClass, bool) {
+func (t Tier) adaptChatClass(chat tg.ChatClass) (tg.ChatClass, bool) {
 	channel, ok := chat.(*tg.Channel)
-	if !ok || channel == nil {
+	if t != TierLayer231 || !ok || channel == nil {
 		return chat, false
 	}
 	return adaptLegacyChannel(channel), true
 }
 
-func adaptChatClasses(chats []tg.ChatClass) ([]tg.ChatClass, bool) {
+func (t Tier) adaptChatClasses(chats []tg.ChatClass) ([]tg.ChatClass, bool) {
 	var result []tg.ChatClass
 	for i, chat := range chats {
-		adapted, changed := adaptChatClass(chat)
+		adapted, changed := t.adaptChatClass(chat)
 		if !changed {
 			continue
 		}
@@ -311,7 +356,7 @@ func adaptChatClasses(chats []tg.ChatClass) ([]tg.ChatClass, bool) {
 	return result, true
 }
 
-func adaptUpdate(update tg.UpdateClass) (tg.UpdateClass, bool) {
+func (t Tier) adaptUpdate(update tg.UpdateClass) (tg.UpdateClass, bool) {
 	var message tg.MessageClass
 	switch current := update.(type) {
 	case *tg.UpdateNewMessage:
@@ -325,7 +370,7 @@ func adaptUpdate(update tg.UpdateClass) (tg.UpdateClass, bool) {
 		}
 		message = current.Message
 	default:
-		adapted, changed := adapt(reflect.ValueOf(update))
+		adapted, changed := t.adapt(reflect.ValueOf(update))
 		if !changed {
 			return update, false
 		}
@@ -335,7 +380,7 @@ func adaptUpdate(update tg.UpdateClass) (tg.UpdateClass, bool) {
 		}
 		return result, true
 	}
-	adapted, changed := adaptMessageClass(message)
+	adapted, changed := t.adaptMessageClass(message)
 	if !changed {
 		return update, false
 	}
@@ -353,10 +398,10 @@ func adaptUpdate(update tg.UpdateClass) (tg.UpdateClass, bool) {
 	}
 }
 
-func adaptUpdates(updates []tg.UpdateClass) ([]tg.UpdateClass, bool) {
+func (t Tier) adaptUpdates(updates []tg.UpdateClass) ([]tg.UpdateClass, bool) {
 	var result []tg.UpdateClass
 	for i, update := range updates {
-		adapted, changed := adaptUpdate(update)
+		adapted, changed := t.adaptUpdate(update)
 		if !changed {
 			continue
 		}
@@ -372,7 +417,7 @@ func adaptUpdates(updates []tg.UpdateClass) ([]tg.UpdateClass, bool) {
 	return result, true
 }
 
-func adapt(value reflect.Value) (reflect.Value, bool) {
+func (t Tier) adapt(value reflect.Value) (reflect.Value, bool) {
 	if !value.IsValid() {
 		return value, false
 	}
@@ -380,7 +425,7 @@ func adapt(value reflect.Value) (reflect.Value, bool) {
 		if value.IsNil() {
 			return value, false
 		}
-		adapted, changed := adapt(value.Elem())
+		adapted, changed := t.adapt(value.Elem())
 		if !changed {
 			return value, false
 		}
@@ -395,49 +440,62 @@ func adapt(value reflect.Value) (reflect.Value, bool) {
 		if value.IsNil() {
 			return value, false
 		}
-		switch value.Type() {
-		case channelType:
-			channelPtr, ok := reflect.TypeAssert[*tg.Channel](value)
-			if !ok {
-				return value, false
-			}
-			return reflect.ValueOf(adaptLegacyChannel(channelPtr)), true
-		case channelFullType:
-			fullPtr, ok := reflect.TypeAssert[*tg.ChannelFull](value)
-			if !ok {
-				return value, false
-			}
-			full := *fullPtr
-			full.ShareTheme = nil
-			full.Flags2.Unset(25)
-			full.SetFlags()
-			return reflect.ValueOf(&legacyChannelFull{ChannelFull: &full}), true
-		case messageReplyHeaderType:
-			headerPtr, ok := reflect.TypeAssert[*tg.MessageReplyHeader](value)
-			if !ok {
-				return value, false
-			}
-			if headerPtr == nil {
-				return value, false
-			}
-			return reflect.ValueOf(adaptLegacyMessageReplyHeader(headerPtr)), true
-		case usersUserFullType:
+		if value.Type() == usersUserFullType {
 			resultPtr, ok := reflect.TypeAssert[*tg.UsersUserFull](value)
 			if !ok {
 				return value, false
 			}
 			result := *resultPtr
-			return reflect.ValueOf(&legacyUsersUserFull{UsersUserFull: &result}), true
-		case messageType, updateShortMessageType, updateShortChatType:
-			return adaptReplyBearingMessage(value)
+			return reflect.ValueOf(&legacyUsersUserFull{UsersUserFull: &result, tier: t}), true
 		}
-		adapted, changed := adapt(value.Elem())
-		if !changed {
-			return value, false
+		if t == TierLayer231 {
+			switch value.Type() {
+			case channelType:
+				channelPtr, ok := reflect.TypeAssert[*tg.Channel](value)
+				if !ok {
+					return value, false
+				}
+				return reflect.ValueOf(adaptLegacyChannel(channelPtr)), true
+			case channelFullType:
+				fullPtr, ok := reflect.TypeAssert[*tg.ChannelFull](value)
+				if !ok {
+					return value, false
+				}
+				full := *fullPtr
+				full.ShareTheme = nil
+				full.Flags2.Unset(25)
+				full.SetFlags()
+				return reflect.ValueOf(&legacyChannelFull{ChannelFull: &full}), true
+			case messageReplyHeaderType:
+				headerPtr, ok := reflect.TypeAssert[*tg.MessageReplyHeader](value)
+				if !ok {
+					return value, false
+				}
+				return reflect.ValueOf(adaptLegacyMessageReplyHeader(headerPtr)), true
+			case inputReplyToType:
+				replyPtr, ok := reflect.TypeAssert[*tg.InputReplyToMessage](value)
+				if !ok {
+					return value, false
+				}
+				reply := *replyPtr
+				reply.QuoteRich = nil
+				reply.Flags.Unset(8)
+				return reflect.ValueOf(&legacyInputReplyToMessage{InputReplyToMessage: &reply}), true
+			case messageType, updateShortMessageType, updateShortChatType:
+				return t.adaptReplyBearingMessage(value)
+			}
 		}
-		result := reflect.New(value.Type().Elem())
-		result.Elem().Set(adapted)
-		return result, true
+		// Adapt what is nested first, then this object's own layer-233 form.
+		adapted, changed := t.adapt(value.Elem())
+		if changed {
+			result := reflect.New(value.Type().Elem())
+			result.Elem().Set(adapted)
+			value = result
+		}
+		if older, ok := layer233Form(value.Interface()); ok {
+			return reflect.ValueOf(older), true
+		}
+		return value, changed
 	}
 	switch value.Kind() {
 	case reflect.Struct:
@@ -447,7 +505,7 @@ func adapt(value reflect.Value) (reflect.Value, bool) {
 			if !field.CanInterface() {
 				continue
 			}
-			adapted, changed := adapt(field)
+			adapted, changed := t.adapt(field)
 			if !changed {
 				continue
 			}
@@ -465,12 +523,16 @@ func adapt(value reflect.Value) (reflect.Value, bool) {
 		if value.Type() == userClassSliceType {
 			return value, false
 		}
+		// Messages and chats hold nothing that changed after layer 231.
+		if t != TierLayer231 && (value.Type() == messageClassSliceType || value.Type() == chatClassSliceType) {
+			return value, false
+		}
 		if value.Type() == chatClassSliceType {
 			chats, ok := reflect.TypeAssert[[]tg.ChatClass](value)
 			if !ok {
 				return value, false
 			}
-			adapted, changed := adaptChatClasses(chats)
+			adapted, changed := t.adaptChatClasses(chats)
 			if !changed {
 				return value, false
 			}
@@ -481,7 +543,7 @@ func adapt(value reflect.Value) (reflect.Value, bool) {
 			if !ok {
 				return value, false
 			}
-			adapted, changed := adaptMessageClasses(messages)
+			adapted, changed := t.adaptMessageClasses(messages)
 			if !changed {
 				return value, false
 			}
@@ -492,7 +554,7 @@ func adapt(value reflect.Value) (reflect.Value, bool) {
 			if !ok {
 				return value, false
 			}
-			adapted, changed := adaptUpdates(updates)
+			adapted, changed := t.adaptUpdates(updates)
 			if !changed {
 				return value, false
 			}
@@ -504,7 +566,7 @@ func adapt(value reflect.Value) (reflect.Value, bool) {
 		var result reflect.Value
 		for i := range value.Len() {
 			item := value.Index(i)
-			adapted, changed := adapt(item)
+			adapted, changed := t.adapt(item)
 			if !changed {
 				continue
 			}
@@ -522,7 +584,7 @@ func adapt(value reflect.Value) (reflect.Value, bool) {
 		var result reflect.Value
 		for i := range value.Len() {
 			item := value.Index(i)
-			adapted, changed := adapt(item)
+			adapted, changed := t.adapt(item)
 			if !changed {
 				continue
 			}
@@ -545,4 +607,5 @@ var (
 	_ tg.ChatClass               = (*legacyChannel)(nil)
 	_ tg.ChatFullClass           = (*legacyChannelFull)(nil)
 	_ tg.MessageReplyHeaderClass = (*legacyMessageReplyHeader)(nil)
+	_ tg.InputReplyToClass       = (*legacyInputReplyToMessage)(nil)
 )
