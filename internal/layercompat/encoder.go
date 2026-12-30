@@ -48,6 +48,7 @@ var (
 	chatClassSliceType     = reflect.TypeFor[[]tg.ChatClass]()
 	userClassSliceType     = reflect.TypeFor[[]tg.UserClass]()
 	messageReplyHeaderType = reflect.TypeFor[*tg.MessageReplyHeader]()
+	inputReplyToType       = reflect.TypeFor[*tg.InputReplyToMessage]()
 	updateClassSliceType   = reflect.TypeFor[[]tg.UpdateClass]()
 	updateShortMessageType = reflect.TypeFor[*tg.UpdateShortMessage]()
 	updateShortChatType    = reflect.TypeFor[*tg.UpdateShortChatMessage]()
@@ -148,6 +149,20 @@ func (m *legacyMessageReplyHeader) EncodeBare(b *bin.Buffer) error {
 		return errors.New("can't encode messageReplyHeader#1b97dd66 as nil")
 	}
 	return m.MessageReplyHeader.EncodeBare(b)
+}
+
+type legacyInputReplyToMessage struct {
+	*tg.InputReplyToMessage
+}
+
+func (r *legacyInputReplyToMessage) TypeID() uint32 { return 0x3bd4b7c2 }
+
+func (r *legacyInputReplyToMessage) Encode(b *bin.Buffer) error {
+	if r == nil || r.InputReplyToMessage == nil {
+		return errors.New("can't encode inputReplyToMessage#3bd4b7c2 as nil")
+	}
+	b.PutID(r.TypeID())
+	return r.EncodeBare(b)
 }
 
 type legacyUsersUserFull struct {
@@ -457,6 +472,15 @@ func (t Tier) adapt(value reflect.Value) (reflect.Value, bool) {
 					return value, false
 				}
 				return reflect.ValueOf(adaptLegacyMessageReplyHeader(headerPtr)), true
+			case inputReplyToType:
+				replyPtr, ok := reflect.TypeAssert[*tg.InputReplyToMessage](value)
+				if !ok {
+					return value, false
+				}
+				reply := *replyPtr
+				reply.QuoteRich = nil
+				reply.Flags.Unset(8)
+				return reflect.ValueOf(&legacyInputReplyToMessage{InputReplyToMessage: &reply}), true
 			case messageType, updateShortMessageType, updateShortChatType:
 				return t.adaptReplyBearingMessage(value)
 			}
@@ -583,4 +607,5 @@ var (
 	_ tg.ChatClass               = (*legacyChannel)(nil)
 	_ tg.ChatFullClass           = (*legacyChannelFull)(nil)
 	_ tg.MessageReplyHeaderClass = (*legacyMessageReplyHeader)(nil)
+	_ tg.InputReplyToClass       = (*legacyInputReplyToMessage)(nil)
 )

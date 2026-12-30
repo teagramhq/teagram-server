@@ -190,6 +190,58 @@ func TestForLayerAdaptsNestedConstructorInterfaces(t *testing.T) {
 	}
 }
 
+func TestForLayerAdaptsReplyTargetInDrafts(t *testing.T) {
+	const olderID, newerID = 0x3bd4b7c2, 0x75c1ad70
+
+	reply := &tg.InputReplyToMessage{
+		ReplyToMsgID: 3,
+		QuoteRich:    []tg.RichTextClass{&tg.TextPlain{Text: "omit-this-quote"}},
+	}
+	reply.SetQuoteText("kept-quote")
+	draft := &tg.DraftMessage{ReplyTo: reply, Message: "draft text", Date: 1}
+	dialogs := &tg.MessagesDialogs{Dialogs: []tg.DialogClass{
+		&tg.Dialog{Peer: &tg.PeerUser{UserID: 7}, Draft: draft},
+	}}
+	update := &tg.UpdateDraftMessage{Peer: &tg.PeerUser{UserID: 7}, Draft: draft}
+	results := map[string]bin.Encoder{
+		"dialogs":    dialogs,
+		"difference": &tg.UpdatesDifference{OtherUpdates: []tg.UpdateClass{update}},
+		"push":       &tg.Updates{Updates: []tg.UpdateClass{update}},
+	}
+
+	olderTag := binary.LittleEndian.AppendUint32(nil, olderID)
+	newerTag := binary.LittleEndian.AppendUint32(nil, newerID)
+	for name, result := range results {
+		t.Run(name, func(t *testing.T) {
+			for _, layer := range []int64{228, 231} {
+				encoded := encodeForTest(t, result, layer, true)
+				at := bytes.Index(encoded, olderTag)
+				if at < 0 || bytes.Contains(encoded, newerTag) {
+					t.Fatalf("layer %d reply target did not use only the older constructor", layer)
+				}
+				if flags := idAt(encoded, at+4); flags&(1<<8) != 0 {
+					t.Fatalf("layer %d reply target has quote_rich flag %#08x", layer, flags)
+				}
+				if bytes.Contains(encoded, []byte("omit-this-quote")) || !bytes.Contains(encoded, []byte("kept-quote")) {
+					t.Fatalf("layer %d reply target has the wrong quote fields", layer)
+				}
+			}
+			for _, layer := range []int64{232, 233, 234} {
+				encoded := encodeForTest(t, result, layer, true)
+				if !bytes.Contains(encoded, newerTag) || bytes.Contains(encoded, olderTag) {
+					t.Fatalf("layer %d reply target did not use only the current constructor", layer)
+				}
+				if !bytes.Contains(encoded, []byte("omit-this-quote")) {
+					t.Fatalf("layer %d reply target lost quote_rich", layer)
+				}
+			}
+		})
+	}
+	if draft.ReplyTo != reply || len(reply.QuoteRich) != 1 || !reply.Flags.Has(8) {
+		t.Fatal("older encoding changed the shared draft reply target")
+	}
+}
+
 func TestForLayerAdaptsReplyHeadersInShortUpdates(t *testing.T) {
 	oldHeader := []byte{0x66, 0xdd, 0x97, 0x1b}
 	newHeader := []byte{0x75, 0xab, 0xb5, 0xdd}
