@@ -5,6 +5,8 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"net"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -200,7 +202,7 @@ func seedMaintenanceOperator(t *testing.T, dsn string) {
 func TestErasureFailureEndsServing(t *testing.T) {
 	t.Parallel()
 	failed, failures := make(chan error, 1), make(chan error, 1)
-	go forwardErasureFailure(t.Context(), failed, failures)
+	go forwardErasureFailure(t.Context(), failed, func() {}, failures)
 	want := errors.New("database no longer matches the journal")
 	failed <- want
 
@@ -214,5 +216,69 @@ func TestErasureFailureEndsServing(t *testing.T) {
 	})
 	if !errors.Is(err, want) || ctx.Err() != nil {
 		t.Fatalf("serve = %v (context %v), want the tripwire error", err, ctx.Err())
+	}
+}
+
+func TestErasureFailureStopsAdmittingWhileTheDrainIsBlocked(t *testing.T) {
+	t.Parallel()
+	var lc net.ListenConfig
+	servers := make([]*http.Server, 2)
+	addresses := make([]string, len(servers))
+	for i := range servers {
+		ln, err := lc.Listen(t.Context(), "tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		servers[i] = &http.Server{Handler: http.NotFoundHandler(), ReadHeaderTimeout: time.Second}
+		addresses[i] = ln.Addr().String()
+		serveBotAPIServer(servers[i], ln, "test", slog.New(slog.DiscardHandler), nil)
+	}
+	armed, arm := context.WithCancel(t.Context())
+	defer arm()
+	halt := haltAdmission(slog.New(slog.DiscardHandler), arm, servers)
+
+	failed, failures := make(chan error, 1), make(chan error, 1)
+	go forwardErasureFailure(t.Context(), failed, halt, failures)
+	drain, served := make(chan struct{}), make(chan error, 1)
+	go func() {
+		served <- serveUntilBotAPIError(t.Context(), failures, func(ctx context.Context) error {
+			<-ctx.Done()
+			<-drain
+			return nil
+		})
+	}()
+	want := errors.New("database no longer matches the journal")
+	failed <- want
+
+	select {
+	case <-armed.Done():
+	case <-time.After(10 * time.Second):
+		t.Fatal("the shutdown deadline was not armed")
+	}
+	dialer := net.Dialer{Timeout: time.Second}
+	for _, address := range addresses {
+		deadline := time.Now().Add(10 * time.Second)
+		for {
+			conn, err := dialer.DialContext(t.Context(), "tcp", address)
+			if err != nil {
+				break
+			}
+			if err := conn.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("%s still accepts clients during the drain", address)
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
+	select {
+	case err := <-served:
+		t.Fatalf("serving returned before the drain finished: %v", err)
+	default:
+	}
+	close(drain)
+	if err := <-served; !errors.Is(err, want) {
+		t.Fatalf("serve = %v, want the tripwire error", err)
 	}
 }

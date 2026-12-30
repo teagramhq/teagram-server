@@ -119,3 +119,6 @@ func (s *Store) RecordAccountErasureRestore(ctx context.Context) error {
 	}
 	return nil
 }
+
+// SQLiteFile is the database file of a SQLite store, and empty for Postgres.
+func (s *Store) SQLiteFile() string { return s.sqliteFile }

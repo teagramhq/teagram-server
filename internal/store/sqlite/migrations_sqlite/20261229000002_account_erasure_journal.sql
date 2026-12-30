@@ -19,3 +19,14 @@ CREATE TABLE account_erasure_state (
     CONSTRAINT account_erasure_state_pkey PRIMARY KEY (singleton_id),
     CONSTRAINT account_erasure_state_singleton_id_check CHECK ((singleton_id = 1))
 );
+
+-- A replayed tombstone takes no part in the administrator election, so a dump
+-- from before the first registration can take one and leave the election open.
+DROP TRIGGER users_require_closed_server_administration;
+
+CREATE TRIGGER users_require_closed_server_administration
+AFTER INSERT ON users
+WHEN NEW.kind <> 'bot' AND NEW.deleted_at IS NULL
+BEGIN
+    INSERT INTO _sqlite_human_user_guard(user_id) VALUES (NEW.id);
+END;

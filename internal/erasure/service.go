@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"maps"
 	"slices"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -40,6 +41,7 @@ var (
 	errStopped        = errors.New("erasure service is stopped")
 	errNotStarted     = errors.New("erasure service is not started")
 	errAlreadyStarted = errors.New("erasure service is already started")
+	errNotRecovered   = errors.New("erasure service has not recovered")
 )
 
 // Option configures a Service.
@@ -62,6 +64,8 @@ type Service struct {
 	failed   chan error
 	stopped  chan struct{}
 	started  atomic.Bool
+	// unlock releases the journal's writer lock, held from Recover to Close.
+	unlock func() error
 
 	// Owned by the flusher goroutine.
 	breakerOpen bool
@@ -75,7 +79,8 @@ type eraseRequest struct {
 	reply     chan error
 }
 
-// NewService returns a service over st and journal. Call Recover, then Start.
+// NewService returns a service over st and journal. Call Recover, then Start,
+// and Close if Start is never reached.
 func NewService(st *store.Store, journal *Journal, log *slog.Logger, opts ...Option) *Service {
 	s := &Service{
 		st:           st,
@@ -96,8 +101,25 @@ func NewService(st *store.Store, journal *Journal, log *slog.Logger, opts ...Opt
 // listener opens. It flushes pending records, replays the ones a restore removed
 // from the database, and records when a restore was detected or could not be
 // ruled out. An error means the two cannot be reconciled and the server must not
-// start.
-func (s *Service) Recover(ctx context.Context) error {
+// start. The service holds the journal from then on, so a second one cannot
+// recover over the same directory.
+func (s *Service) Recover(ctx context.Context) (err error) {
+	// First, so nothing is written where the database might be.
+	if err := s.journal.rejectDatabase(s.st.SQLiteFile()); err != nil {
+		return err
+	}
+	if s.unlock == nil {
+		unlock, err := s.journal.lock()
+		if err != nil {
+			return err
+		}
+		s.unlock = unlock
+	}
+	defer func() {
+		if err != nil {
+			err = errors.Join(err, s.Close())
+		}
+	}()
 	// Read the heartbeat file before the database and the database before the
 	// journal: each is written in the opposite order.
 	fileBeat, err := s.journal.readBeat()
@@ -117,7 +139,7 @@ func (s *Service) Recover(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	records, exists, err := s.journal.Load()
+	records, exists, err := s.journal.Load(pendingRecords(rows)...)
 	if err != nil {
 		return err
 	}
@@ -179,6 +201,11 @@ func (s *Service) Recover(ctx context.Context) error {
 		}
 	}
 	for _, r := range missing {
+		// Replay stores the record as flushed, so sync its line first: it may
+		// have been written just before a crash.
+		if err := s.journal.Backfill(r); err != nil {
+			return err
+		}
 		if err := s.st.ReplayAccountErasure(ctx, r); err != nil {
 			return fmt.Errorf("replay erasure sequence %d for user %d: %w", r.Seq, r.UserID, err)
 		}
@@ -197,18 +224,37 @@ func (s *Service) Recover(ctx context.Context) error {
 	return s.journal.writeBeat(beat)
 }
 
+// Close releases the journal. The function Start returns does it too.
+func (s *Service) Close() error {
+	if s.unlock == nil {
+		return nil
+	}
+	unlock := s.unlock
+	s.unlock = nil
+	if err := unlock(); err != nil {
+		return fmt.Errorf("erasure journal: release the writer lock: %w", err)
+	}
+	return nil
+}
+
 // Start runs the flusher until the returned function is called. A service
-// starts once.
+// starts once, after Recover.
 func (s *Service) Start() (stop func(), err error) {
+	if s.unlock == nil {
+		return nil, errNotRecovered
+	}
 	if !s.started.CompareAndSwap(false, true) {
 		return nil, errAlreadyStarted
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	go s.run(ctx)
-	return func() {
+	return sync.OnceFunc(func() {
 		cancel()
 		<-s.stopped
-	}, nil
+		if err := s.Close(); err != nil {
+			s.log.Error("close the erasure service", "err", err)
+		}
+	}), nil
 }
 
 // Failed reports that the database no longer matches the journal. The server
@@ -362,9 +408,12 @@ func (s *Service) trip(err error) {
 // Reseed appends the database's records that the journal lacks and returns how
 // many. It never removes or replaces a record on either side; a sequence the two
 // hold differently is ErrDiverged and nothing is written. It refuses while the
-// heartbeat is fresh, as the server is then writing the journal. See
-// ReseedWarning for what it cannot recover.
-func Reseed(ctx context.Context, st *store.Store, journal *Journal) (int, error) {
+// heartbeat is fresh or the writer lock is held, as a server is then writing the
+// journal. See ReseedWarning for what it cannot recover.
+func Reseed(ctx context.Context, st *store.Store, journal *Journal) (added int, err error) {
+	if err := journal.rejectDatabase(st.SQLiteFile()); err != nil {
+		return 0, err
+	}
 	age, beating, err := journal.beatAge()
 	if err != nil {
 		return 0, err
@@ -373,11 +422,16 @@ func Reseed(ctx context.Context, st *store.Store, journal *Journal) (int, error)
 		return 0, fmt.Errorf("the journal heartbeat is %s old: stop teagramd and wait until it is %s old",
 			age.Truncate(time.Second), reseedQuiet)
 	}
+	unlock, err := journal.lock()
+	if err != nil {
+		return 0, err
+	}
+	defer func() { err = errors.Join(err, unlock()) }()
 	rows, err := st.AccountErasures(ctx)
 	if err != nil {
 		return 0, err
 	}
-	records, exists, err := journal.Load()
+	records, exists, err := journal.Load(pendingRecords(rows)...)
 	if err != nil {
 		return 0, err
 	}
@@ -391,13 +445,17 @@ func Reseed(ctx context.Context, st *store.Store, journal *Journal) (int, error)
 			return 0, err
 		}
 	}
-	added := 0
 	for _, row := range rows {
-		if _, ok := records[row.Seq]; !ok {
+		_, held := records[row.Seq]
+		// A pending record's line may never have been synced; Backfill syncs a
+		// held one.
+		if !held || !row.Flushed {
 			if err := journal.Backfill(row.AccountErasure); err != nil {
 				return added, err
 			}
-			added++
+			if !held {
+				added++
+			}
 		}
 		if !row.Flushed {
 			if err := st.MarkAccountErasureFlushed(ctx, row.Seq); err != nil {
@@ -406,4 +464,15 @@ func Reseed(ctx context.Context, st *store.Store, journal *Journal) (int, error)
 		}
 	}
 	return added, nil
+}
+
+// pendingRecords are the records among rows the journal has yet to receive.
+func pendingRecords(rows []store.AccountErasureRow) []store.AccountErasure {
+	var pending []store.AccountErasure
+	for _, row := range rows {
+		if !row.Flushed {
+			pending = append(pending, row.AccountErasure)
+		}
+	}
+	return pending
 }

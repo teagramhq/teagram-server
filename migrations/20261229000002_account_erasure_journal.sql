@@ -20,3 +20,28 @@ CREATE TABLE account_erasure_state (
     last_restore_at TIMESTAMPTZ NULL,
     CONSTRAINT account_erasure_state_singleton_id_check CHECK (singleton_id = 1)
 );
+
+-- A replayed erasure inserts the tombstone of an account created after the
+-- restore point, possibly into a dump from before the first registration. A
+-- tombstone takes no part in the administrator election and leaves it open. No
+-- older binary inserts a deleted user, so it behaves as before.
+CREATE OR REPLACE FUNCTION ensure_server_administration_closed()
+RETURNS trigger
+LANGUAGE plpgsql
+AS $$
+BEGIN
+    IF NEW.kind = 'bot' OR NEW.deleted_at IS NOT NULL THEN
+        RETURN NEW;
+    END IF;
+
+    IF NOT EXISTS (
+        SELECT 1
+        FROM server_administration
+        WHERE singleton_id = 1
+          AND election_closed
+    ) THEN
+        RAISE EXCEPTION 'server administrator election is open';
+    END IF;
+    RETURN NEW;
+END;
+$$;

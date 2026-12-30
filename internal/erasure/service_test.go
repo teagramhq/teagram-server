@@ -70,7 +70,16 @@ func recoverGate(t *testing.T, dsn, dir string) error {
 	if err != nil {
 		t.Fatalf("open journal: %v", err)
 	}
-	return erasure.NewService(st, journal, slog.New(slog.DiscardHandler)).Recover(t.Context())
+	service := erasure.NewService(st, journal, slog.New(slog.DiscardHandler))
+	defer closeService(t, service)
+	return service.Recover(t.Context())
+}
+
+func closeService(t *testing.T, service *erasure.Service) {
+	t.Helper()
+	if err := service.Close(); err != nil {
+		t.Errorf("close service: %v", err)
+	}
 }
 
 func closeStore(t *testing.T, st *store.Store) {
@@ -245,7 +254,8 @@ func journalRecords(t *testing.T, dir string) map[int64]store.AccountErasure {
 	return loadRecords(t, journal)
 }
 
-var erasedAt = time.Date(2026, 12, 1, 12, 0, 0, 123456000, time.UTC)
+// erasedAt is recent, so the username hold counted from it is still running.
+var erasedAt = time.Now().UTC().Add(-24 * time.Hour).Truncate(time.Microsecond)
 
 func TestRecoverOnFirstStartCreatesTheJournal(t *testing.T) {
 	t.Parallel()
@@ -512,7 +522,11 @@ func TestRecoverReplaysErasuresLostToARestore(t *testing.T) {
 	b := s.user("+15551820001")
 	kept := s.user("+15551820002")
 	late := s.user("+15551820006")
+	old := s.user("+15551820007")
 	if err := s.st.ClaimUsername(t.Context(), b.ID, "replayedhandle"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.st.ClaimUsername(t.Context(), old.ID, "expiredhandle"); err != nil {
 		t.Fatal(err)
 	}
 	s.stop()
@@ -528,6 +542,7 @@ func TestRecoverReplaysErasuresLostToARestore(t *testing.T) {
 		t.Fatal(err)
 	}
 	s.erase(late.ID, erasedAt.Add(2*time.Minute))
+	s.erase(old.ID, erasedAt.Add(-store.UsernameHoldPeriod))
 	lost := s.outbox()
 	s.stop()
 
@@ -539,7 +554,7 @@ func TestRecoverReplaysErasuresLostToARestore(t *testing.T) {
 		t.Fatal("replay erased an account that was never erased")
 	}
 	replayed := s.outbox()
-	if len(replayed) != 3 || !s.account(late.ID).IsDeleted() {
+	if len(replayed) != 4 || !s.account(late.ID).IsDeleted() || !s.account(old.ID).IsDeleted() {
 		t.Fatalf("outbox = %+v", replayed)
 	}
 	for i, record := range replayed {
@@ -554,6 +569,9 @@ func TestRecoverReplaysErasuresLostToARestore(t *testing.T) {
 	}
 	if ok {
 		t.Fatalf("erased handle still resolves: %+v", handle)
+	}
+	if err := s.st.ClaimUsername(t.Context(), kept.ID, "expiredhandle"); err != nil {
+		t.Fatalf("claim of a handle whose hold ran out before the replay: %v", err)
 	}
 	// A name the restored database still had is held. One first taken inside
 	// the loss window is unknown to it and to the journal, so it is free.
@@ -572,8 +590,8 @@ func TestRecoverReplaysErasuresLostToARestore(t *testing.T) {
 		t.Fatalf("new user id %d reuses the loss window up to %d", next.ID, short.ID)
 	}
 	s.erase(next.ID, erasedAt)
-	if records := s.outbox(); records[3].Seq <= lost[2].Seq {
-		t.Fatalf("new sequence %d is not past %d", records[3].Seq, lost[2].Seq)
+	if records := s.outbox(); records[4].Seq <= lost[3].Seq {
+		t.Fatalf("new sequence %d is not past %d", records[4].Seq, lost[3].Seq)
 	}
 }
 
@@ -1003,5 +1021,268 @@ func TestRecoverRecordsARestoreWhenTheHeartbeatIsUnreadable(t *testing.T) {
 	}
 	if got := readFile(t, filepath.Join(dir, "beat")); got == "junk\n" {
 		t.Fatal("the startup gate left the heartbeat unreadable")
+	}
+}
+
+func TestRecoverRefusesADamagedFinalTerminator(t *testing.T) {
+	t.Parallel()
+	for name, damage := range map[string]func(string) string{
+		"overwritten": func(journal string) string { return strings.TrimSuffix(journal, "\n") + "\x00" },
+		"cut off":     func(journal string) string { return strings.TrimSuffix(journal, "\n") },
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			dsn, dir := newDeployment(t)
+			s := start(t, dsn, dir)
+			b := s.user("+15551820001")
+			s.stop()
+			// Nothing in this dump knows of the erasure but the journal.
+			snapshot := cloneDatabase(t, dsn)
+			s = start(t, dsn, dir)
+			s.erase(b.ID, erasedAt)
+			s.stop()
+			damaged := damage(readFile(t, journalPath(dir)))
+			writeFile(t, journalPath(dir), damaged)
+
+			expectRefusal(t, snapshot, dir, "corrupt", "line 1")
+			if got := readFile(t, journalPath(dir)); got != damaged {
+				t.Fatalf("a refused start changed the journal to %q", got)
+			}
+		})
+	}
+}
+
+func TestRecoverRewritesAnUnfinishedAppendOfAPendingRecord(t *testing.T) {
+	t.Parallel()
+	dsn, dir := newDeployment(t)
+	s := start(t, dsn, dir)
+	b := s.user("+15551820001")
+	s.stop()
+	record := pend(t, dsn, b.ID)
+	// A crash part way through the append, which was never acknowledged.
+	writeFile(t, journalPath(dir), recordLine(t, record)[:9])
+
+	start(t, dsn, dir)
+	if got := readFile(t, journalPath(dir)); got != recordLine(t, record) {
+		t.Fatalf("journal = %q", got)
+	}
+}
+
+func TestOneServiceWritesAJournal(t *testing.T) {
+	t.Parallel()
+	dsn, dir := newDeployment(t)
+	journal, err := erasure.OpenJournal(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st := openStore(t, dsn)
+	t.Cleanup(func() { closeStore(t, st) })
+	first := erasure.NewService(st, journal, slog.New(slog.DiscardHandler), erasure.WithBeatInterval(time.Hour))
+	if err := first.Recover(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	stop, err := first.Start()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stop()
+	b, err := st.CreateUser(t.Context(), "+15551820001")
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, err := st.CreateUser(t.Context(), "+15551820002")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// A second service must not get to the file while the first may still take
+	// back an append of its own.
+	// It shares the store, as SQLite lets only one open the database.
+	second := func() error {
+		t.Helper()
+		other, err := erasure.OpenJournal(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		service := erasure.NewService(st, other, slog.New(slog.DiscardHandler))
+		defer closeService(t, service)
+		return service.Recover(t.Context())
+	}
+	refused := func() {
+		t.Helper()
+		if err := second(); !errors.Is(err, erasure.ErrJournalInUse) {
+			t.Fatalf("second service recover = %v, want ErrJournalInUse", err)
+		}
+	}
+	refused()
+	failure := errors.New("sync failed")
+	erasure.SetSync(journal, func(*os.File) error { return failure })
+	if err := first.EraseAccount(t.Context(), b.ID, erasedAt); !errors.Is(err, failure) {
+		t.Fatalf("erase = %v, want the sync failure", err)
+	}
+	refused()
+	if got := readFile(t, journalPath(dir)); got != "" {
+		t.Fatalf("a failed append left %q", got)
+	}
+	erasure.SetSync(journal, (*os.File).Sync)
+	if err := first.EraseAccount(t.Context(), c.ID, erasedAt); err != nil {
+		t.Fatal(err)
+	}
+	stop()
+
+	// Stopping the first one hands the journal over, with both records.
+	if err := second(); err != nil {
+		t.Fatal(err)
+	}
+	if got := journalRecords(t, dir); len(got) != 2 {
+		t.Fatalf("journal = %+v", got)
+	}
+}
+
+// A database file among the journal's own files would be replaced by one.
+func TestRecoverRefusesADatabaseInsideTheJournalDirectory(t *testing.T) {
+	t.Parallel()
+	for name, tc := range map[string]struct {
+		file   string
+		linked bool
+	}{
+		"named like the heartbeat": {file: "beat"},
+		"in a subdirectory":        {file: filepath.Join("data", "teagram.db")},
+		"reached through a link":   {file: "teagram.db", linked: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			root := t.TempDir()
+			dir := filepath.Join(root, "journal")
+			path := filepath.Join(dir, tc.file)
+			if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			dsn := "sqlite:" + path
+			if tc.linked {
+				link := filepath.Join(root, "link")
+				if err := os.Symlink(dir, link); err != nil {
+					t.Fatal(err)
+				}
+				dsn = "sqlite:" + filepath.Join(link, tc.file)
+			}
+			st := openStore(t, dsn)
+			u, err := st.CreateUser(t.Context(), "+15551820001")
+			if err != nil {
+				t.Fatal(err)
+			}
+			closeStore(t, st)
+
+			expectRefusal(t, dsn, dir, "TG_ERASURE_JOURNAL_DIR", tc.file)
+			st = openStore(t, dsn)
+			defer closeStore(t, st)
+			if _, ok, err := st.UserByID(t.Context(), u.ID); err != nil || !ok {
+				t.Fatalf("the database lost user %d: found=%v err=%v", u.ID, ok, err)
+			}
+			journal, err := erasure.OpenJournal(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := erasure.Reseed(t.Context(), st, journal); err == nil || !strings.Contains(err.Error(), "TG_ERASURE_JOURNAL_DIR") {
+				t.Fatalf("reseed = %v", err)
+			}
+		})
+	}
+}
+
+// A dump taken before anyone registered has its administrator election open,
+// which a replayed tombstone must neither need nor use up.
+func TestRecoverReplaysIntoADumpFromBeforeTheFirstRegistration(t *testing.T) {
+	t.Parallel()
+	dsn := pgtest.DSN(t)
+	dir := filepath.Join(t.TempDir(), "journal")
+	start(t, dsn, dir).stop()
+	snapshot := cloneDatabase(t, dsn)
+
+	s := start(t, dsn, dir)
+	administrator := s.user("+15551820001")
+	b := s.user("+15551820002")
+	s.erase(b.ID, erasedAt)
+	s.stop()
+
+	s = start(t, snapshot, dir)
+	if !s.account(b.ID).IsDeleted() {
+		t.Fatal("erasure not replayed")
+	}
+	next := s.user("+15551820003")
+	if next.ID <= b.ID || next.ID <= administrator.ID {
+		t.Fatalf("new user id %d reuses the loss window", next.ID)
+	}
+	// The first real registration still wins the election.
+	if err := s.service.EraseAccount(t.Context(), next.ID, erasedAt); !errors.Is(err, store.ErrEraseServerAdministrator) {
+		t.Fatalf("erase of the first registration = %v, want ErrEraseServerAdministrator", err)
+	}
+}
+
+func TestReseedSyncsAHeldPendingRecord(t *testing.T) {
+	t.Parallel()
+	dsn, dir := newDeployment(t)
+	start(t, dsn, dir).stop()
+	st := openStore(t, dsn)
+	b, err := st.CreateUser(t.Context(), "+15551820001")
+	if err != nil {
+		t.Fatal(err)
+	}
+	closeStore(t, st)
+	// A crash between the write and the fsync.
+	record := pend(t, dsn, b.ID)
+	writeFile(t, journalPath(dir), recordLine(t, record))
+	ageHeartbeat(t, dir, time.Hour)
+
+	st = openStore(t, dsn)
+	defer closeStore(t, st)
+	journal, err := erasure.OpenJournal(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	failure := errors.New("sync failed")
+	erasure.SetSync(journal, func(*os.File) error { return failure })
+	if _, err := erasure.Reseed(t.Context(), st, journal); !errors.Is(err, failure) {
+		t.Fatalf("reseed = %v, want the sync failure", err)
+	}
+	if pending, err := st.PendingAccountErasures(t.Context()); err != nil || len(pending) != 1 {
+		t.Fatalf("pending = %+v, %v", pending, err)
+	}
+	erasure.SetSync(journal, (*os.File).Sync)
+	if added, err := erasure.Reseed(t.Context(), st, journal); err != nil || added != 0 {
+		t.Fatalf("reseed = %d, %v", added, err)
+	}
+	if pending, err := st.PendingAccountErasures(t.Context()); err != nil || len(pending) != 0 {
+		t.Fatalf("pending = %+v, %v", pending, err)
+	}
+}
+
+// A replayed record is stored as flushed, so it has to be on disk first.
+func TestRecoverSyncsARecordBeforeReplayingIt(t *testing.T) {
+	t.Parallel()
+	dsn, dir := newDeployment(t)
+	s := start(t, dsn, dir)
+	b := s.user("+15551820001")
+	s.stop()
+	snapshot := cloneDatabase(t, dsn)
+	s = start(t, dsn, dir)
+	s.erase(b.ID, erasedAt)
+	s.stop()
+
+	st := openStore(t, snapshot)
+	defer closeStore(t, st)
+	journal, err := erasure.OpenJournal(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	failure := errors.New("sync failed")
+	erasure.SetSync(journal, func(*os.File) error { return failure })
+	service := erasure.NewService(st, journal, slog.New(slog.DiscardHandler))
+	defer closeService(t, service)
+	if err := service.Recover(t.Context()); !errors.Is(err, failure) {
+		t.Fatalf("recover = %v, want the sync failure", err)
+	}
+	if rows, err := st.AccountErasures(t.Context()); err != nil || len(rows) != 0 {
+		t.Fatalf("outbox = %+v, %v", rows, err)
 	}
 }

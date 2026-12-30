@@ -12,9 +12,12 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
+
+	"golang.org/x/sys/unix"
 
 	"github.com/teagramhq/teagram-server/internal/store"
 )
@@ -24,6 +27,9 @@ const JournalFile = "erasures.journal"
 
 // beatFile holds the last heartbeat this directory saw the database reach.
 const beatFile = "beat"
+
+// lockFile is locked by whoever is writing the journal.
+const lockFile = "writer.lock"
 
 const recordKind = "account"
 
@@ -35,6 +41,8 @@ var (
 	// ErrJournalCorrupt reports a journal line that does not decode. Nothing is
 	// appended to such a journal.
 	ErrJournalCorrupt = errors.New("erasure journal is corrupt")
+	// ErrJournalInUse reports that another server or a reseed holds the journal.
+	ErrJournalInUse = errors.New("erasure journal has another writer")
 
 	errBeatCorrupt = errors.New("erasure journal heartbeat is unreadable")
 
@@ -44,8 +52,8 @@ var (
 // dirSetting is the setting that names the journal directory.
 const dirSetting = "TG_ERASURE_JOURNAL_DIR"
 
-// Journal is the node-local erasure journal. It has one writer at a time: the
-// server's flusher, or a reseed, which refuses to run beside the server.
+// Journal is the node-local erasure journal. It has one writer at a time, which
+// holds the writer lock: a server's flusher or a reseed.
 type Journal struct {
 	dir string
 	// syncFile is (*os.File).Sync, replaced by tests to fail an append.
@@ -110,9 +118,71 @@ func (j *Journal) usable() error {
 
 func (j *Journal) path() string { return filepath.Join(j.dir, JournalFile) }
 
+// lock takes the writer lock until the returned function is called. A failed
+// append is taken back by truncating, which would discard what a second writer
+// had appended and acknowledged meanwhile. It never waits.
+func (j *Journal) lock() (unlock func() error, err error) {
+	if err := j.usable(); err != nil {
+		return nil, err
+	}
+	file, err := os.OpenFile(filepath.Join(j.dir, lockFile), os.O_CREATE|os.O_RDWR, 0o600) // #nosec G304 -- operator-configured directory, fixed name.
+	if err != nil {
+		return nil, fmt.Errorf("erasure journal: open the writer lock: %w", err)
+	}
+	if err := unix.Flock(int(file.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
+		if errors.Is(err, unix.EWOULDBLOCK) {
+			err = fmt.Errorf("%w (%s=%s): stop the other teagramd or reseed", ErrJournalInUse, dirSetting, j.dir)
+		}
+		return nil, errors.Join(fmt.Errorf("erasure journal: take the writer lock: %w", err), file.Close())
+	}
+	return file.Close, nil
+}
+
+// rejectDatabase fails if the database file is anywhere inside the journal
+// directory, by its own name or through a link: writing the journal's files
+// could replace it, and restoring it would take the journal along.
+func (j *Journal) rejectDatabase(path string) error {
+	if path == "" {
+		return nil
+	}
+	if err := j.usable(); err != nil {
+		return err
+	}
+	dir, err := os.Stat(j.dir)
+	if err != nil {
+		return fmt.Errorf("erasure journal: stat the directory: %w", err)
+	}
+	named, err := filepath.Abs(path)
+	if err != nil {
+		return fmt.Errorf("erasure journal: resolve the database path: %w", err)
+	}
+	resolved, err := filepath.EvalSymlinks(named)
+	if err != nil {
+		return fmt.Errorf("erasure journal: resolve the database path: %w", err)
+	}
+	for _, file := range []string{named, resolved} {
+		for parent := filepath.Dir(file); ; parent = filepath.Dir(parent) {
+			info, err := os.Stat(parent)
+			if err != nil {
+				return fmt.Errorf("erasure journal: stat a parent of the database: %w", err)
+			}
+			if os.SameFile(info, dir) {
+				return fmt.Errorf("erasure journal: the database %s is inside the journal directory "+
+					"(%s=%s); keep the two apart", path, dirSetting, j.dir)
+			}
+			if parent == filepath.Dir(parent) {
+				break
+			}
+		}
+	}
+	return nil
+}
+
 // Load returns the journal's records by sequence, and whether the file exists.
-// It fails on any record that does not decode.
-func (j *Journal) Load() (map[int64]store.AccountErasure, bool, error) {
+// It fails on any record that does not decode. An unterminated last line is
+// ignored only if it is the start of one of the pending records, those the
+// database still has to write.
+func (j *Journal) Load(pending ...store.AccountErasure) (map[int64]store.AccountErasure, bool, error) {
 	data, err := os.ReadFile(j.path()) // #nosec G304 -- operator-configured directory, fixed name.
 	if errors.Is(err, fs.ErrNotExist) {
 		return map[int64]store.AccountErasure{}, false, nil
@@ -120,7 +190,7 @@ func (j *Journal) Load() (map[int64]store.AccountErasure, bool, error) {
 	if err != nil {
 		return nil, false, fmt.Errorf("erasure journal: read: %w", err)
 	}
-	records, _, err := decodeJournal(data)
+	records, _, err := decodeJournal(data, pending...)
 	if err != nil {
 		return nil, true, err
 	}
@@ -171,7 +241,7 @@ func (j *Journal) write(r store.AccountErasure, ordered bool) (err error) {
 	if err != nil {
 		return fmt.Errorf("erasure journal: read: %w", err)
 	}
-	records, complete, err := decodeJournal(data)
+	records, complete, err := decodeJournal(data, r)
 	if err != nil {
 		return err
 	}
@@ -249,16 +319,18 @@ func decodeRecord(line string) (store.AccountErasure, error) {
 }
 
 // decodeJournal parses the complete lines of data and returns their length. An
-// unterminated tail is an append that never finished, so it was never
-// acknowledged and is not a record.
-func decodeJournal(data []byte) (map[int64]store.AccountErasure, int, error) {
+// unterminated tail is either an append that never finished or an acknowledged
+// record whose end was damaged. It is taken for the former, and left out, only
+// if it is the start of a pending record's line: that record was never
+// acknowledged, and it is still there to be written.
+func decodeJournal(data []byte, pending ...store.AccountErasure) (map[int64]store.AccountErasure, int, error) {
 	complete := bytes.LastIndexByte(data, '\n') + 1
 	records := map[int64]store.AccountErasure{}
-	if complete == 0 {
-		return records, 0, nil
-	}
-	for i, line := range strings.Split(string(data[:complete-1]), "\n") {
-		r, err := decodeRecord(line)
+	lines := strings.SplitAfter(string(data), "\n")
+	tail := lines[len(lines)-1]
+	lines = lines[:len(lines)-1]
+	for i, line := range lines {
+		r, err := decodeRecord(strings.TrimSuffix(line, "\n"))
 		if err != nil {
 			return nil, 0, fmt.Errorf("%w: decode line %d: %w", ErrJournalCorrupt, i+1, err)
 		}
@@ -266,6 +338,11 @@ func decodeJournal(data []byte) (map[int64]store.AccountErasure, int, error) {
 			return nil, 0, fmt.Errorf("%w: decode line %d: sequence %d appears twice", ErrJournalCorrupt, i+1, r.Seq)
 		}
 		records[r.Seq] = r
+	}
+	unfinished := func(r store.AccountErasure) bool { return strings.HasPrefix(encodeRecord(r), tail) }
+	if tail != "" && !slices.ContainsFunc(pending, unfinished) {
+		return nil, 0, fmt.Errorf("%w: decode line %d: it has no end and no pending record explains it",
+			ErrJournalCorrupt, len(lines)+1)
 	}
 	return records, complete, nil
 }

@@ -33,6 +33,7 @@ type Store struct {
 	fileIDReservationGate            chan struct{}
 	cipher                           *keycrypt.Cipher
 	sqliteHighFrequencyFlushInterval time.Duration
+	sqliteFile                       string
 	highFrequencyState               *highFrequencyState
 	// blobs is the backend in-flight upload part bytes go to; the parts rows
 	// account for them. Every Store owns one.
@@ -545,6 +546,7 @@ func Open(ctx context.Context, dsn string, encKey []byte, opts ...Option) (*Stor
 		opt(s)
 	}
 	if path, ok := strings.CutPrefix(dsn, "sqlite:"); ok {
+		s.sqliteFile = path
 		return openSQLiteStore(ctx, path, encKey, s)
 	}
 	poolCfg, err := pgxpool.ParseConfig(dsn)

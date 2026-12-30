@@ -1131,6 +1131,11 @@ func runAtBlobModePath(log *slog.Logger, blobModePath string) (runErr error) {
 	defer stop()
 	stopShutdownWatchdog := startProcessShutdownWatchdog(ctx, processShutdownTimeout)
 	defer stopShutdownWatchdog()
+	// The erasure tripwire shuts down without a signal, so it has its own.
+	trippedCtx, armTripwireDeadline := context.WithCancel(context.Background())
+	stopTripwireWatchdog := startProcessShutdownWatchdog(trippedCtx, processShutdownTimeout)
+	defer armTripwireDeadline()
+	defer stopTripwireWatchdog()
 	serviceCtx, cancelService := context.WithCancel(context.Background())
 	defer cancelService()
 
@@ -1431,6 +1436,9 @@ func runAtBlobModePath(log *slog.Logger, blobModePath string) (runErr error) {
 		}
 	}()
 
+	// Every HTTP server that admits clients, for the erasure tripwire to close.
+	var httpServers []*http.Server
+
 	// Start the admin HTTP server on a separate listener with login, logout,
 	// CSRF protection, rate limiting, and security headers.
 	if cfg.AdminListenAddr != "" {
@@ -1472,6 +1480,7 @@ func runAtBlobModePath(log *slog.Logger, blobModePath string) (runErr error) {
 		if err != nil {
 			return fmt.Errorf("admin listen: %w", err)
 		}
+		httpServers = append(httpServers, adminSrv)
 		log.Info("admin server listening", "addr", cfg.AdminListenAddr)
 		go func() {
 			if err := adminSrv.Serve(adminLn); err != nil && err != http.ErrServerClosed {
@@ -1502,6 +1511,7 @@ func runAtBlobModePath(log *slog.Logger, blobModePath string) (runErr error) {
 		}
 		botAPILn = botapi.LimitConnectionsPerIP(botAPILn, botapi.DefaultMaxConnectionsPerIP)
 		log.Info("Bot API server listening", "addr", cfg.BotAPIListenAddr)
+		httpServers = append(httpServers, botAPIServer)
 		serveBotAPIServer(botAPIServer, botAPILn, "loopback", log, nil)
 		defer func() {
 			shutdownCtx, cancel := context.WithTimeout(context.Background(), botAPIShutdownTimeout)
@@ -1522,6 +1532,7 @@ func runAtBlobModePath(log *slog.Logger, blobModePath string) (runErr error) {
 		}
 		botAPILn = newPublicBotAPIListener(botAPILn, cfg.BotAPIPublicMaxConnections)
 		log.Info("public Bot API server listening", "addr", cfg.BotAPIPublicListenAddr)
+		httpServers = append(httpServers, botAPIServer)
 		serveBotAPIServer(botAPIServer, botAPILn, "public", log, botAPIErrors)
 		defer func() {
 			shutdownCtx, cancel := context.WithTimeout(context.Background(), botAPIShutdownTimeout)
@@ -1542,6 +1553,7 @@ func runAtBlobModePath(log *slog.Logger, blobModePath string) (runErr error) {
 		}
 		botAPILn = newTailnetBotAPIListener(botAPILn, log)
 		log.Info("tailnet Bot API server listening", "addr", cfg.BotAPITailnetListenAddr)
+		httpServers = append(httpServers, botAPIServer)
 		serveBotAPIServer(botAPIServer, botAPILn, "tailnet", log, botAPIErrors)
 		defer func() {
 			shutdownCtx, cancel := context.WithTimeout(context.Background(), botAPIShutdownTimeout)
@@ -1586,7 +1598,8 @@ func runAtBlobModePath(log *slog.Logger, blobModePath string) (runErr error) {
 		publicWebSocket = newPublicWebSocketListener(cfg, publicLn, publicHandler, publicClientDiscovery)
 	}
 
-	go forwardErasureFailure(serviceCtx, erasures.Failed(), botAPIErrors)
+	halt := haltAdmission(log, armTripwireDeadline, httpServers)
+	go forwardErasureFailure(serviceCtx, erasures.Failed(), halt, botAPIErrors)
 
 	return serveUntilBotAPIError(ctx, botAPIErrors, func(ctx context.Context) error {
 		return serveMTProto(ctx, server, ln, websocketLn, publicWebSocket)
@@ -1594,12 +1607,27 @@ func runAtBlobModePath(log *slog.Logger, blobModePath string) (runErr error) {
 }
 
 // forwardErasureFailure makes the erasure tripwire end serving like a failed
-// listener does: every listener closes and the process exits non-zero.
-func forwardErasureFailure(ctx context.Context, failed <-chan error, failures chan<- error) {
+// listener does, after halt: the process exits non-zero.
+func forwardErasureFailure(ctx context.Context, failed <-chan error, halt func(), failures chan<- error) {
 	select {
 	case err := <-failed:
+		halt()
 		failures <- err
 	case <-ctx.Done():
+	}
+}
+
+// haltAdmission returns a function that starts the shutdown deadline and closes
+// the HTTP servers, listeners and connections alike, without waiting for any
+// drain. The MTProto listeners close when serving is cancelled.
+func haltAdmission(log *slog.Logger, armDeadline func(), servers []*http.Server) func() {
+	return func() {
+		armDeadline()
+		for _, server := range servers {
+			if err := server.Close(); err != nil {
+				log.Error("close HTTP server after the erasure tripwire", "err", err)
+			}
+		}
 	}
 }
 

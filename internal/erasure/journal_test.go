@@ -202,8 +202,21 @@ func TestJournalDiscardsAnUnfinishedAppend(t *testing.T) {
 	// A crash part way through an append: never acknowledged, so not a record.
 	writeFile(t, path, readFile(t, path)+"2 account 1")
 
-	if got := loadRecords(t, j); len(got) != 1 {
-		t.Fatalf("records = %+v", got)
+	// Only the record still waiting to be written explains the tail.
+	records, _, err := j.Load(record(2, 11))
+	if err != nil || len(records) != 1 {
+		t.Fatalf("records = %+v, %v", records, err)
+	}
+	for name, pending := range map[string][]store.AccountErasure{
+		"nothing pending":        nil,
+		"another record pending": {record(3, 12)},
+	} {
+		if _, _, err := j.Load(pending...); !errors.Is(err, erasure.ErrJournalCorrupt) {
+			t.Errorf("%s: load = %v, want ErrJournalCorrupt", name, err)
+		}
+	}
+	if err := j.Append(record(3, 12)); !errors.Is(err, erasure.ErrJournalCorrupt) {
+		t.Fatalf("append past an unexplained tail = %v", err)
 	}
 	appendRecords(t, j, record(2, 11))
 	if got := loadRecords(t, j); len(got) != 2 || got[2] != record(2, 11) {
