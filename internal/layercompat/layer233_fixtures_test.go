@@ -82,6 +82,16 @@ func layer233Fixtures() []layer233Fixture {
 			Chats: fixtureChats(),
 			Users: fixtureUsers(),
 		}},
+		// With no about text, the settings sit earlier in the body.
+		{name: "usersUserFullNoAbout", object: &tg.UsersUserFull{
+			FullUser: tg.UserFull{
+				ID:             7,
+				Settings:       fixturePeerSettings(),
+				NotifySettings: tg.PeerNotifySettings{},
+			},
+			Chats: fixtureChats(),
+			Users: fixtureUsers(),
+		}},
 	}
 }
 
