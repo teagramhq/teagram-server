@@ -2,8 +2,10 @@ package store_test
 
 import (
 	"context"
+	"strings"
 	"testing"
 
+	"github.com/teagramhq/teagram-server/internal/pgtest"
 	"github.com/teagramhq/teagram-server/internal/store"
 )
 
@@ -46,5 +48,54 @@ func TestCreatedUserStickerSetsPagesTheCreatorsSetsByCover(t *testing.T) {
 	}
 	if count != 2 || len(sets) != 1 || sets[0].ID != first.ID || len(sets[0].Items) != 1 {
 		t.Fatalf("next page = count %d sets %+v, want 2 and set %d with its cover", count, sets, first.ID)
+	}
+}
+
+// A set created while a page is being read must not push the oldest set off a
+// page whose count does not include the new one.
+func TestCreatedUserStickerSetsCountAndPageShareASnapshot(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	dsn := pgtest.DSN(t)
+	if strings.HasPrefix(dsn, "sqlite:") {
+		t.Skip("the race is set up through the PostgreSQL query tracer")
+	}
+	tracer := &beforeQueryTracer{query: "UserCreatedStickerSetsByCreator"}
+	s, err := store.Open(ctx, dsn, pgtest.EncKey(), store.WithBlobStore(testBlobs(t)), store.WithQueryTracer(tracer))
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := s.Close(); err != nil {
+			t.Errorf("close: %v", err)
+		}
+	})
+	owner := mustUser(t, s, "+15559310033")
+	data := []byte("hello world")
+	file := stickerSetFileWithBytes(t, s, owner, data)
+	first, err := createOneFileStickerSet(ctx, s, owner, file, "Created", "snapshot_first", data)
+	if err != nil {
+		t.Fatalf("create first set: %v", err)
+	}
+	laterFile := stickerSetFileWithBytes(t, s, owner, data)
+	created := false
+	createLater := func() {
+		if _, err := createOneFileStickerSet(ctx, s, owner, laterFile, "Created", "snapshot_later", data); err != nil {
+			t.Errorf("create set during the listing: %v", err)
+			return
+		}
+		created = true
+	}
+	tracer.hook.Store(&createLater)
+
+	sets, count, err := s.CreatedUserStickerSets(ctx, owner.ID, 0, 1)
+	if err != nil {
+		t.Fatalf("list created sets: %v", err)
+	}
+	if !created {
+		t.Fatal("no set was created between the count and the page")
+	}
+	if count != 1 || len(sets) != 1 || sets[0].ID != first.ID {
+		t.Fatalf("page = count %d sets %+v, want 1 and set %d", count, sets, first.ID)
 	}
 }

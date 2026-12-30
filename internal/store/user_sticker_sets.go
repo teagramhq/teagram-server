@@ -1375,13 +1375,20 @@ func (s *Store) UserStickerSetSummariesByInstalledIDs(ctx context.Context, ids [
 // CreatedUserStickerSets returns a newest-first page of the live sticker and
 // emoji sets creatorID created, each holding only its cover item, and the number
 // of such sets across all pages. An offsetID of 0 starts at the newest set; any
-// other value returns the creator's sets with a lower id.
+// other value returns the creator's sets with a lower id. The count, page and
+// covers come from one snapshot.
 func (s *Store) CreatedUserStickerSets(ctx context.Context, creatorID, offsetID int64, limit int32) ([]UserStickerSet, int, error) {
-	count, err := s.q.UserCreatedLiveStickerSetCount(ctx, creatorID)
+	tx, err := s.beginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
+	if err != nil {
+		return nil, 0, fmt.Errorf("begin created sticker sets: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }() //nolint:errcheck // no-op after commit
+	q := s.queriesForTx(tx)
+	count, err := q.UserCreatedLiveStickerSetCount(ctx, creatorID)
 	if err != nil {
 		return nil, 0, fmt.Errorf("count created sticker sets: %w", err)
 	}
-	rows, err := s.q.UserCreatedStickerSetsByCreator(ctx, db.UserCreatedStickerSetsByCreatorParams{
+	rows, err := q.UserCreatedStickerSetsByCreator(ctx, db.UserCreatedStickerSetsByCreatorParams{
 		CreatorID: creatorID, OffsetID: offsetID, LimitCount: limit,
 	})
 	if err != nil {
@@ -1396,9 +1403,12 @@ func (s *Store) CreatedUserStickerSets(ctx context.Context, creatorID, offsetID 
 	if len(ids) == 0 {
 		return sets, int(count), nil
 	}
-	covers, err := s.q.UserCreatedStickerSetCovers(ctx, ids)
+	covers, err := q.UserCreatedStickerSetCovers(ctx, ids)
 	if err != nil {
 		return nil, 0, fmt.Errorf("load created sticker set covers: %w", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return nil, 0, fmt.Errorf("commit created sticker sets: %w", err)
 	}
 	bySetID := make(map[int64]UserStickerSetItem, len(covers))
 	for _, row := range covers {
