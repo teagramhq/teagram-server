@@ -852,6 +852,18 @@ func (h *handlers) handleReportReadMetrics(r *mtproto.Request) (bin.Encoder, err
 	return &tg.BoolTrue{}, nil
 }
 
+// clampHistoryLimit maps a requested page size onto the range a history page
+// serves: defaultHistoryLimit when unset, at most maxHistoryLimit.
+func clampHistoryLimit(limit int) int32 {
+	if limit <= 0 {
+		return defaultHistoryLimit
+	}
+	if limit > maxHistoryLimit {
+		return maxHistoryLimit
+	}
+	return int32(limit)
+}
+
 // handleGetHistory serves messages.getHistory, selecting ordinal pages from
 // newest-first history with offset_id or offset_date and add_offset.
 func (h *handlers) handleGetHistory(r *mtproto.Request) (bin.Encoder, error) {
@@ -867,13 +879,7 @@ func (h *handlers) handleGetHistory(r *mtproto.Request) (bin.Encoder, error) {
 		return nil, err
 	}
 
-	limit := req.Limit
-	if limit <= 0 {
-		limit = defaultHistoryLimit
-	}
-	if limit > maxHistoryLimit {
-		limit = maxHistoryLimit
-	}
+	limit := int(clampHistoryLimit(req.Limit))
 
 	// A channel keeps one row per post rather than one per member, so it has its
 	// own read path and its own reply type; store.History reads the caller's own

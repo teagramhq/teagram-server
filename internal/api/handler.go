@@ -662,6 +662,7 @@ func newWithPhotoThumbsAndDialogFilterSyncAndUploadPartTTLAndTurnstile(s *store.
 	register(d, tg.MessagesSearchStickersRequestTypeID, h.handleSearchStickers)
 	register(d, tg.MessagesSearchEmojiStickerSetsRequestTypeID, h.handleSearchEmojiStickerSets)
 	register(d, tg.MessagesGetAllStickersRequestTypeID, h.handleGetAllStickers)
+	register(d, tg.MessagesGetMyStickersRequestTypeID, h.handleGetMyStickers)
 	register(d, tg.MessagesGetRecentStickersRequestTypeID, h.handleGetRecentStickers)
 	register(d, tg.MessagesGetFavedStickersRequestTypeID, h.handleGetFavedStickers)
 	register(d, tg.MessagesGetFeaturedStickersRequestTypeID, h.handleGetFeaturedStickers)
