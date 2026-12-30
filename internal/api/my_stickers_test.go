@@ -52,6 +52,10 @@ func TestGetMyStickersListsOnlyTheCallersLiveSets(t *testing.T) {
 		t.Fatalf("install own set = %q", got)
 	}
 
+	// Mask sets are neither sticker nor emoji sets, so they are not listed or counted.
+	createStickerSet(t, h, owner.ID, createStickerRequest("mine_mask",
+		storedStickerDocument(t, s, blobs, owner.ID, validStickerTGS(t)), true, false))
+
 	assertPage := func(label string, userID, offsetID int64, limit, wantCount int, wantIDs ...int64) *tg.MessagesMyStickers {
 		t.Helper()
 		page := getMyStickers(t, h, userID, offsetID, limit)

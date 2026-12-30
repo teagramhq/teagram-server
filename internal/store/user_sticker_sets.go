@@ -1372,10 +1372,10 @@ func (s *Store) UserStickerSetSummariesByInstalledIDs(ctx context.Context, ids [
 	return result, nil
 }
 
-// CreatedUserStickerSets returns a newest-first page of the live sets creatorID
-// created, each holding only its cover item, and the number of such sets across
-// all pages. An offsetID of 0 starts at the newest set; any other value returns
-// the creator's sets with a lower id.
+// CreatedUserStickerSets returns a newest-first page of the live sticker and
+// emoji sets creatorID created, each holding only its cover item, and the number
+// of such sets across all pages. An offsetID of 0 starts at the newest set; any
+// other value returns the creator's sets with a lower id.
 func (s *Store) CreatedUserStickerSets(ctx context.Context, creatorID, offsetID int64, limit int32) ([]UserStickerSet, int, error) {
 	count, err := s.q.UserCreatedLiveStickerSetCount(ctx, creatorID)
 	if err != nil {

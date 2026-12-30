@@ -594,7 +594,7 @@ SELECT EXISTS (
     SELECT 1 FROM user_sticker_sets WHERE user_id = $1 AND set_id = $2
 );
 
--- The live sets one account created, newest first. offset_id is a keyset bound
+-- The live sticker and emoji sets one account created, newest first. offset_id is a keyset bound
 -- inside that owner scope, so it never selects whose sets are read.
 -- name: UserCreatedStickerSetsByCreator :many
 SELECT id, access_hash, creator_id, title, short_name, software, kind,
@@ -602,17 +602,17 @@ SELECT id, access_hash, creator_id, title, short_name, software, kind,
        thumb_format, thumb_size, thumb_width, thumb_height, thumb_duration_ns,
        thumb_version, thumb_document_id
 FROM user_created_sticker_sets
-WHERE creator_id = sqlc.arg(creator_id) AND is_live = true
+WHERE creator_id = sqlc.arg(creator_id) AND is_live = true AND kind <> 'mask'
   AND (sqlc.arg(offset_id)::bigint = 0 OR id < sqlc.arg(offset_id)::bigint)
 ORDER BY id DESC
 LIMIT sqlc.arg(limit_count);
 
 -- Unlike UserCreatedStickerSetCount, which charges the creation limit, this
--- leaves out deleted and taken-down sets.
+-- leaves out deleted, taken-down and mask sets.
 -- name: UserCreatedLiveStickerSetCount :one
 SELECT count(*)::bigint
 FROM user_created_sticker_sets
-WHERE creator_id = $1 AND is_live = true;
+WHERE creator_id = $1 AND is_live = true AND kind <> 'mask';
 
 -- The cover is the first active item of each set, so a list page never loads
 -- whole sets.

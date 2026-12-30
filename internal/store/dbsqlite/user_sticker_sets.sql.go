@@ -1141,14 +1141,14 @@ func (q *Queries) UpdateUserStickerSetItemContentSHA256(ctx context.Context, arg
 const userCreatedLiveStickerSetCount = `-- name: UserCreatedLiveStickerSetCount :one
 SELECT CAST(count(*) AS INTEGER)
 FROM user_created_sticker_sets
-WHERE creator_id = ?1 AND is_live = true;
+WHERE creator_id = ?1 AND is_live = true AND kind <> 'mask';
 
 
 
 `
 
 // Unlike UserCreatedStickerSetCount, which charges the creation limit, this
-// leaves out deleted and taken-down sets.
+// leaves out deleted, taken-down and mask sets.
 func (q *Queries) UserCreatedLiveStickerSetCount(ctx context.Context, creatorID int64) (int64, error) {
 	row := q.db.QueryRowContext(ctx, userCreatedLiveStickerSetCount, creatorID)
 	var column_1 int64
@@ -1917,7 +1917,7 @@ SELECT id, access_hash, creator_id, title, short_name, software, kind,
        thumb_format, thumb_size, thumb_width, thumb_height, thumb_duration_ns,
        thumb_version, thumb_document_id
 FROM user_created_sticker_sets
-WHERE creator_id = ?1 AND is_live = true
+WHERE creator_id = ?1 AND is_live = true AND kind <> 'mask'
   AND (CAST(?2 AS INTEGER) = 0 OR id < CAST(?2 AS INTEGER))
 ORDER BY id DESC
 LIMIT ?3;
@@ -1932,7 +1932,7 @@ type UserCreatedStickerSetsByCreatorParams struct {
 	LimitCount int32
 }
 
-// The live sets one account created, newest first. offset_id is a keyset bound
+// The live sticker and emoji sets one account created, newest first. offset_id is a keyset bound
 // inside that owner scope, so it never selects whose sets are read.
 func (q *Queries) UserCreatedStickerSetsByCreator(ctx context.Context, arg UserCreatedStickerSetsByCreatorParams) ([]UserCreatedStickerSet, error) {
 	rows, err := q.db.QueryContext(ctx, userCreatedStickerSetsByCreator, arg.CreatorID, arg.OffsetID, arg.LimitCount)

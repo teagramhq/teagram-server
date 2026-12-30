@@ -383,8 +383,8 @@ func (h *handlers) handleCreateStickerSet(_ *mtproto.Conn, r *mtproto.Request) (
 	return userStickerSetResponse(set, r.UserID, h.dcID, nil), nil, nil
 }
 
-// handleGetMyStickers lists the sets the caller created. The owner scope is the
-// session's user alone; offset_id only pages within it.
+// handleGetMyStickers lists the sticker and emoji sets the caller created. The
+// owner scope is the session's user alone; offset_id only pages within it.
 func (h *handlers) handleGetMyStickers(r *mtproto.Request) (bin.Encoder, error) {
 	var req tg.MessagesGetMyStickersRequest
 	if err := req.Decode(r.BodyBuffer()); err != nil {
@@ -393,14 +393,7 @@ func (h *handlers) handleGetMyStickers(r *mtproto.Request) (bin.Encoder, error) 
 	if r.UserID == 0 {
 		return nil, errAuthKeyUnreg
 	}
-	limit := req.Limit
-	if limit <= 0 {
-		limit = defaultHistoryLimit
-	}
-	if limit > maxHistoryLimit {
-		limit = maxHistoryLimit
-	}
-	sets, count, err := h.store.CreatedUserStickerSets(r.Ctx, r.UserID, req.OffsetID, int32(limit))
+	sets, count, err := h.store.CreatedUserStickerSets(r.Ctx, r.UserID, req.OffsetID, clampHistoryLimit(req.Limit))
 	if err != nil {
 		h.log.Error("list created sticker sets", "user_id", r.UserID, "err", err)
 		return nil, errInternal
@@ -416,6 +409,7 @@ func (h *handlers) handleGetMyStickers(r *mtproto.Request) (bin.Encoder, error) 
 	for _, set := range sets {
 		// A set removed between the page and cover reads has no cover left.
 		if len(set.Items) == 0 {
+			h.log.Warn("created sticker set has no cover", "user_id", r.UserID, "set_id", set.ID)
 			continue
 		}
 		covered = append(covered, &tg.StickerSetCovered{
