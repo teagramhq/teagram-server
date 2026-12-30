@@ -24,7 +24,6 @@ CHECKS=(
   'Check deploy script syntax'
   'Verify retired cutover refuses production actions'
   'Check invite signup URL operation fixtures'
-  'Check teagram log access command'
   'Check teagram ops command'
   'Check QA password timestamp operation'
   'Check Bot API QA bot and relay fixtures'
@@ -49,11 +48,11 @@ CHECKS=(
 )
 
 # Assign all checks once across a fixed pool, balanced using measured CI task times.
-readonly -a WORKER_1_TASKS=(26)
-readonly -a WORKER_2_TASKS=(1 2 5 10 12 14 15 22 27 28 31 35)
-readonly -a WORKER_3_TASKS=(3 4 6 7 16 20 21 30 32 34 36)
-readonly -a WORKER_4_TASKS=(0 8 9 11 17 18 23 24 25 29 33)
-readonly -a WORKER_5_TASKS=(13 19 37)
+readonly -a WORKER_1_TASKS=(25)
+readonly -a WORKER_2_TASKS=(1 2 5 10 12 14 15 21 26 27 30 34)
+readonly -a WORKER_3_TASKS=(3 4 6 7 19 20 29 31 33 35)
+readonly -a WORKER_4_TASKS=(0 8 9 11 16 17 22 23 24 28 32)
+readonly -a WORKER_5_TASKS=(13 18 36)
 
 run_with_loopback_port_lock() (
   # These fixtures select a free port, release it, then bind it; keep their assignments distinct.
@@ -171,12 +170,10 @@ run_check() {
       bash -n deploy/k8s/cutover-alpha.sh deploy/k8s/test-cutover-alpha.sh
       bash -n deploy/k8s/update-public-link-prefix.sh
       shellcheck deploy/k8s/update-public-link-prefix.sh
-      bash -n deploy/teagram/teagram-logs.sh
       sh -n deploy/teagram/teagram-ops.sh
       bash -n deploy/teagram/ops/invite-web-signup-url.sh
       bash -n deploy/teagram/test-invite-web-signup-url.sh
       bash -n deploy/teagram/ops/rollout-evidence.sh
-      bash -n deploy/teagram/test-teagram-logs.sh
       bash -n deploy/teagram/ops/target-failure-report.sh
       bash -n deploy/teagram/test-teagram-ops.sh
       bash -n deploy/teagram/test-target-failure-report.sh
@@ -260,12 +257,10 @@ run_check() {
         deploy/k8s/install-tailnet-proxy-access.sh \
         deploy/k8s/cutover-alpha.sh \
         deploy/k8s/test-cutover-alpha.sh \
-        deploy/teagram/teagram-logs.sh \
         deploy/teagram/teagram-ops.sh \
         deploy/teagram/ops/invite-web-signup-url.sh \
         deploy/teagram/test-invite-web-signup-url.sh \
         deploy/teagram/ops/rollout-evidence.sh \
-        deploy/teagram/test-teagram-logs.sh \
         deploy/teagram/ops/target-failure-report.sh \
         deploy/teagram/test-teagram-ops.sh \
         deploy/teagram/test-target-failure-report.sh \
@@ -363,9 +358,6 @@ run_check() {
       ;;
     'Check invite signup URL operation fixtures')
       sudo -n env "PATH=$PATH" bash deploy/teagram/test-invite-web-signup-url.sh
-      ;;
-    'Check teagram log access command')
-      deploy/teagram/test-teagram-logs.sh
       ;;
     'Check teagram ops command')
       deploy/teagram/test-teagram-ops.sh

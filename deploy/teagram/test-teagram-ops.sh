@@ -216,10 +216,6 @@ for arg do
 done
 exec /bin/rm "$@"
 RM
-cat > "$tmp/bin/teagram-logs" <<'LOGS'
-#!/bin/sh
-printf 'log_reader=%s\n' "${SSH_ORIGINAL_COMMAND:-}"
-LOGS
 chmod 755 "$tmp/bin/"*
 
 cat > "$MOCK_INVITE_SCRIPT" <<'INVITE'
@@ -250,7 +246,6 @@ sed \
   -e "s|/opt/teagram|$tmp/repo|g" \
   -e "s|0:700|$MOCK_OWNER_UID:700|g" \
   -e "s|0:600|$MOCK_OWNER_UID:600|g" \
-  -e "s|/usr/local/sbin/teagram-logs|$tmp/bin/teagram-logs|g" \
   "$script" > "$tmp/teagram-ops.sh"
 chmod 755 "$tmp/teagram-ops.sh"
 export PATH="$tmp/bin:$PATH"
@@ -281,9 +276,14 @@ expect_retired_without_git_lookup() {
 live=$(run_command live)
 [[ "$live" == *"live_sha=$TARGET_SHA"* && "$live" == *'dirty_paths=1'* && "$live" == *'container_id='* ]]
 [[ "$(run_command ps)" == *'teagram-local-teagramd-1 image:fixture Up 1 minute'* ]]
-[[ "$(run_command 'logs 2026-10-26T00:00:00Z')" == 'log_reader=2026-10-26T00:00:00Z' ]]
-expect_status 64 'logs'
-expect_status 64 'logs now extra'
+logs_status=0
+logs_stdout=$(run_command 'logs 2026-12-13T08:00:00Z' 2>"$tmp/logs.err") || logs_status=$?
+[[ "$logs_status" == 64 && -z "$logs_stdout" ]]
+grep -Fq 'teagram-ops verbs' "$tmp/logs.err"
+if grep -Fq 'logs <since>' "$tmp/logs.err"; then
+  printf 'FAIL usage still lists the removed logs verb\n' >&2
+  exit 1
+fi
 
 env_output=$(run_command env-names)
 [[ "$env_output" == $'FIXTURE_EMPTY\nTG_RSA_KEY_FINGERPRINT' ]]

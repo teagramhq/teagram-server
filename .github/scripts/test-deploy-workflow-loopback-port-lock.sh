@@ -113,7 +113,7 @@ DEPLOY_CHECK_POOL_DIR="$pool_dir" \
   LOCK_TEST_ENTERED="$test_dir/worker-5-entered" \
   LOCK_TEST_RELEASE="$test_dir/release" \
   FLOCK_BIN="$FLOCK_BIN" \
-  /usr/bin/bash "$runner" --worker 5 --task-index 19 &
+  /usr/bin/bash "$runner" --worker 5 --task-index 18 &
 worker_five_pid=$!
 
 wait "$worker_three_pid"
