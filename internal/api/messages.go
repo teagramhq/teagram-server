@@ -832,14 +832,14 @@ func (h *handlers) handleGetMessageReadParticipants(r *mtproto.Request) (bin.Enc
 // handleReportReadMetrics acknowledges client-side channel read metrics only
 // for a caller who is still a member of the target channel.
 func (h *handlers) handleReportReadMetrics(r *mtproto.Request) (bin.Encoder, error) {
-	var req tg.MessagesReportReadMetricsRequest
-	if err := req.Decode(r.BodyBuffer()); err != nil {
+	input, err := decodeReadMetricsPeer(r.BodyBuffer())
+	if err != nil {
 		return nil, errMethodNotImpl
 	}
 	if r.UserID == 0 {
 		return nil, errAuthKeyUnreg
 	}
-	peerType, channelID, err := h.inputPeer(req.Peer, r.UserID)
+	peerType, channelID, err := h.inputPeer(input, r.UserID)
 	if err != nil {
 		return nil, err
 	}

@@ -2,6 +2,7 @@ package api
 
 import (
 	"encoding/binary"
+	"fmt"
 	"io"
 
 	"github.com/gotd/td/bin"
@@ -11,6 +12,10 @@ import (
 const (
 	oldInputReplyToMessageTypeID = 0x3bd4b7c2
 	newInputReplyToMessageTypeID = 0x75c1ad70
+
+	// Layer 235 changed these two request forms. Clients below it send these.
+	joinChannelLayer234TypeID            = 0x7f6a1e22
+	inputMessageReadMetricLayer234TypeID = 0x402b4495
 )
 
 // normalizeLegacyInputReplyTo accepts the previous inputReplyToMessage
@@ -97,5 +102,71 @@ func skipIntegerVector(b *bin.Buffer, elementSize int) error {
 		return io.ErrUnexpectedEOF
 	}
 	b.Skip(count * elementSize)
+	return nil
+}
+
+// decodeJoinChannel reads channels.joinChannel in either form and returns the
+// channel. for_news is dropped here: there is no News feed, so it changes
+// nothing about the join.
+func decodeJoinChannel(b *bin.Buffer) (tg.InputChannelClass, error) {
+	id, err := b.PeekID()
+	if err != nil {
+		return nil, fmt.Errorf("decode channels.joinChannel: %w", err)
+	}
+	if id != joinChannelLayer234TypeID {
+		var req tg.ChannelsJoinChannelRequest
+		if err := req.Decode(b); err != nil {
+			return nil, fmt.Errorf("decode channels.joinChannel: %w", err)
+		}
+		return req.Channel, nil
+	}
+	if err := b.ConsumeID(joinChannelLayer234TypeID); err != nil {
+		return nil, fmt.Errorf("decode layer 234 channels.joinChannel: %w", err)
+	}
+	channel, err := tg.DecodeInputChannel(b)
+	if err != nil {
+		return nil, fmt.Errorf("decode layer 234 channels.joinChannel: %w", err)
+	}
+	return channel, nil
+}
+
+// decodeReadMetricsPeer reads messages.reportReadMetrics and returns its peer.
+// Each metric, in either form, is read and dropped, so nothing is sized by the
+// count on the wire.
+func decodeReadMetricsPeer(b *bin.Buffer) (tg.InputPeerClass, error) {
+	if err := b.ConsumeID(tg.MessagesReportReadMetricsRequestTypeID); err != nil {
+		return nil, fmt.Errorf("decode messages.reportReadMetrics: %w", err)
+	}
+	peer, err := tg.DecodeInputPeer(b)
+	if err != nil {
+		return nil, fmt.Errorf("decode messages.reportReadMetrics peer: %w", err)
+	}
+	count, err := b.VectorHeader()
+	if err != nil {
+		return nil, fmt.Errorf("decode messages.reportReadMetrics metrics: %w", err)
+	}
+	for range count {
+		if err := skipReadMetric(b); err != nil {
+			return nil, fmt.Errorf("decode messages.reportReadMetrics metric: %w", err)
+		}
+	}
+	return peer, nil
+}
+
+func skipReadMetric(b *bin.Buffer) error {
+	id, err := b.PeekID()
+	if err != nil {
+		return err
+	}
+	if id != inputMessageReadMetricLayer234TypeID {
+		var metric tg.InputMessageReadMetric
+		return metric.Decode(b)
+	}
+	// The id, msg_id, a long view_id and four ints.
+	const size = 4 + 4 + 8 + 4*4
+	if b.Len() < size {
+		return io.ErrUnexpectedEOF
+	}
+	b.Skip(size)
 	return nil
 }

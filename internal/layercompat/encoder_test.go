@@ -2,6 +2,7 @@ package layercompat_test
 
 import (
 	"bytes"
+	"cmp"
 	"encoding/binary"
 	"testing"
 
@@ -40,11 +41,13 @@ func TestForLayerKeepsConstructorFormsPerConnection(t *testing.T) {
 		enc  bin.Encoder
 		old  uint32
 		new  uint32
-		off  int
+		// latest is the id from layer 235 where it differs from new.
+		latest uint32
+		off    int
 	}{
 		{name: "channel", enc: channel, old: 0xd49f34c6, new: 0x7ad15240, off: 0},
 		{name: "channelFull", enc: channelFull, old: 0xa04e8d3a, new: 0xc4c4dd40, off: 0},
-		{name: "userFull", enc: userFull, old: 0x06cbe645, new: 0xb90c2afd, off: 4},
+		{name: "userFull", enc: userFull, old: 0x06cbe645, new: 0xb90c2afd, latest: 0x12c774ad, off: 4},
 		{name: "messageReplyHeader", enc: replyHeader, old: 0x1b97dd66, new: 0xddb5ab75, off: 0},
 	}
 
@@ -69,8 +72,9 @@ func TestForLayerKeepsConstructorFormsPerConnection(t *testing.T) {
 				known bool
 			}{{known: false}, {value: 10000, known: true}} {
 				newer := encodeForTest(t, tt.enc, layer.value, layer.known)
-				if got := idAt(newer, tt.off); got != tt.new {
-					t.Fatalf("unknown/future constructor = %#08x, want %#08x", got, tt.new)
+				want := cmp.Or(tt.latest, tt.new)
+				if got := idAt(newer, tt.off); got != want {
+					t.Fatalf("unknown/future constructor = %#08x, want %#08x", got, want)
 				}
 			}
 		})

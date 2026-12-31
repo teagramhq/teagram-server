@@ -429,7 +429,7 @@ func assertLayerCompatReplyHeader(t *testing.T, path string, updates []tg.Update
 	t.Fatalf("%s has no new-message update", path)
 }
 
-func TestCustomConstructorsDoNotCollideWithLayer234(t *testing.T) {
+func TestCustomConstructorsDoNotCollideWithLayer237(t *testing.T) {
 	types := tg.TypesMap()
 	for _, constructor := range []struct {
 		name string

@@ -1,0 +1,15 @@
+{
+  "layer": 237,
+  "client": "Telegram Desktop 7.5.3",
+  "source": "source-derived/auth.signIn.1.txt",
+  "method": "auth.signIn",
+  "request": {
+    "type": "auth.signIn",
+    "flags": 1,
+    "fields": {
+      "phone_number": "REDACTED",
+      "phone_code_hash": "REDACTED",
+      "phone_code": "REDACTED"
+    }
+  }
+}

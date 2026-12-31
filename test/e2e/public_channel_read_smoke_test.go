@@ -180,7 +180,7 @@ func testSmokePublicChannelRead(t *testing.T) {
 		if !ok || len(dialogs.Dialogs) != 0 {
 			return fmt.Errorf("reading left a dialog: %#v", result)
 		}
-		_, err = client.ChannelsJoinChannel(ctx, input)
+		_, err = client.ChannelsJoinChannel(ctx, &tg.ChannelsJoinChannelRequest{Channel: input})
 		return err
 	}); err != nil {
 		t.Fatalf("subscribe: %v", err)

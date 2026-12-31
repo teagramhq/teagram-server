@@ -41,6 +41,8 @@ func validClientFixtureMetadata(fixture clientRequestFixture) bool {
 		return fixture.Client == "gotd v0.166.1"
 	case 234:
 		return fixture.Client == "Telegram Desktop 7.4.6"
+	case 237:
+		return fixture.Client == "Telegram Desktop 7.5.3"
 	default:
 		return false
 	}
@@ -62,6 +64,7 @@ func TestValidClientFixtureMetadata(t *testing.T) {
 		{name: "gotd layer 233", layer: 233, client: "gotd v0.166.1", want: true},
 		{name: "unsupported client", layer: 228, client: "unknown", want: false},
 		{name: "desktop layer 234", layer: 234, client: "Telegram Desktop 7.4.6", want: true},
+		{name: "desktop layer 237", layer: 237, client: "Telegram Desktop 7.5.3", want: true},
 		{name: "unsupported layer", layer: 235, client: "gotd v0.166.1", want: false},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -757,6 +760,63 @@ func replayLayer234Difference(t *testing.T, creator, checker *smokeClient) {
 	}
 }
 
+// replayLayer237JoinAndReadMetrics replays Telegram Desktop adding a broadcast
+// channel to News and then reporting a read of one of its posts.
+func replayLayer237JoinAndReadMetrics(t *testing.T, f *smokeFixture, creator, reader *smokeClient) {
+	t.Helper()
+	channelID := createBroadcastChannel(t, f.ctx, creator.cmds, "Fixture joined channel")
+	if err := creator.call(f.ctx, func(ctx context.Context, api *tg.Client) error {
+		_, err := api.ChannelsUpdateUsername(ctx, &tg.ChannelsUpdateUsernameRequest{
+			Channel: inputChannel(creator.id, channelID), Username: "fixturejoined",
+		})
+		return err
+	}); err != nil {
+		t.Fatalf("publish joined fixture channel: %v", err)
+	}
+	if err := fixtureClientCall(t, reader, "layer-237/channels.joinChannel.1", func(ctx context.Context, api *tg.Client) error {
+		result, err := api.ChannelsJoinChannel(ctx, &tg.ChannelsJoinChannelRequest{
+			ForNews: true, Channel: inputChannel(reader.id, channelID),
+		})
+		if err != nil {
+			return err
+		}
+		joined, ok := result.(*tg.MessagesChatInviteJoinResultOk)
+		if !ok {
+			return fmt.Errorf("channels.joinChannel = %T, want *tg.MessagesChatInviteJoinResultOk", result)
+		}
+		updates, ok := joined.Updates.(*tg.Updates)
+		if !ok || len(updates.Chats) != 1 {
+			return fmt.Errorf("join updates = %v, want the channel", joined.Updates)
+		}
+		if channel, ok := updates.Chats[0].(*tg.Channel); !ok || channel.ID != channelID || channel.Left {
+			return fmt.Errorf("joined chat = %v, want member of %d", updates.Chats[0], channelID)
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("replay layer-237 join fixture: %v", err)
+	}
+	if err := fixtureClientCall(t, reader, "layer-237/messages_reportReadMetrics.1", func(ctx context.Context, api *tg.Client) error {
+		metric := tg.InputMessageReadMetric{
+			MsgID: 1, ViewID: 2, TimeInViewMs: 1200, ActiveTimeInViewMs: 900,
+			HeightToViewportRatioPermille: 900, SeenRangeRatioPermille: 1000,
+		}
+		metric.SetSurface("channel")
+		metric.SetEventTime(int(time.Now().Unix()))
+		ok, err := api.MessagesReportReadMetrics(ctx, &tg.MessagesReportReadMetricsRequest{
+			Peer: peerChannel(reader.id, channelID), Metrics: []tg.InputMessageReadMetric{metric},
+		})
+		if err != nil {
+			return err
+		}
+		if !ok {
+			return errors.New("messages.reportReadMetrics = false, want true")
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("replay layer-237 read metrics fixture: %v", err)
+	}
+}
+
 func testSmokeClientRequestFixtures(t *testing.T) {
 	t.Helper()
 	// This replay covers many RPCs; allow room for the parallel CI smoke load.
@@ -782,6 +842,9 @@ func testSmokeClientRequestFixtures(t *testing.T) {
 		}
 		if err := creator.requests.matchFixtureSince(0, filepath.Join("layer-234", fixtureName)); err != nil {
 			t.Fatalf("replay layer-234 login fixture %s: %v", fixtureName, err)
+		}
+		if err := creator.requests.matchFixtureSince(0, filepath.Join("layer-237", fixtureName)); err != nil {
+			t.Fatalf("replay layer-237 login fixture %s: %v", fixtureName, err)
 		}
 	}
 	replayBindTempAuthKeyShape(t, creator.requests)
@@ -1401,6 +1464,9 @@ func testSmokeClientRequestFixtures(t *testing.T) {
 			}
 			if err := creator.requests.matchFixtureSince(start, "layer-234/messages_getDialogs.1"); err != nil {
 				t.Fatalf("replay layer-234 dialogs fixture: %v", err)
+			}
+			if err := creator.requests.matchFixtureSince(start, "layer-237/messages_getDialogs.1"); err != nil {
+				t.Fatalf("replay layer-237 dialogs fixture: %v", err)
 			}
 		}
 	}
@@ -2374,6 +2440,7 @@ func testSmokeClientRequestFixtures(t *testing.T) {
 		// Last, so its channel cannot shift the dialogs the replays above count.
 		replayPublicChannelDifference(t, f, creator, checker)
 		replayLayer234Difference(t, creator, checker)
+		replayLayer237JoinAndReadMetrics(t, f, creator, checker)
 		return
 	}
 	t.Fatal("poll answer web-page fixture response omitted updateNewMessage")
@@ -2693,6 +2760,22 @@ func TestSmokeClientRequestFixturesAreLayer234Shapes(t *testing.T) {
 		"layer-234/auth.signIn.1",
 		"layer-234/messages_getDialogs.1",
 		"layer-234/updates_getDifference.1",
+	} {
+		t.Run(name, func(t *testing.T) {
+			if _, err := readClientRequestFixture(name); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+func TestSmokeClientRequestFixturesAreLayer237Shapes(t *testing.T) {
+	for _, name := range []string{
+		"layer-237/auth.sendCode.1",
+		"layer-237/auth.signIn.1",
+		"layer-237/messages_getDialogs.1",
+		"layer-237/channels.joinChannel.1",
+		"layer-237/messages_reportReadMetrics.1",
 	} {
 		t.Run(name, func(t *testing.T) {
 			if _, err := readClientRequestFixture(name); err != nil {

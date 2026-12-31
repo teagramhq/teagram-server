@@ -854,9 +854,9 @@ func TestSendMediaUploadedPhotoRejectsInvalidJPEGWithoutChecksum(t *testing.T) {
 	rpcError(t, err, "MEDIA_INVALID")
 }
 
-func TestSendMediaWidgetIsRejectedAtLayer234(t *testing.T) {
-	if tg.Layer != 234 {
-		t.Fatalf("gotd schema layer = %d, want layer 234", tg.Layer)
+func TestSendMediaWidgetIsRejectedAtLayer237(t *testing.T) {
+	if tg.Layer != 237 {
+		t.Fatalf("gotd schema layer = %d, want layer 237", tg.Layer)
 	}
 	ctx := context.Background()
 	s := openStore(t)

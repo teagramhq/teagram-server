@@ -733,6 +733,7 @@ func newWithPhotoThumbsAndDialogFilterSyncAndUploadPartTTLAndTurnstile(s *store.
 	register(d, tg.ChannelsGetChannelsRequestTypeID, h.handleGetChannels)
 	register(d, tg.ChannelsInviteToChannelRequestTypeID, h.handleInviteToChannel)
 	register(d, tg.ChannelsJoinChannelRequestTypeID, h.handleJoinChannel)
+	registerNamed(d, joinChannelLayer234TypeID, "channels.joinChannel", h.handleJoinChannel)
 	register(d, tg.ChannelsLeaveChannelRequestTypeID, h.handleLeaveChannel)
 	register(d, tg.ChannelsEditAdminRequestTypeID, h.handleEditAdmin)
 	register(d, tg.ChannelsEditBannedRequestTypeID, h.handleEditBanned)

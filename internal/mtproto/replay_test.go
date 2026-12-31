@@ -600,3 +600,46 @@ func TestOversizedResultIsNotReplayed(t *testing.T) {
 		t.Fatalf("oversized result answered %d times, want 1", len(results))
 	}
 }
+
+// TestResentUserFullUsesReceivingLayerForm pins that one stored users.userFull
+// is replayed in the userFull form of the layer the connection declares when it
+// resends, across the layer-235 boundary.
+func TestResentUserFullUsesReceivingLayerForm(t *testing.T) {
+	t.Parallel()
+	key := rebindTestKey()
+	const (
+		sessionID = 42
+		firstID   = 1 << 32
+	)
+	h := &countingHandler{reply: func(c *mtproto.Conn, req *mtproto.Request, _ int) error {
+		return c.SendResult(req, &tg.UsersUserFull{FullUser: tg.UserFull{ID: 7}})
+	}}
+	declare := func(msgID int64, layer int) []byte {
+		return clientFrame(t, key, sessionID, msgID, &tg.InvokeWithLayerRequest{Layer: layer, Query: &tg.HelpGetConfigRequest{}})
+	}
+	srv := mtproto.New(exchange.PrivateKey{}, 2, &bindingKeyStore{key: key, users: []int64{7}}, mtproto.UnpackInvoke(h), nil)
+	conn := &recordingFrameConn{frames: [][]byte{
+		declare(firstID, 234),
+		declare(firstID+4, 235),
+		declare(firstID, 235),
+		declare(firstID+8, 234),
+		declare(firstID, 234),
+	}}
+	if err := srv.ServeConn(context.Background(), conn); !errors.Is(err, io.EOF) {
+		t.Fatalf("ServeConn = %v, want io.EOF once the script is exhausted", err)
+	}
+	if got := h.calls[firstID]; got != 1 {
+		t.Fatalf("handler ran %d times for one msg_id, want 1", got)
+	}
+	results := resultsFor(conn.replies(t, key), firstID)
+	want := []uint32{0xb90c2afd, 0x12c774ad, 0xb90c2afd}
+	if len(results) != len(want) {
+		t.Fatalf("got %d results, want %d", len(results), len(want))
+	}
+	for i, result := range results {
+		// users.userFull id, then the userFull it holds.
+		if got := binary.LittleEndian.Uint32(result[4:]); got != want[i] {
+			t.Errorf("result %d userFull = %#08x, want %#08x", i, got, want[i])
+		}
+	}
+}

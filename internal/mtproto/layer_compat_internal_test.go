@@ -66,7 +66,9 @@ func TestPushToUsesDeclaredLayerConstructorForms(t *testing.T) {
 		{name: "layer 228", layer: 228, known: true, wantID: 0x06cbe645},
 		{name: "layer 230", layer: 230, known: true, wantID: 0x06cbe645},
 		{name: "layer 233", layer: 233, known: true, wantID: 0xb90c2afd},
-		{name: "unknown", known: false, wantID: 0xb90c2afd},
+		{name: "layer 234", layer: 234, known: true, wantID: 0xb90c2afd},
+		{name: "layer 235", layer: 235, known: true, wantID: 0x12c774ad},
+		{name: "unknown", known: false, wantID: 0x12c774ad},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			transport := &layerCompatTransport{}

@@ -89,7 +89,7 @@ func TestForLayerCombinesLayer231AndLayer233Forms(t *testing.T) {
 	older := strings.NewReplacer(
 		string(binary.LittleEndian.AppendUint32(nil, tg.ChannelTypeID)), "\xc6\x34\x9f\xd4",
 		string(binary.LittleEndian.AppendUint32(nil, tg.MessageReplyHeaderTypeID)), "\x66\xdd\x97\x1b",
-		string(binary.LittleEndian.AppendUint32(nil, tg.UserFullTypeID)), "\x45\xe6\xcb\x06",
+		"\xfd\x2a\x0c\xb9", "\x45\xe6\xcb\x06",
 		string(binary.LittleEndian.AppendUint32(nil, tg.InputReplyToMessageTypeID)), "\xc2\xb7\xd4\x3b",
 	)
 	for i, fixture := range layer233Fixtures() {
@@ -108,7 +108,7 @@ func TestForLayerCombinesLayer231AndLayer233Forms(t *testing.T) {
 	}
 }
 
-func TestForLayerKeepsCurrentFormsFromLayer234(t *testing.T) {
+func TestForLayerKeepsCurrentFormsFromLayer235(t *testing.T) {
 	constructors := tg.TypesConstructorMap()
 	for i, fixture := range layer233Fixtures() {
 		t.Run(fixture.name, func(t *testing.T) {
@@ -120,7 +120,7 @@ func TestForLayerKeepsCurrentFormsFromLayer234(t *testing.T) {
 			for _, layer := range []struct {
 				value int64
 				known bool
-			}{{value: 234, known: true}, {value: 10000, known: true}, {known: false}} {
+			}{{value: 235, known: true}, {value: 236, known: true}, {value: 237, known: true}, {value: 10000, known: true}, {known: false}} {
 				got := encodeForTest(t, source, layer.value, layer.known)
 				if !bytes.Equal(got, want.Buf) {
 					t.Fatalf("layer %d (known %t) differs from the current encoding", layer.value, layer.known)
@@ -129,7 +129,7 @@ func TestForLayerKeepsCurrentFormsFromLayer234(t *testing.T) {
 			decoded := constructors[idAt(want.Buf, 0)]()
 			body := &bin.Buffer{Buf: bytes.Clone(want.Buf)}
 			if err := decoded.Decode(body); err != nil || body.Len() != 0 {
-				t.Fatalf("layer 234 decode: %v, %d bytes left", err, body.Len())
+				t.Fatalf("current decode: %v, %d bytes left", err, body.Len())
 			}
 		})
 	}
