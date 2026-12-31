@@ -86,6 +86,7 @@ func newConnFor(t *testing.T, reg *mtproto.SessionRegistry, userID int64) (*mtpr
 	t.Helper()
 	ft := &fakeTransport{}
 	c := mtproto.NewTestConn(ft, testKey())
+	declareCurrentLayer(t, c)
 	c.SetOwner(userID)
 	if !reg.Add(userID, c) {
 		t.Fatalf("registry rejected conn for user %d", userID)
