@@ -45,6 +45,7 @@ func newDialogFilterRPCWithSync(t *testing.T, s *store.Store, userID int64, tran
 	t.Helper()
 	key := testKey()
 	conn := mtproto.NewTestConn(transport, key)
+	declareCurrentLayer(t, conn)
 	conn.SetOwner(userID)
 	return &dialogFilterRPC{
 		handler:   api.NewWithDialogFilterSync(s, 2, &tg.Config{}, slog.New(slog.DiscardHandler), false, 1, nil, 1, pgtest.PeerDeriver(), pgtest.PhotoDeriver(), config.RateLimitsConfig{}, config.RegistrationClosed, syncState),

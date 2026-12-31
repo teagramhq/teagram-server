@@ -19,24 +19,26 @@ const (
 type Tier uint8
 
 const (
-	// TierCurrent is the current schema: layer 234 and up, or no declared layer.
+	// TierCurrent is the current schema: declared layer 234 and up.
 	TierCurrent Tier = iota
 	// TierLayer233 covers layers 232 and 233.
 	TierLayer233
-	// TierLayer231 covers layer 231 and below.
+	// TierLayer231 covers layer 231 and below, or no declared layer.
 	TierLayer231
 )
 
-// TierFor maps a declared layer to its constructor set. Unknown and future
-// layers use the current schema.
+// TierFor maps a declared layer to its constructor set. A connection that has
+// declared none gets the layer-231 set, because a client may declare its layer
+// once per session and not again after a reconnect. Declared layers newer than
+// the known ones use the current schema.
 func TierFor(layer int64, known bool) Tier {
 	switch {
-	case !known || layer >= firstLayerWithLayer234Forms:
-		return TierCurrent
-	case layer >= firstLayerWithNewConstructors:
+	case !known || layer < firstLayerWithNewConstructors:
+		return TierLayer231
+	case layer < firstLayerWithLayer234Forms:
 		return TierLayer233
 	default:
-		return TierLayer231
+		return TierCurrent
 	}
 }
 
