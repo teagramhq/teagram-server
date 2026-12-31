@@ -68,7 +68,7 @@ func TestPushToUsesDeclaredLayerConstructorForms(t *testing.T) {
 		{name: "layer 233", layer: 233, known: true, wantID: 0xb90c2afd},
 		{name: "layer 234", layer: 234, known: true, wantID: 0xb90c2afd},
 		{name: "layer 235", layer: 235, known: true, wantID: 0x12c774ad},
-		{name: "unknown", known: false, wantID: 0x12c774ad},
+		{name: "undeclared", known: false, wantID: 0x06cbe645},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			transport := &layerCompatTransport{}
@@ -115,7 +115,7 @@ func TestPushToUsesDeclaredLayerReplyHeaderForm(t *testing.T) {
 		{name: "layer 228", layer: 228, known: true, wantOld: true},
 		{name: "layer 230", layer: 230, known: true, wantOld: true},
 		{name: "layer 233", layer: 233, known: true},
-		{name: "unknown uses latest", wantOld: false},
+		{name: "undeclared", wantOld: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			transport := &layerCompatTransport{}
@@ -162,7 +162,7 @@ func TestSendResultUsesDeclaredLayerReplyHeaderForm(t *testing.T) {
 		{name: "layer 228", layer: 228, known: true, wantOld: true},
 		{name: "layer 230", layer: 230, known: true, wantOld: true},
 		{name: "layer 233", layer: 233, known: true},
-		{name: "unknown uses latest", wantOld: false},
+		{name: "undeclared", wantOld: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			transport := &layerCompatTransport{}
@@ -207,7 +207,7 @@ func TestPushAndResultUseDeclaredLayer234Boundary(t *testing.T) {
 		{name: "layer 231", layer: 231, dialogs: 0x15ba6c40, draft: 0x60fe3294},
 		{name: "layer 233", layer: 233, dialogs: 0x15ba6c40, draft: 0x60fe3294},
 		{name: "layer 234", layer: 234, dialogs: 0x2dfdd993, draft: 0x9cb1d4fa},
-		{name: "unknown", dialogs: 0x2dfdd993, draft: 0x9cb1d4fa},
+		{name: "undeclared", dialogs: 0x15ba6c40, draft: 0x60fe3294},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			transport := &layerCompatTransport{}

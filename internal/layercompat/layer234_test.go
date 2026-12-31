@@ -93,7 +93,7 @@ func TestForLayerUserFullConstructorByLayer(t *testing.T) {
 		{layer: 236, known: true, want: 0x12c774ad},
 		{layer: 237, known: true, want: 0x12c774ad},
 		{layer: 10000, known: true, want: 0x12c774ad},
-		{known: false, want: 0x12c774ad},
+		{known: false, want: 0x06cbe645},
 	} {
 		if got := idAt(encodeForTest(t, full, test.layer, test.known), 4); got != test.want {
 			t.Errorf("userFull at layer %d (known %t) = %#08x, want %#08x", test.layer, test.known, got, test.want)

@@ -63,7 +63,9 @@ func TestSlowDraftClearPastRPCDeadlineKeepsSendAccepted(t *testing.T) {
 			t.Fatalf("encode request: %v", err)
 		}
 		const msgID = int64(1 << 32)
-		if err := dispatcher.OnMessage(mtproto.NewTestConn(transport, key), &mtproto.Request{
+		conn := mtproto.NewTestConn(transport, key)
+		declareCurrentLayer(t, conn)
+		if err := dispatcher.OnMessage(conn, &mtproto.Request{
 			KeyKind: mtproto.AuthKeyPermanent, AuthKeyID: key.ID, UserID: sender.ID,
 			MsgID: msgID, Buf: &body, Ctx: callCtx,
 		}); err != nil {

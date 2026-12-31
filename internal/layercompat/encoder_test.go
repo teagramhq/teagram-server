@@ -67,15 +67,15 @@ func TestForLayerKeepsConstructorFormsPerConnection(t *testing.T) {
 				}
 			}
 
-			for _, layer := range []struct {
-				value int64
-				known bool
-			}{{known: false}, {value: 10000, known: true}} {
-				newer := encodeForTest(t, tt.enc, layer.value, layer.known)
-				want := cmp.Or(tt.latest, tt.new)
-				if got := idAt(newer, tt.off); got != want {
-					t.Fatalf("unknown/future constructor = %#08x, want %#08x", got, want)
-				}
+			undeclared := encodeForTest(t, tt.enc, 0, false)
+			if got := idAt(undeclared, tt.off); got != tt.old {
+				t.Fatalf("undeclared constructor = %#08x, want %#08x", got, tt.old)
+			}
+
+			future := encodeForTest(t, tt.enc, 10000, true)
+			want := cmp.Or(tt.latest, tt.new)
+			if got := idAt(future, tt.off); got != want {
+				t.Fatalf("future constructor = %#08x, want %#08x", got, want)
 			}
 		})
 	}

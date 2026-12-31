@@ -367,7 +367,7 @@ func TestLayerConnectionsJoinReadAndLoadDialogs(t *testing.T) {
 		{228, 0x06cbe645}, {231, 0x06cbe645},
 		{232, 0xb90c2afd}, {233, 0xb90c2afd}, {234, 0xb90c2afd},
 		{235, 0x12c774ad}, {236, 0x12c774ad}, {237, 0x12c774ad}, {10000, 0x12c774ad},
-		{0, 0x12c774ad},
+		{0, 0x06cbe645},
 	} {
 		c := connect("viewer", test.layer, viewer, byte(60+i))
 		body := call(c, &tg.UsersGetFullUserRequest{ID: &tg.InputUserSelf{}})

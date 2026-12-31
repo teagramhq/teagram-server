@@ -101,6 +101,9 @@ func TestForLayerCombinesLayer231AndLayer233Forms(t *testing.T) {
 					t.Errorf("layer %d\n got %x\nwant %x", layer, got, want)
 				}
 			}
+			if got := encodeForTest(t, source, 0, false); !bytes.Equal(got, want) {
+				t.Errorf("undeclared layer\n got %x\nwant %x", got, want)
+			}
 			if !reflect.DeepEqual(source, settledFixture(t, i)) {
 				t.Error("layer 231 encoding changed the source object")
 			}
@@ -117,13 +120,10 @@ func TestForLayerKeepsCurrentFormsFromLayer235(t *testing.T) {
 			if err := source.Encode(&want); err != nil {
 				t.Fatalf("encode source: %v", err)
 			}
-			for _, layer := range []struct {
-				value int64
-				known bool
-			}{{value: 235, known: true}, {value: 236, known: true}, {value: 237, known: true}, {value: 10000, known: true}, {known: false}} {
-				got := encodeForTest(t, source, layer.value, layer.known)
+			for _, layer := range []int64{235, 236, 237, 10000} {
+				got := encodeForTest(t, source, layer, true)
 				if !bytes.Equal(got, want.Buf) {
-					t.Fatalf("layer %d (known %t) differs from the current encoding", layer.value, layer.known)
+					t.Fatalf("layer %d differs from the current encoding", layer)
 				}
 			}
 			decoded := constructors[idAt(want.Buf, 0)]()

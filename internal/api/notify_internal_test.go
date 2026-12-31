@@ -2456,6 +2456,7 @@ func TestAccountUpdatePushSkipsUnreadAggregate(t *testing.T) {
 	key := replyTestKey()
 	transport := &recordingNotifyTransport{}
 	conn := mtproto.NewTestConn(transport, key)
+	declareLayerForTest(t, conn, tg.Layer)
 	conn.SetOwner(recipient.ID)
 	registry := mtproto.NewSessionRegistry()
 	if !registry.Add(recipient.ID, conn) {
@@ -2566,6 +2567,7 @@ func TestDeliverChannelRemovalUsesCurrentMembership(t *testing.T) {
 	key := replyTestKey()
 	transport := &recordingNotifyTransport{}
 	conn := mtproto.NewTestConn(transport, key)
+	declareLayerForTest(t, conn, tg.Layer)
 	conn.SetOwner(member.ID)
 	registry := mtproto.NewSessionRegistry()
 	if !registry.Add(member.ID, conn) {
