@@ -3963,6 +3963,8 @@ jobs:
           docker run -d --name teagramd \
             --network host \
             --read-only -v tg-key:/var/lib/teagramd -v tg-blobs:/var/lib/teagramd-blobs \
+            -v tg-erasure-journal:/var/lib/teagramd-erasure-journal \
+            -e TG_ERASURE_JOURNAL_DIR=/var/lib/teagramd-erasure-journal \
             -e TG_POSTGRES_DSN -e TG_AUTHKEY_ENC_KEY -e TG_PUBLIC_LINK_PREFIX \
             teagramd:ci
           for _ in $(seq 30); do

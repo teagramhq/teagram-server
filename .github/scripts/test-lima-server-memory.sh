@@ -9,6 +9,10 @@ LIMA_SERVICE_IMAGE=${LIMA_SERVICE_IMAGE:-teagramd:ci}
 CONTAINER=teagramd-lima-memory
 KEY_VOLUME=tg-lima-memory-key
 BLOB_VOLUME=tg-lima-memory-blobs
+# The erasure journal belongs to the database, which outlives each probe and may
+# already have served teagramd. The server refuses a database that lost its
+# journal, so this volume is shared and never removed here.
+JOURNAL_VOLUME=tg-erasure-journal
 EXPECTED_LIMIT=${LIMA_MEMORY_PROBE_CGROUP_LIMIT_BYTES:-$((47 * 1024 * 1024))}
 if [[ ! $EXPECTED_LIMIT =~ ^[1-9][0-9]*$ ]]; then
   printf 'LIMA_MEMORY_PROBE_CGROUP_LIMIT_BYTES must be a positive integer, got %s\n' "$EXPECTED_LIMIT" >&2
@@ -270,6 +274,7 @@ if [[ $IMAGE_REVISION != "$TEAGRAMD_SOURCE_REVISION" ]]; then
 fi
 docker volume create "$KEY_VOLUME" >/dev/null
 docker volume create "$BLOB_VOLUME" >/dev/null
+docker volume create "$JOURNAL_VOLUME" >/dev/null
 docker run --rm --volume "$KEY_VOLUME:/var/lib/teagramd" "$IMAGE_ID" bootstrap-identity >/dev/null
 
 # This disposable CI server is loopback-only, has registration closed, and its volumes are
@@ -280,6 +285,8 @@ docker run --detach --name "$CONTAINER" \
   --read-only \
   --volume "$KEY_VOLUME:/var/lib/teagramd" \
   --volume "$BLOB_VOLUME:/var/lib/teagramd-blobs" \
+  --volume "$JOURNAL_VOLUME:/var/lib/teagramd-erasure-journal" \
+  --env TG_ERASURE_JOURNAL_DIR=/var/lib/teagramd-erasure-journal \
   --env TG_POSTGRES_DSN --env TG_AUTHKEY_ENC_KEY \
   --env TG_PUBLIC_LINK_PREFIX=https://links.example.test/ \
   --env TG_ADVERTISE_ADDR=127.0.0.1:2443 --env TG_LISTEN_ADDR=127.0.0.1:2443 \
