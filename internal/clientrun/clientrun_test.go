@@ -71,3 +71,25 @@ func TestRunSucceedsOnlyWhenCallbackRanAndSucceeded(t *testing.T) {
 		})
 	}
 }
+
+// gotd drops the callback's error once the context has ended, so an ended
+// context must not excuse the failure here either.
+func TestRunKeepsCallbackErrorAfterContextEnded(t *testing.T) {
+	t.Parallel()
+	callbackErr := errors.New("callback failed")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	dropsError := fakeClient(func(ctx context.Context, f func(context.Context) error) error {
+		_ = f(ctx) //nolint:errcheck // gotd drops the error once its context ended.
+		return nil
+	})
+
+	err := clientrun.Run(ctx, dropsError, func(ctx context.Context) error {
+		cancel()
+		<-ctx.Done()
+		return callbackErr
+	})
+	if !errors.Is(err, callbackErr) {
+		t.Fatalf("error = %v, want %v", err, callbackErr)
+	}
+}
