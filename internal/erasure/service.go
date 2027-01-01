@@ -144,10 +144,13 @@ func (s *Service) Recover(ctx context.Context) (err error) {
 		return err
 	}
 	if !exists {
-		if len(rows) > 0 {
-			return fmt.Errorf("erasure journal is missing but the database holds %d erasure records; "+
+		// The journal is created before either heartbeat is written, so one on
+		// any side means it existed, even if the restored database holds no record.
+		if len(rows) > 0 || dbBeat > 0 || fileBeat > 0 || beatUnreadable {
+			return fmt.Errorf("erasure journal is missing but this is not a first start "+
+				"(%d erasure records, database heartbeat %d, journal heartbeat %d); "+
 				"restore the journal directory. Only if no copy of it exists, run "+
-				"`teagramd maintenance reseed-erasure-journal`: %s", len(rows), ReseedWarning)
+				"`teagramd maintenance reseed-erasure-journal`: %s", len(rows), dbBeat, fileBeat, ReseedWarning)
 		}
 		if err := s.journal.Create(); err != nil {
 			return err

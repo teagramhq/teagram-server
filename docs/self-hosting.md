@@ -370,7 +370,9 @@ before it accepts a connection. Restore only with `teagramd` stopped, and start 
 release that has the journal afterwards.
 
 If the server refuses to start because the journal and database disagree, keep
-both and read the logged reason. A journal that is missing or behind the database
+both and read the logged reason. Once `teagramd` has run against a database, a
+missing journal stops the start even if no account was ever erased, including
+when a dump is loaded on a new host. A journal that is missing or behind the database
 has itself lost data: if you keep a copy of its directory apart from the backups
 above, put that back. Never reseed over a record the two hold differently.
 

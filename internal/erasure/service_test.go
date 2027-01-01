@@ -736,6 +736,64 @@ func TestRecoverRefusesAMissingJournalWithRecords(t *testing.T) {
 	}
 }
 
+// A heartbeat shows that a journal was written here before, whether or not the
+// restored database still holds a record. Recreating it would drop the only copy
+// of the erasures the restore removed.
+func TestRecoverRefusesAMissingJournalAfterAHeartbeat(t *testing.T) {
+	t.Parallel()
+	for name, tc := range map[string]struct {
+		// ran says the dump was taken after the first start, so it holds a heartbeat.
+		ran  bool
+		lose func(t *testing.T, dir string)
+	}{
+		"in the database": {ran: true, lose: func(t *testing.T, dir string) {
+			t.Helper()
+			if err := os.RemoveAll(dir); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		"in the directory": {lose: func(t *testing.T, dir string) {
+			t.Helper()
+			if err := os.Remove(journalPath(dir)); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		"unreadable in the directory": {lose: func(t *testing.T, dir string) {
+			t.Helper()
+			if err := os.Remove(journalPath(dir)); err != nil {
+				t.Fatal(err)
+			}
+			writeFile(t, filepath.Join(dir, "beat"), "junk\n")
+		}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			dsn, dir := newDeployment(t)
+			st := openStore(t, dsn)
+			b, err := st.CreateUser(t.Context(), "+15551820001")
+			if err != nil {
+				t.Fatal(err)
+			}
+			closeStore(t, st)
+			snapshot := cloneDatabase(t, dsn)
+			s := start(t, dsn, dir)
+			if tc.ran {
+				s.stop()
+				snapshot = cloneDatabase(t, dsn)
+				s = start(t, dsn, dir)
+			}
+			s.erase(b.ID, erasedAt)
+			s.stop()
+			tc.lose(t, dir)
+
+			expectRefusal(t, snapshot, dir, "restore the journal directory", "reseed-erasure-journal", "never replayed")
+			if _, err := os.Stat(journalPath(dir)); !errors.Is(err, fs.ErrNotExist) {
+				t.Fatalf("a refused start left a journal behind: %v", err)
+			}
+		})
+	}
+}
+
 func TestRecoverRefusesAnUndecodableRecord(t *testing.T) {
 	t.Parallel()
 	dsn, dir, _ := journaled(t)
