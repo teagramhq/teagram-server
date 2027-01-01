@@ -68,10 +68,10 @@ func rpcErrorAtLayer(t *testing.T, s *store.Store, userID int64, layer int, requ
 	return rpcError
 }
 
-func TestInlineWidgetMessageRemainsUnimplementedAtLayer234(t *testing.T) {
+func TestInlineWidgetMessageRemainsUnimplementedAtLayer237(t *testing.T) {
 	t.Parallel()
-	if tg.Layer != 234 {
-		t.Fatalf("gotd schema layer = %d, want layer 234", tg.Layer)
+	if tg.Layer != 237 {
+		t.Fatalf("gotd schema layer = %d, want layer 237", tg.Layer)
 	}
 	request := &tg.MessagesSetInlineBotResultsRequest{
 		QueryID: 1,
@@ -84,7 +84,7 @@ func TestInlineWidgetMessageRemainsUnimplementedAtLayer234(t *testing.T) {
 			},
 		}},
 	}
-	for _, layer := range []int{233, 234} {
+	for _, layer := range []int{233, 234, tg.Layer} {
 		rpcError := rpcErrorAtLayer(t, unhandledGatedServeStore(t, 1), 1, layer, request)
 		if rpcError.ErrorCode != 400 || rpcError.ErrorMessage != "INPUT_METHOD_INVALID" {
 			t.Fatalf("layer %d inline widget method returned %d %s, want 400 INPUT_METHOD_INVALID", layer, rpcError.ErrorCode, rpcError.ErrorMessage)

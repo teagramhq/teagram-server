@@ -1,0 +1,8 @@
+# source: github.com/telegramdesktop/tdesktop v7.5.3 (2ace1e894515be4cf8c9e9c69347346404effe42), layer 237
+# Telegram/SourceFiles/apiwrap.cpp:1999-2002, from
+# Telegram/SourceFiles/history/view/controls/history_view_channel_bar.cpp:138-144
+# (Add to News on a broadcast channel, shown while news_feed is not "disabled")
+body: { channels.joinChannel flags: 1
+  for_news: true,
+  channel: { inputChannel channel_id: <N>, access_hash: <N> },
+}

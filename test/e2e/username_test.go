@@ -379,7 +379,7 @@ func TestPublicChannelJoinByUsername(t *testing.T) {
 
 	// B calls channels.joinChannel → succeeds and becomes a member.
 	execChannel(t, ctx, bCmds, func(ctx context.Context, c *tg.Client) error {
-		_, err := c.ChannelsJoinChannel(ctx, inputChannel(bUserID, resolvedChID))
+		_, err := c.ChannelsJoinChannel(ctx, &tg.ChannelsJoinChannelRequest{Channel: inputChannel(bUserID, resolvedChID)})
 		return err
 	})
 
@@ -534,7 +534,7 @@ func TestPrivateChannelRefusesDirectJoin(t *testing.T) {
 
 	// B attempts channels.joinChannel → PEER_ID_INVALID (no username = private).
 	assertChannelRPCError(t, ctx, bCmds, "PEER_ID_INVALID", func(ctx context.Context, c *tg.Client) error {
-		_, err := c.ChannelsJoinChannel(ctx, inputChannel(bUserID, chID))
+		_, err := c.ChannelsJoinChannel(ctx, &tg.ChannelsJoinChannelRequest{Channel: inputChannel(bUserID, chID)})
 		return err
 	})
 

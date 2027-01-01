@@ -13,14 +13,20 @@ import (
 const (
 	firstLayerWithNewConstructors = 232
 	firstLayerWithLayer234Forms   = 234
+	firstLayerWithLayer235Forms   = 235
+
+	// userFull as layers 232 to 234 know it, before layer 235 added a field.
+	userFullLayer234TypeID = 0xb90c2afd
 )
 
 // Tier is the constructor set that a connection's declared layer decodes.
 type Tier uint8
 
 const (
-	// TierCurrent is the current schema: declared layer 234 and up.
+	// TierCurrent is the current schema: declared layer 235 and up.
 	TierCurrent Tier = iota
+	// TierLayer234 covers layer 234.
+	TierLayer234
 	// TierLayer233 covers layers 232 and 233.
 	TierLayer233
 	// TierLayer231 covers layer 231 and below, or no declared layer.
@@ -37,6 +43,8 @@ func TierFor(layer int64, known bool) Tier {
 		return TierLayer231
 	case layer < firstLayerWithLayer234Forms:
 		return TierLayer233
+	case layer < firstLayerWithLayer235Forms:
+		return TierLayer234
 	default:
 		return TierCurrent
 	}
@@ -68,11 +76,19 @@ func ForLayer(enc bin.Encoder, layer int64, known bool) bin.Encoder {
 	}); ok {
 		return layered.ForLayer(layer, known)
 	}
-	tier := TierFor(layer, known)
-	if tier == TierCurrent {
+	switch tier := TierFor(layer, known); tier {
+	case TierCurrent:
 		return enc
+	case TierLayer234:
+		// Of the results, layer 235 changed userFull alone, and users.userFull
+		// is never nested in another result.
+		if full, ok := enc.(*tg.UsersUserFull); ok && full != nil {
+			return &legacyUsersUserFull{UsersUserFull: full, tier: tier}
+		}
+		return enc
+	default:
+		return legacyEncoder{enc: enc, tier: tier}
 	}
-	return legacyEncoder{enc: enc, tier: tier}
 }
 
 type legacyEncoder struct {
@@ -186,6 +202,8 @@ func (u *legacyUsersUserFull) EncodeBare(b *bin.Buffer) error {
 		return errors.New("can't encode users.userFull as nil")
 	}
 	full := u.FullUser
+	full.BotProfileWidget = tg.BotProfileWidget{}
+	full.Flags2.Unset(28)
 	if u.tier == TierLayer231 {
 		full.WalletCard = tg.WalletCard{}
 		full.ShareTheme = nil
@@ -194,9 +212,16 @@ func (u *legacyUsersUserFull) EncodeBare(b *bin.Buffer) error {
 		full.SetFlags()
 		b.PutID(0x06cbe645)
 	} else {
-		b.PutID(tg.UserFullTypeID)
+		b.PutID(userFullLayer234TypeID)
 	}
-	if err := encodeUserFull(b, &full); err != nil {
+	// Layer 234 has the current peerSettings; layers below it have the older one.
+	var err error
+	if u.tier == TierLayer234 {
+		err = full.EncodeBare(b)
+	} else {
+		err = encodeUserFull(b, &full)
+	}
+	if err != nil {
 		return fmt.Errorf("encode legacy userFull: %w", err)
 	}
 	b.PutVectorHeader(len(u.Chats))
@@ -264,7 +289,7 @@ func (t Tier) adaptReplyBearingMessage(value reflect.Value) (reflect.Value, bool
 	if !value.IsValid() || !value.CanInterface() {
 		return value, false
 	}
-	// These message constructors have no other layer-specific fields at v0.168.0.
+	// These message constructors have no other layer-specific fields at v0.180.0.
 	switch message := value.Interface().(type) {
 	case *tg.Message:
 		adapted, changed := t.adaptMessage(message)

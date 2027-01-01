@@ -2158,14 +2158,14 @@ func (h *handlers) handleImportChatInvite(r *mtproto.Request) (bin.Encoder, erro
 // errPeerIDInvalid. A distinguishable rejection turns the refusal into an
 // existence oracle for every id an attacker can name.
 func (h *handlers) handleJoinChannel(r *mtproto.Request) (bin.Encoder, error) {
-	var req tg.ChannelsJoinChannelRequest
-	if err := req.Decode(r.BodyBuffer()); err != nil {
+	input, err := decodeJoinChannel(r.BodyBuffer())
+	if err != nil {
 		return nil, errMethodNotImpl
 	}
 	if r.UserID == 0 {
 		return nil, errAuthKeyUnreg
 	}
-	channelID, err := h.inputChannelID(req.Channel, r.UserID)
+	channelID, err := h.inputChannelID(input, r.UserID)
 	if err != nil {
 		return nil, err
 	}

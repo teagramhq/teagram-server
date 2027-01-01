@@ -45,6 +45,9 @@ The layer 234 sign-in, dialog load and `updates.getDifference` shapes are
 derived from Telegram Desktop `v7.4.6`; each file under `source-derived/` names
 its call site.
 
+The layer 237 sign-in, dialog load, channel join and read metrics shapes are
+derived from Telegram Desktop `v7.5.3` in the same way.
+
 The layer 229 `updates.getChannelDifference` shape is derived from teagram-web
 `1c6fcb83`, the request it repeats while a channel is open. The replay sends it
 for a public channel the account has not joined.

@@ -1,0 +1,34 @@
+{
+  "layer": 237,
+  "client": "Telegram Desktop 7.5.3",
+  "source": "source-derived/messages_reportReadMetrics.1.txt",
+  "method": "messages.reportReadMetrics",
+  "request": {
+    "type": "messages.reportReadMetrics",
+    "fields": {
+      "peer": {
+        "type": "inputPeerChannel",
+        "fields": {
+          "channel_id": "<N>",
+          "access_hash": "<N>"
+        }
+      },
+      "metrics": [
+        {
+          "type": "inputMessageReadMetric",
+          "flags": 24,
+          "fields": {
+            "msg_id": "<N>",
+            "view_id": "<N>",
+            "time_in_view_ms": "<N>",
+            "active_time_in_view_ms": "<N>",
+            "height_to_viewport_ratio_permille": "<N>",
+            "seen_range_ratio_permille": "<N>",
+            "surface": "channel",
+            "event_time": "<N>"
+          }
+        }
+      ]
+    }
+  }
+}

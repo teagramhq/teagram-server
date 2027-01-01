@@ -1,0 +1,20 @@
+{
+  "layer": 237,
+  "client": "Telegram Desktop 7.5.3",
+  "source": "source-derived/channels.joinChannel.1.txt",
+  "method": "channels.joinChannel",
+  "request": {
+    "type": "channels.joinChannel",
+    "flags": 1,
+    "fields": {
+      "for_news": true,
+      "channel": {
+        "type": "inputChannel",
+        "fields": {
+          "channel_id": "<N>",
+          "access_hash": "<N>"
+        }
+      }
+    }
+  }
+}
