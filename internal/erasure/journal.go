@@ -58,6 +58,21 @@ type Journal struct {
 	dir string
 	// syncFile is (*os.File).Sync, replaced by tests to fail an append.
 	syncFile func(*os.File) error
+	// checked is the journal as the last append left it, so that the next one
+	// need not read it again. Only the one writer touches it.
+	checked *checkedFile
+}
+
+// checkedFile is a journal file whose every line has been read and validated,
+// or written by this Journal.
+type checkedFile struct {
+	info    fs.FileInfo
+	highest int64
+}
+
+// unchanged reports whether info still describes the file c was taken from.
+func (c *checkedFile) unchanged(info fs.FileInfo) bool {
+	return c != nil && os.SameFile(c.info, info) && c.info.Size() == info.Size() && c.info.ModTime().Equal(info.ModTime())
 }
 
 // OpenJournal prepares dir and fails unless it can be written.
@@ -237,6 +252,14 @@ func (j *Journal) write(r store.AccountErasure, ordered bool) (err error) {
 			err = errors.Join(err, fmt.Errorf("erasure journal: close: %w", closeErr))
 		}
 	}()
+	info, err := file.Stat()
+	if err != nil {
+		return fmt.Errorf("erasure journal: stat: %w", err)
+	}
+	// A sequence past the latest one cannot repeat or contradict a record.
+	if c := j.checked; c.unchanged(info) && r.Seq > c.highest {
+		return j.appendLine(file, r, info.Size(), r.Seq)
+	}
 	data, err := io.ReadAll(file)
 	if err != nil {
 		return fmt.Errorf("erasure journal: read: %w", err)
@@ -263,14 +286,26 @@ func (j *Journal) write(r store.AccountErasure, ordered bool) (err error) {
 			return fmt.Errorf("erasure journal: drop unfinished append: %w", err)
 		}
 	}
-	_, err = file.WriteString(encodeRecord(r))
+	return j.appendLine(file, r, int64(complete), max(maxSeq(records), r.Seq))
+}
+
+// appendLine writes r after the size bytes of records in file and syncs it.
+// highest is the latest sequence the file then holds.
+func (j *Journal) appendLine(file *os.File, r store.AccountErasure, size, highest int64) error {
+	j.checked = nil
+	_, err := file.WriteString(encodeRecord(r))
 	if err == nil {
 		err = j.syncFile(file)
 	}
 	if err != nil {
 		// Take the line back: after a failed sync a later sync can succeed
 		// without the bytes ever reaching disk.
-		return fmt.Errorf("erasure journal: append: %w", errors.Join(err, file.Truncate(int64(complete))))
+		return fmt.Errorf("erasure journal: append: %w", errors.Join(err, file.Truncate(size)))
+	}
+	// The record is on disk whether or not this succeeds; without it the next
+	// append reads the file again.
+	if info, err := file.Stat(); err == nil {
+		j.checked = &checkedFile{info: info, highest: highest}
 	}
 	return nil
 }

@@ -255,6 +255,74 @@ func TestZeroJournalWritesNothing(t *testing.T) {
 	}
 }
 
+// An erasure must not cost more for every one that came before it. Not
+// parallel: AllocsPerRun counts the whole process.
+func TestJournalAppendDoesNotReadEarlierRecords(t *testing.T) {
+	j, path := newJournal(t)
+	erasure.SetSync(j, func(*os.File) error { return nil })
+	const held = 2000
+	var earlier strings.Builder
+	for seq := int64(1); seq <= held; seq++ {
+		earlier.WriteString(erasure.EncodeRecord(record(seq, 10+seq)))
+	}
+	writeFile(t, path, earlier.String())
+	// The first append after a start reads what is there.
+	appendRecords(t, j, record(held+1, 1))
+
+	next := int64(held + 1)
+	allocs := testing.AllocsPerRun(5, func() {
+		next++
+		appendRecords(t, j, record(next, 1))
+	})
+	if allocs > 100 {
+		t.Fatalf("an append allocates %.0f times with %d records held", allocs, held)
+	}
+	if got := loadRecords(t, j); len(got) != int(next) {
+		t.Fatalf("records = %d, want %d", len(got), next)
+	}
+}
+
+// Skipping the read of a file it has already checked must not blind the writer
+// to a change made to that file since.
+func TestJournalAppendNoticesAChangedFile(t *testing.T) {
+	t.Parallel()
+	for name, change := range map[string]func(t *testing.T, path, damaged string){
+		"edited in place": func(t *testing.T, path, damaged string) {
+			t.Helper()
+			writeFile(t, path, damaged)
+			later := time.Now().Add(time.Second)
+			if err := os.Chtimes(path, later, later); err != nil {
+				t.Fatal(err)
+			}
+		},
+		// A copy put in its place can carry the same size and time.
+		"replaced": func(t *testing.T, path, damaged string) {
+			t.Helper()
+			info, err := os.Stat(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			writeFile(t, path+".new", damaged)
+			if err := os.Chtimes(path+".new", info.ModTime(), info.ModTime()); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Rename(path+".new", path); err != nil {
+				t.Fatal(err)
+			}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			j, path := newJournal(t)
+			appendRecords(t, j, record(1, 10), record(2, 11))
+			change(t, path, strings.Replace(readFile(t, path), " account 10 ", " account 19 ", 1))
+			if err := j.Append(record(3, 12)); !errors.Is(err, erasure.ErrJournalCorrupt) {
+				t.Fatalf("append = %v, want ErrJournalCorrupt", err)
+			}
+		})
+	}
+}
+
 func TestJournalTakesBackAnAppendItCouldNotSync(t *testing.T) {
 	t.Parallel()
 	j, path := newJournal(t)
