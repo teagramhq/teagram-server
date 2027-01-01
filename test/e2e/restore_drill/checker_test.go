@@ -8,6 +8,7 @@ import (
 	"crypto/x509"
 	"encoding/json"
 	"encoding/pem"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -366,6 +367,83 @@ func TestRestoreDrillCheckTimeoutIsBounded(t *testing.T) {
 	}
 	if result.Category != restoredrill.CategoryTimeout {
 		t.Fatalf("deadline category = %q, want %q", result.Category, restoredrill.CategoryTimeout)
+	}
+}
+
+// A canceled caller stops the client before it is ready, and gotd reports that
+// stop as success without ever calling the callback.
+func TestRestoreDrillCheckWithoutCallbackNeverPasses(t *testing.T) {
+	publicKeyPEM := validTestPublicKeyPEM(t)
+	checks := []struct {
+		name      string
+		run       func(context.Context, string) restoredrill.Result
+		assertion func(restoredrill.Result) restoredrill.Assertion
+	}{
+		{
+			name: "configuration",
+			run: func(ctx context.Context, endpoint string) restoredrill.Result {
+				return restoredrill.CheckConfig(ctx, endpoint, publicKeyPEM)
+			},
+			assertion: func(result restoredrill.Result) restoredrill.Assertion { return result.HelpGetConfig },
+		},
+		{
+			name: "sign-in",
+			run: func(ctx context.Context, endpoint string) restoredrill.Result {
+				return restoredrill.CheckSignIn(ctx, endpoint, publicKeyPEM, "scratch_user",
+					[]byte("synthetic"), restoredrill.Identity{ID: 1, Username: "scratch_user"})
+			},
+			assertion: func(result restoredrill.Result) restoredrill.Assertion { return result.SyntheticSignin },
+		},
+	}
+	for _, check := range checks {
+		t.Run(check.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			server := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, request *http.Request) {
+				cancel()
+				<-request.Context().Done()
+			}))
+			defer server.Close()
+
+			result := check.run(ctx, "ws://"+strings.TrimPrefix(server.URL, "http://")+"/apiws")
+			if result.Category != restoredrill.CategoryConnectionFailure || check.assertion(result) != restoredrill.AssertionFail {
+				t.Fatalf("result = %q/%q, want connection_failure/fail", result.Category, check.assertion(result))
+			}
+		})
+	}
+}
+
+// gotd decides between nil and the deadline error by a race, so one run proves
+// little.
+func TestRestoreDrillCheckDeadlineAlwaysFails(t *testing.T) {
+	publicKeyPEM := validTestPublicKeyPEM(t)
+	// The kernel completes the TCP handshake, and nothing ever answers.
+	listener, err := (&net.ListenConfig{}).Listen(context.Background(), "tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer func() {
+		if err := listener.Close(); err != nil {
+			t.Errorf("close listener: %v", err)
+		}
+	}()
+	endpoint := "ws://" + listener.Addr().String() + "/apiws"
+
+	for attempt := range 20 {
+		ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
+		result := restoredrill.CheckConfig(ctx, endpoint, publicKeyPEM)
+		cancel()
+		if result.Category != restoredrill.CategoryTimeout || result.HelpGetConfig != restoredrill.AssertionFail {
+			t.Fatalf("attempt %d = %q/%q, want timeout/fail", attempt, result.Category, result.HelpGetConfig)
+		}
+	}
+
+	expired, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	defer cancel()
+	result := restoredrill.CheckSignIn(expired, endpoint, publicKeyPEM, "scratch_user",
+		[]byte("synthetic"), restoredrill.Identity{ID: 1, Username: "scratch_user"})
+	if result.Category != restoredrill.CategoryTimeout || result.SyntheticSignin != restoredrill.AssertionFail {
+		t.Fatalf("expired sign-in = %q/%q, want timeout/fail", result.Category, result.SyntheticSignin)
 	}
 }
 

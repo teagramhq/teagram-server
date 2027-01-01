@@ -31,6 +31,7 @@ import (
 	"github.com/gotd/td/tgerr"
 	"golang.org/x/sys/unix"
 
+	"github.com/teagramhq/teagram-server/internal/clientrun"
 	"github.com/teagramhq/teagram-server/internal/rsakey"
 )
 
@@ -208,11 +209,13 @@ func CheckConfig(parent context.Context, endpoint string, publicKeyPEM []byte) R
 	defer cancel()
 	if ctx.Err() != nil {
 		result.Category = CategoryTimeout
+		result.HelpGetConfig = AssertionFail
 		return result
 	}
 	if err := probeLoopback(ctx, endpoint); err != nil {
 		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
 			result.Category = CategoryTimeout
+			result.HelpGetConfig = AssertionFail
 		} else {
 			result.Category = CategoryConnectionFailure
 		}
@@ -227,7 +230,7 @@ func CheckConfig(parent context.Context, endpoint string, publicKeyPEM []byte) R
 	}
 	defer sessionStore.clear()
 	entered := false
-	err = client.Run(ctx, func(ctx context.Context) error {
+	err = clientrun.Run(ctx, client, func(ctx context.Context) error {
 		entered = true
 		config, err := client.API().HelpGetConfig(ctx)
 		if err != nil || !ValidConfig(config) {
@@ -238,6 +241,7 @@ func CheckConfig(parent context.Context, endpoint string, publicKeyPEM []byte) R
 	if err != nil {
 		if errors.Is(ctx.Err(), context.DeadlineExceeded) && (entered || connectionError.get() == nil) {
 			result.Category = CategoryTimeout
+			result.HelpGetConfig = AssertionFail
 			return result
 		}
 		if failure, ok := errors.AsType[*stageFailureError](err); ok {
@@ -275,11 +279,13 @@ func CheckSignIn(parent context.Context, endpoint string, publicKeyPEM []byte, u
 	defer cancel()
 	if ctx.Err() != nil {
 		result.Category = CategoryTimeout
+		result.SyntheticSignin = AssertionFail
 		return result
 	}
 	if err := probeLoopback(ctx, endpoint); err != nil {
 		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
 			result.Category = CategoryTimeout
+			result.SyntheticSignin = AssertionFail
 		} else {
 			result.Category = CategoryConnectionFailure
 		}
@@ -296,7 +302,7 @@ func CheckSignIn(parent context.Context, endpoint string, publicKeyPEM []byte, u
 	}
 	defer sessionStore.clear()
 	entered := false
-	err = client.Run(ctx, func(ctx context.Context) error {
+	err = clientrun.Run(ctx, client, func(ctx context.Context) error {
 		entered = true
 		return signIn(ctx, client, username, secret, expected)
 	})

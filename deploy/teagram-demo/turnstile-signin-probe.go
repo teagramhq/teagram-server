@@ -20,6 +20,8 @@ import (
 	"github.com/gotd/td/telegram/dcs"
 	"github.com/gotd/td/tg"
 	"github.com/gotd/td/tgerr"
+
+	"github.com/teagramhq/teagram-server/internal/clientrun"
 )
 
 const (
@@ -118,7 +120,7 @@ func runPublic(ctx context.Context, cfg clientConfig, key *rsa.PublicKey, siteKe
 		}}),
 		SessionStorage: &session.StorageMemory{},
 	})
-	return client.Run(ctx, func(ctx context.Context) error {
+	return clientrun.Run(ctx, client, func(ctx context.Context) error {
 		api := client.API()
 		sendCodeErr := requestSendCode(ctx, api)
 		if mode == "active" {

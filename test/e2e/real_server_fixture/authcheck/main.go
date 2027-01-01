@@ -24,6 +24,7 @@ import (
 	"github.com/gotd/td/tg"
 	"github.com/gotd/td/tgerr"
 
+	"github.com/teagramhq/teagram-server/internal/clientrun"
 	"github.com/teagramhq/teagram-server/internal/rsakey"
 )
 
@@ -77,7 +78,7 @@ func main() {
 		SessionStorage: &session.StorageMemory{},
 	})
 	if *closedSignup {
-		err := client.Run(ctx, func(ctx context.Context) error {
+		err := clientrun.Run(ctx, client, func(ctx context.Context) error {
 			_, err := client.API().AuthSignUp(ctx, &tg.AuthSignUpRequest{
 				PhoneNumber: "closedfixture1",
 				FirstName:   "Closed",
@@ -104,7 +105,7 @@ func main() {
 		fatalIf(errors.New("empty synthetic password"))
 	}
 
-	err = client.Run(ctx, func(ctx context.Context) error {
+	err = clientrun.Run(ctx, client, func(ctx context.Context) error {
 		api := client.API()
 		sent, err := api.AuthSendCode(ctx, &tg.AuthSendCodeRequest{
 			PhoneNumber: *username,
