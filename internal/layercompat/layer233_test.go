@@ -113,9 +113,10 @@ func TestForLayerCombinesLayer231AndLayer233Forms(t *testing.T) {
 
 func TestForLayerKeepsCurrentFormsFromLayer235(t *testing.T) {
 	constructors := tg.TypesConstructorMap()
+	widgets := 0
 	for i, fixture := range layer233Fixtures() {
 		t.Run(fixture.name, func(t *testing.T) {
-			source := settledFixture(t, i)
+			source := settledLayer235Fixture(t, i)
 			var want bin.Buffer
 			if err := source.Encode(&want); err != nil {
 				t.Fatalf("encode source: %v", err)
@@ -127,11 +128,26 @@ func TestForLayerKeepsCurrentFormsFromLayer235(t *testing.T) {
 				}
 			}
 			decoded := constructors[idAt(want.Buf, 0)]()
-			body := &bin.Buffer{Buf: bytes.Clone(want.Buf)}
+			body := &bin.Buffer{Buf: encodeForTest(t, source, 237, true)}
 			if err := decoded.Decode(body); err != nil || body.Len() != 0 {
-				t.Fatalf("current decode: %v, %d bytes left", err, body.Len())
+				t.Fatalf("layer 237 decode: %v, %d bytes left", err, body.Len())
+			}
+			if full, ok := decoded.(*tg.UsersUserFull); ok {
+				widgets++
+				wantFull := &tg.UsersUserFull{}
+				addLayer235Fields(wantFull)
+				wantFull.FullUser.BotProfileWidget.SetFlags()
+				if got := full.FullUser.BotProfileWidget; !reflect.DeepEqual(got, wantFull.FullUser.BotProfileWidget) {
+					t.Errorf("layer 237 bot profile widget = %#v, want %#v", got, wantFull.FullUser.BotProfileWidget)
+				}
+			}
+			if !reflect.DeepEqual(source, settledLayer235Fixture(t, i)) {
+				t.Error("current-layer encoding changed the source object")
 			}
 		})
+	}
+	if widgets == 0 {
+		t.Error("no fixture carried a bot profile widget")
 	}
 }
 

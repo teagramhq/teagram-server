@@ -84,7 +84,7 @@ func TestInlineWidgetMessageRemainsUnimplementedAtLayer237(t *testing.T) {
 			},
 		}},
 	}
-	for _, layer := range []int{233, 234} {
+	for _, layer := range []int{233, 234, tg.Layer} {
 		rpcError := rpcErrorAtLayer(t, unhandledGatedServeStore(t, 1), 1, layer, request)
 		if rpcError.ErrorCode != 400 || rpcError.ErrorMessage != "INPUT_METHOD_INVALID" {
 			t.Fatalf("layer %d inline widget method returned %d %s, want 400 INPUT_METHOD_INVALID", layer, rpcError.ErrorCode, rpcError.ErrorMessage)
