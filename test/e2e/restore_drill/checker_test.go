@@ -486,20 +486,19 @@ func TestRestoreDrillCheckFailedCallbackAfterContextEndedNeverPasses(t *testing.
 	// No limit of its own may cover the handshake, which a busy host can stretch
 	// without bound: not gotd's limit on a connection attempt, set here, nor
 	// the checker's, removed by unbounded. Only the -timeout of go test does,
-	// through endBeforeTestTimeout.
+	// through runCheck.
 	restoredrill.SetDialTimeout(t, time.Hour)
 	for _, check := range checks {
 		t.Run(check.name+" canceled", func(t *testing.T) {
 			t.Parallel()
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
-			endBeforeTestTimeout(t, cancel)
 			endpoint, publicKeyPEM, stalled := stallingDaemon(t, check.stalledID, func(*mtproto.Conn, *mtproto.Request) error {
 				cancel()
 				return nil
 			})
 
-			result := check.run(unbounded(t, ctx), endpoint, publicKeyPEM)
+			result := runCheck(t, check.run, unbounded(t, ctx), endpoint, publicKeyPEM)
 			if !stalled.Load() {
 				t.Fatal("the callback's request never reached the daemon")
 			}
@@ -512,14 +511,13 @@ func TestRestoreDrillCheckFailedCallbackAfterContextEndedNeverPasses(t *testing.
 			// Expires once the request is in, so the deadline hits inside the
 			// callback.
 			ctx := newCuedContext()
-			endBeforeTestTimeout(t, ctx.expire)
 			endpoint, publicKeyPEM, stalled := stallingDaemon(t, check.stalledID,
 				func(*mtproto.Conn, *mtproto.Request) error {
 					ctx.expire()
 					return nil
 				})
 
-			result := check.run(unbounded(t, ctx), endpoint, publicKeyPEM)
+			result := runCheck(t, check.run, unbounded(t, ctx), endpoint, publicKeyPEM)
 			if !stalled.Load() {
 				t.Fatal("the callback's request never reached the daemon")
 			}
@@ -552,7 +550,6 @@ func TestRestoreDrillCheckFailedCallbackAfterContextEndedNeverPasses(t *testing.
 				t.Parallel()
 				// Nothing moves the deadline before the request arrives.
 				cued := newCuedContext()
-				endBeforeTestTimeout(t, cued.expire)
 				ctx := &lateTimerContext{Context: cued}
 				endpoint, publicKeyPEM, stalled := stallingDaemon(t, check.stalledID,
 					func(c *mtproto.Conn, req *mtproto.Request) error {
@@ -564,7 +561,7 @@ func TestRestoreDrillCheckFailedCallbackAfterContextEndedNeverPasses(t *testing.
 						return late.answer(c, req)
 					})
 
-				result := check.run(unbounded(t, ctx), endpoint, publicKeyPEM)
+				result := runCheck(t, check.run, unbounded(t, ctx), endpoint, publicKeyPEM)
 				if !stalled.Load() {
 					t.Fatal("the callback's request never reached the daemon")
 				}
@@ -579,20 +576,26 @@ func TestRestoreDrillCheckFailedCallbackAfterContextEndedNeverPasses(t *testing.
 	}
 }
 
-// endBeforeTestTimeout calls end shortly before go test gives up, so that a
-// request which never arrives fails its case with a reason. It does nothing
-// without that much time left.
-func endBeforeTestTimeout(t *testing.T, end func()) {
+// runCheck returns the check's result. It fails the test if the check is still
+// running when a tenth of go test's remaining time is left, so that a request
+// which never arrives is reported by case. It leaves ctx alone, because only the
+// case may end it, and a handshake would outlive it anyway.
+func runCheck(t *testing.T, run func(context.Context, string, []byte) restoredrill.Result,
+	ctx context.Context, endpoint string, publicKeyPEM []byte) restoredrill.Result {
 	t.Helper()
-	// A canceled handshake still runs until gotd's one minute limit on a key
-	// exchange step.
-	const margin = 2 * time.Minute
 	deadline, ok := t.Deadline()
-	if !ok || time.Until(deadline) <= margin {
-		return
+	if !ok {
+		return run(ctx, endpoint, publicKeyPEM)
 	}
-	watchdog := time.AfterFunc(time.Until(deadline)-margin, end)
-	t.Cleanup(func() { watchdog.Stop() })
+	done := make(chan restoredrill.Result, 1)
+	go func() { done <- run(ctx, endpoint, publicKeyPEM) }()
+	select {
+	case result := <-done:
+		return result
+	case <-time.After(time.Until(deadline) * 9 / 10):
+		t.Fatal("the check was still running as go test was about to time out")
+		return restoredrill.Result{}
+	}
 }
 
 // unboundedContext keeps the checker from putting its time limit on a context.
