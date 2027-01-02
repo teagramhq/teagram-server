@@ -16,6 +16,9 @@ func (client fakeClient) Run(ctx context.Context, f func(context.Context) error)
 	return client(ctx, f)
 }
 
+// discard stands for gotd losing the callback's error.
+func discard(error) {}
+
 func TestRunSucceedsOnlyWhenCallbackRanAndSucceeded(t *testing.T) {
 	t.Parallel()
 	callbackErr := errors.New("callback failed")
@@ -27,11 +30,11 @@ func TestRunSucceedsOnlyWhenCallbackRanAndSucceeded(t *testing.T) {
 	neverRuns := fakeClient(func(context.Context, func(context.Context) error) error { return nil })
 	neverRunsAndFails := fakeClient(func(context.Context, func(context.Context) error) error { return stopErr })
 	dropsError := fakeClient(func(ctx context.Context, f func(context.Context) error) error {
-		_ = f(ctx) //nolint:errcheck // gotd drops the error once its context ended.
+		discard(f(ctx))
 		return nil
 	})
 	replacesError := fakeClient(func(ctx context.Context, f func(context.Context) error) error {
-		_ = f(ctx) //nolint:errcheck // gotd reports the failure that stopped it instead.
+		discard(f(ctx))
 		return stopErr
 	})
 	wrapsError := fakeClient(func(ctx context.Context, f func(context.Context) error) error {
@@ -80,7 +83,7 @@ func TestRunKeepsCallbackErrorAfterContextEnded(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	dropsError := fakeClient(func(ctx context.Context, f func(context.Context) error) error {
-		_ = f(ctx) //nolint:errcheck // gotd drops the error once its context ended.
+		discard(f(ctx))
 		return nil
 	})
 

@@ -18,9 +18,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gotd/td/bin"
+	"github.com/gotd/td/exchange"
 	"github.com/gotd/td/tg"
+	"github.com/gotd/td/tgerr"
 	"golang.org/x/sys/unix"
 
+	"github.com/teagramhq/teagram-server/internal/mtproto"
 	restoredrill "github.com/teagramhq/teagram-server/test/e2e/restore_drill"
 )
 
@@ -445,6 +449,209 @@ func TestRestoreDrillCheckDeadlineAlwaysFails(t *testing.T) {
 	if result.Category != restoredrill.CategoryTimeout || result.SyntheticSignin != restoredrill.AssertionFail {
 		t.Fatalf("expired sign-in = %q/%q, want timeout/fail", result.Category, result.SyntheticSignin)
 	}
+}
+
+// Here gotd does call the callback, whose RPC then fails because the context
+// ended. gotd drops that error too.
+func TestRestoreDrillCheckFailedCallbackAfterContextEndedNeverPasses(t *testing.T) {
+	type check struct {
+		name      string
+		stalledID uint32
+		run       func(context.Context, string, []byte) restoredrill.Result
+		assertion func(restoredrill.Result) restoredrill.Assertion
+		canceled  restoredrill.Category
+	}
+	checks := []check{
+		{
+			name:      "configuration",
+			stalledID: tg.HelpGetConfigRequestTypeID,
+			run:       restoredrill.CheckConfig,
+			assertion: func(result restoredrill.Result) restoredrill.Assertion { return result.HelpGetConfig },
+			canceled:  restoredrill.CategoryConfigurationInvalid,
+		},
+		{
+			name:      "sign-in",
+			stalledID: tg.AuthSendCodeRequestTypeID,
+			run: func(ctx context.Context, endpoint string, publicKeyPEM []byte) restoredrill.Result {
+				return restoredrill.CheckSignIn(ctx, endpoint, publicKeyPEM, "scratch_user",
+					[]byte("synthetic"), restoredrill.Identity{ID: 1, Username: "scratch_user"})
+			},
+			assertion: func(result restoredrill.Result) restoredrill.Assertion { return result.SyntheticSignin },
+			canceled:  restoredrill.CategoryAuthFailure,
+		},
+	}
+	for _, check := range checks {
+		t.Run(check.name+" canceled", func(t *testing.T) {
+			t.Parallel()
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			endpoint, publicKeyPEM, stalled := stallingDaemon(t, check.stalledID, func(*mtproto.Conn, *mtproto.Request) error {
+				cancel()
+				return nil
+			})
+
+			result := check.run(ctx, endpoint, publicKeyPEM)
+			if !stalled.Load() {
+				t.Fatal("the callback's request never reached the daemon")
+			}
+			if result.Category != check.canceled || check.assertion(result) != restoredrill.AssertionFail {
+				t.Fatalf("result = %q/%q, want %q/fail", result.Category, check.assertion(result), check.canceled)
+			}
+		})
+		t.Run(check.name+" deadline", func(t *testing.T) {
+			t.Parallel()
+			endpoint, publicKeyPEM, stalled := stallingDaemon(t, check.stalledID,
+				func(*mtproto.Conn, *mtproto.Request) error { return nil })
+			// Long enough for the handshake, so the deadline hits inside the callback.
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+
+			result := check.run(ctx, endpoint, publicKeyPEM)
+			if !stalled.Load() {
+				t.Fatal("the callback's request never reached the daemon")
+			}
+			if result.Category != restoredrill.CategoryTimeout || check.assertion(result) != restoredrill.AssertionFail {
+				t.Fatalf("result = %q/%q, want timeout/fail", result.Category, check.assertion(result))
+			}
+		})
+		// The connection takes its socket deadline from the context, so the
+		// callback can fail before the context's own timer has fired.
+		t.Run(check.name+" deadline before timer", func(t *testing.T) {
+			t.Parallel()
+			ctx := newLateTimerContext(t, 20*time.Second)
+			endpoint, publicKeyPEM, stalled := stallingDaemon(t, check.stalledID,
+				func(c *mtproto.Conn, req *mtproto.Request) error {
+					ctx.passed.Store(true)
+					return c.SendErr(req, tgerr.New(500, "INTERNAL"))
+				})
+
+			result := check.run(ctx, endpoint, publicKeyPEM)
+			if !stalled.Load() {
+				t.Fatal("the callback's request never reached the daemon")
+			}
+			if result.Category != restoredrill.CategoryTimeout || check.assertion(result) != restoredrill.AssertionFail {
+				t.Fatalf("result = %q/%q, want timeout/fail", result.Category, check.assertion(result))
+			}
+		})
+	}
+}
+
+// lateTimerContext stands for the moment between a deadline and the firing of
+// the context's timer: Deadline is past while Err is still nil. Sockets take
+// their deadline from the context, so they can fail in that moment.
+type lateTimerContext struct {
+	context.Context
+
+	passed atomic.Bool
+}
+
+// newLateTimerContext expires for real after limit, so that a client which
+// keeps retrying still stops.
+func newLateTimerContext(t *testing.T, limit time.Duration) *lateTimerContext {
+	t.Helper()
+	bounded, cancel := context.WithTimeout(context.Background(), limit)
+	t.Cleanup(cancel)
+	return &lateTimerContext{Context: bounded}
+}
+
+func (c *lateTimerContext) Deadline() (time.Time, bool) {
+	if c.passed.Load() {
+		return time.Now().Add(-time.Millisecond), true
+	}
+	return c.Context.Deadline()
+}
+
+func TestRestoreDrillCheckDeadlinePassedBeforeTimerIsTimeout(t *testing.T) {
+	publicKeyPEM := validTestPublicKeyPEM(t)
+
+	// The deadline passes before the first dial.
+	t.Run("endpoint probe", func(t *testing.T) {
+		ctx := newLateTimerContext(t, 3*time.Second)
+		ctx.passed.Store(true)
+		server := httptest.NewServer(http.NotFoundHandler())
+		defer server.Close()
+		endpoint := "ws://" + strings.TrimPrefix(server.URL, "http://") + "/apiws"
+
+		config := restoredrill.CheckConfig(ctx, endpoint, publicKeyPEM)
+		if config.Category != restoredrill.CategoryTimeout || config.HelpGetConfig != restoredrill.AssertionFail {
+			t.Fatalf("configuration = %q/%q, want timeout/fail", config.Category, config.HelpGetConfig)
+		}
+		signIn := restoredrill.CheckSignIn(ctx, endpoint, publicKeyPEM, "scratch_user",
+			[]byte("synthetic"), restoredrill.Identity{ID: 1, Username: "scratch_user"})
+		if signIn.Category != restoredrill.CategoryTimeout || signIn.SyntheticSignin != restoredrill.AssertionFail {
+			t.Fatalf("sign-in = %q/%q, want timeout/fail", signIn.Category, signIn.SyntheticSignin)
+		}
+	})
+
+	// The connection drops as the deadline passes, which is no connection fault.
+	t.Run("connection setup", func(t *testing.T) {
+		ctx := newLateTimerContext(t, 3*time.Second)
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			ctx.passed.Store(true)
+			w.WriteHeader(http.StatusBadRequest)
+		}))
+		defer server.Close()
+
+		result := restoredrill.CheckConfig(ctx, "ws://"+strings.TrimPrefix(server.URL, "http://")+"/apiws", publicKeyPEM)
+		if result.Category != restoredrill.CategoryTimeout || result.HelpGetConfig != restoredrill.AssertionFail {
+			t.Fatalf("result = %q/%q, want timeout/fail", result.Category, result.HelpGetConfig)
+		}
+	})
+}
+
+// stallingDaemon completes the MTProto handshake and connection setup, then
+// leaves the stalledID request to onStall.
+func stallingDaemon(t *testing.T, stalledID uint32,
+	onStall mtproto.HandlerFunc) (string, []byte, *atomic.Bool) {
+	t.Helper()
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatalf("generate daemon key: %v", err)
+	}
+	der, err := x509.MarshalPKIXPublicKey(&key.PublicKey)
+	if err != nil {
+		t.Fatalf("encode daemon key: %v", err)
+	}
+	listener, err := (&net.ListenConfig{}).Listen(context.Background(), "tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	stalled := &atomic.Bool{}
+	handler := mtproto.HandlerFunc(func(c *mtproto.Conn, req *mtproto.Request) error {
+		body := &bin.Buffer{Buf: req.Body.Buf}
+		id, err := body.PeekID()
+		if err != nil {
+			return err
+		}
+		// A client without an update handler wraps every request.
+		if id == tg.InvokeWithoutUpdatesRequestTypeID {
+			body.Skip(bin.Word)
+			if id, err = body.PeekID(); err != nil {
+				return err
+			}
+		}
+		switch id {
+		case tg.InvokeWithLayerRequestTypeID:
+			// The client is ready once this is answered.
+			return c.SendResult(req, &tg.Config{ThisDC: 2})
+		case stalledID:
+			stalled.Store(true)
+			return onStall(c, req)
+		}
+		return nil
+	})
+	server := mtproto.New(exchange.PrivateKey{RSA: key}, 2, mtproto.NewMemoryAuthKeyStore(), handler, nil)
+	ctx, stop := context.WithCancel(context.Background())
+	served := make(chan error, 1)
+	go func() { served <- server.ServeWebSocket(ctx, listener) }()
+	t.Cleanup(func() {
+		stop()
+		if err := <-served; err != nil {
+			t.Errorf("serve: %v", err)
+		}
+	})
+	return "ws://" + listener.Addr().String() + "/apiws",
+		pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: der}), stalled
 }
 
 func invocationForEndpoint(endpoint string) restoredrill.Invocation {

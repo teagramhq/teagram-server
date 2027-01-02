@@ -140,6 +140,15 @@ func (capture *connectionErrorCapture) record(err error) {
 	}
 }
 
+// recordUntilDeadline ignores a connection that the expired deadline closed.
+func (capture *connectionErrorCapture) recordUntilDeadline(ctx context.Context) func(error) {
+	return func(err error) {
+		if !deadlineExpired(ctx) {
+			capture.record(err)
+		}
+	}
+}
+
 func (capture *connectionErrorCapture) get() error {
 	capture.mu.Lock()
 	defer capture.mu.Unlock()
@@ -213,7 +222,7 @@ func CheckConfig(parent context.Context, endpoint string, publicKeyPEM []byte) R
 		return result
 	}
 	if err := probeLoopback(ctx, endpoint); err != nil {
-		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		if deadlineExpired(ctx) {
 			result.Category = CategoryTimeout
 			result.HelpGetConfig = AssertionFail
 		} else {
@@ -223,7 +232,7 @@ func CheckConfig(parent context.Context, endpoint string, publicKeyPEM []byte) R
 	}
 
 	connectionError := &connectionErrorCapture{}
-	client, sessionStore, err := newPinnedClient(endpoint, key, connectionError.record)
+	client, sessionStore, err := newPinnedClient(endpoint, key, connectionError.recordUntilDeadline(ctx))
 	if err != nil {
 		result.Category = CategoryConnectionFailure
 		return result
@@ -239,7 +248,7 @@ func CheckConfig(parent context.Context, endpoint string, publicKeyPEM []byte) R
 		return nil
 	})
 	if err != nil {
-		if errors.Is(ctx.Err(), context.DeadlineExceeded) && (entered || connectionError.get() == nil) {
+		if deadlineExpired(ctx) && (entered || connectionError.get() == nil) {
 			result.Category = CategoryTimeout
 			result.HelpGetConfig = AssertionFail
 			return result
@@ -283,7 +292,7 @@ func CheckSignIn(parent context.Context, endpoint string, publicKeyPEM []byte, u
 		return result
 	}
 	if err := probeLoopback(ctx, endpoint); err != nil {
-		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		if deadlineExpired(ctx) {
 			result.Category = CategoryTimeout
 			result.SyntheticSignin = AssertionFail
 		} else {
@@ -295,7 +304,7 @@ func CheckSignIn(parent context.Context, endpoint string, publicKeyPEM []byte, u
 	secret := append([]byte(nil), password...)
 	defer clear(secret)
 	connectionError := &connectionErrorCapture{}
-	client, sessionStore, err := newPinnedClient(endpoint, key, connectionError.record)
+	client, sessionStore, err := newPinnedClient(endpoint, key, connectionError.recordUntilDeadline(ctx))
 	if err != nil {
 		result.Category = CategoryConnectionFailure
 		return result
@@ -307,7 +316,7 @@ func CheckSignIn(parent context.Context, endpoint string, publicKeyPEM []byte, u
 		return signIn(ctx, client, username, secret, expected)
 	})
 	if err != nil {
-		if errors.Is(ctx.Err(), context.DeadlineExceeded) && (entered || connectionError.get() == nil) {
+		if deadlineExpired(ctx) && (entered || connectionError.get() == nil) {
 			result.Category = CategoryTimeout
 			result.SyntheticSignin = AssertionFail
 			return result
@@ -414,6 +423,16 @@ func boundedContext(parent context.Context) (context.Context, context.CancelFunc
 		parent = context.Background()
 	}
 	return context.WithTimeout(parent, checkTimeout)
+}
+
+// deadlineExpired also asks the clock: sockets take their deadline from ctx, so
+// they can fail before the timer that sets ctx.Err has fired.
+func deadlineExpired(ctx context.Context) bool {
+	if err := ctx.Err(); err != nil {
+		return errors.Is(err, context.DeadlineExceeded)
+	}
+	deadline, ok := ctx.Deadline()
+	return ok && !time.Now().Before(deadline)
 }
 
 func validLoopbackEndpoint(endpoint string) bool {
