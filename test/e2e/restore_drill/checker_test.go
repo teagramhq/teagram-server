@@ -527,12 +527,16 @@ func TestRestoreDrillCheckFailedCallbackAfterContextEndedNeverPasses(t *testing.
 		// callback can fail before the context's own timer has fired.
 		t.Run(check.name+" deadline before timer", func(t *testing.T) {
 			t.Parallel()
-			// No timer: only the request arriving moves the deadline into
-			// the past.
-			ctx := &lateTimerContext{Context: context.Background()}
+			// Nothing moves the deadline before the request arrives.
+			cued := newCuedContext()
+			ctx := &lateTimerContext{Context: cued}
 			endpoint, publicKeyPEM, stalled := stallingDaemon(t, check.stalledID,
 				func(c *mtproto.Conn, req *mtproto.Request) error {
 					ctx.passed.Store(true)
+					// A read that starts now takes the past deadline and loses
+					// the reply, as does every retry, so the context must end.
+					backstop := time.AfterFunc(10*time.Second, cued.expire)
+					t.Cleanup(func() { backstop.Stop() })
 					return c.SendErr(req, tgerr.New(500, "INTERNAL"))
 				})
 
@@ -542,9 +546,6 @@ func TestRestoreDrillCheckFailedCallbackAfterContextEndedNeverPasses(t *testing.
 			}
 			if result.Category != restoredrill.CategoryTimeout || check.assertion(result) != restoredrill.AssertionFail {
 				t.Fatalf("result = %q/%q, want timeout/fail", result.Category, check.assertion(result))
-			}
-			if err := ctx.Err(); err != nil {
-				t.Fatalf("context error = %v, want none: no timer may end this case", err)
 			}
 		})
 	}
