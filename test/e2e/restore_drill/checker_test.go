@@ -482,6 +482,10 @@ func TestRestoreDrillCheckFailedCallbackAfterContextEndedNeverPasses(t *testing.
 			canceled:  restoredrill.CategoryAuthFailure,
 		},
 	}
+	// No time limit may cover the handshake, which a busy host can stretch
+	// without bound: not gotd's limit on a connection attempt, set here, nor
+	// the checker's own, removed by unbounded.
+	restoredrill.SetDialTimeout(t, time.Hour)
 	for _, check := range checks {
 		t.Run(check.name+" canceled", func(t *testing.T) {
 			t.Parallel()
@@ -492,7 +496,7 @@ func TestRestoreDrillCheckFailedCallbackAfterContextEndedNeverPasses(t *testing.
 				return nil
 			})
 
-			result := check.run(ctx, endpoint, publicKeyPEM)
+			result := check.run(unbounded(ctx), endpoint, publicKeyPEM)
 			if !stalled.Load() {
 				t.Fatal("the callback's request never reached the daemon")
 			}
@@ -503,7 +507,7 @@ func TestRestoreDrillCheckFailedCallbackAfterContextEndedNeverPasses(t *testing.
 		t.Run(check.name+" deadline", func(t *testing.T) {
 			t.Parallel()
 			// Expires once the request is in, so the deadline hits inside the
-			// callback however slow the handshake is.
+			// callback.
 			ctx := newCuedContext()
 			endpoint, publicKeyPEM, stalled := stallingDaemon(t, check.stalledID,
 				func(*mtproto.Conn, *mtproto.Request) error {
@@ -511,7 +515,7 @@ func TestRestoreDrillCheckFailedCallbackAfterContextEndedNeverPasses(t *testing.
 					return nil
 				})
 
-			result := check.run(ctx, endpoint, publicKeyPEM)
+			result := check.run(unbounded(ctx), endpoint, publicKeyPEM)
 			if !stalled.Load() {
 				t.Fatal("the callback's request never reached the daemon")
 			}
@@ -523,25 +527,48 @@ func TestRestoreDrillCheckFailedCallbackAfterContextEndedNeverPasses(t *testing.
 		// callback can fail before the context's own timer has fired.
 		t.Run(check.name+" deadline before timer", func(t *testing.T) {
 			t.Parallel()
-			var ctx *lateTimerContext
+			// No timer: only the request arriving moves the deadline into
+			// the past.
+			ctx := &lateTimerContext{Context: context.Background()}
 			endpoint, publicKeyPEM, stalled := stallingDaemon(t, check.stalledID,
 				func(c *mtproto.Conn, req *mtproto.Request) error {
 					ctx.passed.Store(true)
 					return c.SendErr(req, tgerr.New(500, "INTERNAL"))
 				})
-			// The checker's own bound, so no shorter one can run out during the
-			// handshake. Started after the daemon's key is generated.
-			ctx = newLateTimerContext(t, restoredrill.CheckTimeout)
 
-			result := check.run(ctx, endpoint, publicKeyPEM)
+			result := check.run(unbounded(ctx), endpoint, publicKeyPEM)
 			if !stalled.Load() {
 				t.Fatal("the callback's request never reached the daemon")
 			}
 			if result.Category != restoredrill.CategoryTimeout || check.assertion(result) != restoredrill.AssertionFail {
 				t.Fatalf("result = %q/%q, want timeout/fail", result.Category, check.assertion(result))
 			}
+			if err := ctx.Err(); err != nil {
+				t.Fatalf("context error = %v, want none: no timer may end this case", err)
+			}
 		})
 	}
+}
+
+// unboundedContext keeps the checker from putting its time limit on a context.
+type unboundedContext struct {
+	context.Context
+
+	asked atomic.Bool
+}
+
+func unbounded(parent context.Context) context.Context {
+	return &unboundedContext{Context: parent}
+}
+
+// Deadline answers the first call, made by the context.WithTimeout that adds the
+// checker's limit, with an earlier deadline, so that no timer is started. The
+// zero time means no deadline to a socket. Later calls see the parent's.
+func (c *unboundedContext) Deadline() (time.Time, bool) {
+	if c.asked.CompareAndSwap(false, true) {
+		return time.Time{}, true
+	}
+	return c.Context.Deadline()
 }
 
 // cuedContext is a context whose deadline passes when expire is called.
