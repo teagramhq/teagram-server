@@ -18,6 +18,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/coder/websocket"
 	"github.com/gotd/td/bin"
 	"github.com/gotd/td/exchange"
 	"github.com/gotd/td/tg"
@@ -597,6 +598,78 @@ func TestRestoreDrillCheckDeadlinePassedBeforeTimerIsTimeout(t *testing.T) {
 			t.Fatalf("result = %q/%q, want timeout/fail", result.Category, result.HelpGetConfig)
 		}
 	})
+}
+
+// gotd gives up on a connection attempt before the checker's own deadline does,
+// which says nothing about the connection.
+func TestRestoreDrillCheckDialTimeoutBeforeDeadlineIsTimeout(t *testing.T) {
+	restoredrill.SetDialTimeout(t, 200*time.Millisecond)
+	publicKeyPEM := validTestPublicKeyPEM(t)
+
+	stalls := []struct {
+		name  string
+		serve http.HandlerFunc
+	}{
+		{
+			name: "before the WebSocket upgrade",
+			serve: func(_ http.ResponseWriter, request *http.Request) {
+				<-request.Context().Done()
+			},
+		},
+		{
+			name: "after the WebSocket upgrade",
+			serve: func(w http.ResponseWriter, request *http.Request) {
+				conn, err := websocket.Accept(w, request, &websocket.AcceptOptions{Subprotocols: []string{"binary"}})
+				if err != nil {
+					return
+				}
+				// Reads everything and never answers, until the client leaves.
+				for {
+					if _, _, err := conn.Read(request.Context()); err != nil {
+						return
+					}
+				}
+			},
+		},
+	}
+	for _, stall := range stalls {
+		t.Run(stall.name, func(t *testing.T) {
+			server := httptest.NewServer(stall.serve)
+			defer server.Close()
+			endpoint := "ws://" + strings.TrimPrefix(server.URL, "http://") + "/apiws"
+
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			config := restoredrill.CheckConfig(ctx, endpoint, publicKeyPEM)
+			if config.Category != restoredrill.CategoryTimeout || config.HelpGetConfig != restoredrill.AssertionFail {
+				t.Fatalf("configuration = %q/%q, want timeout/fail", config.Category, config.HelpGetConfig)
+			}
+
+			ctx, cancel = context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			signIn := restoredrill.CheckSignIn(ctx, endpoint, publicKeyPEM, "scratch_user",
+				[]byte("synthetic"), restoredrill.Identity{ID: 1, Username: "scratch_user"})
+			if signIn.Category != restoredrill.CategoryTimeout || signIn.SyntheticSignin != restoredrill.AssertionFail {
+				t.Fatalf("sign-in = %q/%q, want timeout/fail", signIn.Category, signIn.SyntheticSignin)
+			}
+		})
+	}
+}
+
+// A server that refuses the upgrade is a connection fault, however long the
+// client keeps retrying.
+func TestRestoreDrillCheckRejectedUpgradeStaysConnectionFailure(t *testing.T) {
+	server := httptest.NewServer(http.NotFoundHandler())
+	defer server.Close()
+	// Generated first: a slow key generation must not eat the deadline.
+	publicKeyPEM := validTestPublicKeyPEM(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	result := restoredrill.CheckConfig(ctx, "ws://"+strings.TrimPrefix(server.URL, "http://")+"/apiws", publicKeyPEM)
+	if result.Category != restoredrill.CategoryConnectionFailure || result.HelpGetConfig != restoredrill.AssertionFail {
+		t.Fatalf("result = %q/%q, want connection_failure/fail", result.Category, result.HelpGetConfig)
+	}
 }
 
 // stallingDaemon completes the MTProto handshake and connection setup, then

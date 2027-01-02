@@ -44,6 +44,10 @@ const (
 	maxUsernameBytes   = 32
 )
 
+// dialTimeout bounds one connection attempt. Zero keeps gotd's default, which
+// is shorter than checkTimeout.
+var dialTimeout time.Duration
+
 type Phase string
 
 const (
@@ -140,13 +144,27 @@ func (capture *connectionErrorCapture) record(err error) {
 	}
 }
 
-// recordUntilDeadline ignores a connection that the expired deadline closed.
+// recordUntilDeadline ignores a connection that the expired deadline closed, and
+// an attempt that gotd stopped waiting for.
 func (capture *connectionErrorCapture) recordUntilDeadline(ctx context.Context) func(error) {
 	return func(err error) {
-		if !deadlineExpired(ctx) {
+		if !deadlineExpired(ctx) && !attemptAbandoned(err) {
 			capture.record(err)
 		}
 	}
+}
+
+// attemptAbandoned reports an error that only says the wait ended. gotd's dial
+// timeout surfaces as a timeout, or as a cancellation once the WebSocket is up.
+func attemptAbandoned(err error) bool {
+	if errors.Is(err, exchange.ErrKeyFingerprintNotFound) {
+		return false
+	}
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+		return true
+	}
+	network, ok := errors.AsType[net.Error](err)
+	return ok && network.Timeout()
 }
 
 func (capture *connectionErrorCapture) get() error {
@@ -515,8 +533,9 @@ func newPinnedClient(endpoint string, key *rsa.PublicKey, onDead func(error)) (*
 			Options: []tg.DCOption{{ID: 2, IPAddress: parsed.Hostname(), Port: port}},
 			Domains: map[int]string{2: endpoint},
 		},
-		PublicKeys: []telegram.PublicKey{{RSA: key}},
-		OnDead:     onDead,
+		PublicKeys:  []telegram.PublicKey{{RSA: key}},
+		OnDead:      onDead,
+		DialTimeout: dialTimeout,
 		Resolver: dcs.Websocket(dcs.WebsocketOptions{
 			DialOptions: &websocket.DialOptions{
 				HTTPClient: &http.Client{
