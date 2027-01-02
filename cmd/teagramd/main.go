@@ -1174,6 +1174,23 @@ func runAtBlobModePath(log *slog.Logger, blobModePath string) (runErr error) {
 		return err
 	}
 
+	// The journal's writer lock is taken before the database is first touched, so
+	// that a second server on the same journal is refused without reaching it.
+	journal, err := erasure.OpenJournal(cfg.ErasureJournalDir)
+	if err != nil {
+		return err
+	}
+	journalWriter, err := journal.Lock()
+	if err != nil {
+		return err
+	}
+	// Deferred before the store's Close, so it runs after it.
+	defer func() {
+		if releaseErr := journalWriter.Release(); releaseErr != nil {
+			runErr = errors.Join(runErr, releaseErr)
+		}
+	}()
+
 	st, err := store.Open(ctx, cfg.PostgresDSN, cfg.AuthKeyEncKey, store.WithLogger(log),
 		store.WithAuthKeyUnbindLogging(cfg.LogAuthKeyUnbinds), store.WithBlobStore(blobs),
 		store.WithPoolConfig(cfg.PostgresPool),
@@ -1214,11 +1231,7 @@ func runAtBlobModePath(log *slog.Logger, blobModePath string) (runErr error) {
 	}
 	// Before any listener opens: erasures a restore removed are applied again,
 	// and a database that cannot be reconciled with the journal is not served.
-	journal, err := erasure.OpenJournal(cfg.ErasureJournalDir)
-	if err != nil {
-		return err
-	}
-	erasures := erasure.NewService(st, journal, log)
+	erasures := erasure.NewService(st, journalWriter, log)
 	if err := erasures.Recover(ctx); err != nil {
 		return fmt.Errorf("erasure journal gate: %w", err)
 	}

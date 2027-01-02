@@ -13,6 +13,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/teagramhq/teagram-server/internal/erasure"
 	"github.com/teagramhq/teagram-server/internal/pgtest"
 	"github.com/teagramhq/teagram-server/internal/rsakey"
 	"github.com/teagramhq/teagram-server/internal/store"
@@ -191,5 +192,36 @@ func TestBootstrapIdentityRefusesToOverwriteExistingKey(t *testing.T) {
 	}
 	if string(after) != string(before) {
 		t.Fatal("refused bootstrap changed the existing key")
+	}
+}
+
+func TestRunRefusesASecondServerBeforeOpeningTheDatabase(t *testing.T) {
+	keyPath := filepath.Join(t.TempDir(), "server-key.pem")
+	if _, err := rsakey.Bootstrap(keyPath); err != nil {
+		t.Fatalf("create RSA key: %v", err)
+	}
+	setIdentityRunConfig(t, keyPath)
+	// Nothing listens here, so a start that reaches for the database first
+	// fails on the connection instead of the lock.
+	t.Setenv("TG_POSTGRES_DSN", "postgres://nobody@127.0.0.1:1/none?connect_timeout=2")
+	journalDir := filepath.Join(t.TempDir(), "journal")
+	t.Setenv("TG_ERASURE_JOURNAL_DIR", journalDir)
+	journal, err := erasure.OpenJournal(journalDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	held, err := journal.Lock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := held.Release(); err != nil {
+			t.Errorf("release journal: %v", err)
+		}
+	}()
+
+	err = run(slog.New(slog.DiscardHandler))
+	if !errors.Is(err, erasure.ErrJournalInUse) {
+		t.Fatalf("second server = %v, want ErrJournalInUse", err)
 	}
 }

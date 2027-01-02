@@ -90,7 +90,11 @@ func TestErasedAccountStaysErasedAfterDatabaseRestore(t *testing.T) {
 	if err != nil {
 		t.Fatalf("open journal: %v", err)
 	}
-	eraser := erasure.NewService(st, journal, slog.New(slog.DiscardHandler))
+	writer, err := journal.Lock()
+	if err != nil {
+		t.Fatalf("lock journal: %v", err)
+	}
+	eraser := erasure.NewService(st, writer, slog.New(slog.DiscardHandler))
 	if err := eraser.Recover(ctx); err != nil {
 		t.Fatalf("recover: %v", err)
 	}
@@ -102,6 +106,9 @@ func TestErasedAccountStaysErasedAfterDatabaseRestore(t *testing.T) {
 		t.Fatalf("erase: %v", err)
 	}
 	stopEraser()
+	if err := writer.Release(); err != nil {
+		t.Fatalf("release journal: %v", err)
+	}
 	closeFixture(st)
 
 	if count := countRestoredErasures(t, ctx, beforeErase, bob.ID); count != 0 {

@@ -70,15 +70,24 @@ func recoverGate(t *testing.T, dsn, dir string) error {
 	if err != nil {
 		t.Fatalf("open journal: %v", err)
 	}
-	service := erasure.NewService(st, journal, slog.New(slog.DiscardHandler))
-	defer closeService(t, service)
-	return service.Recover(t.Context())
+	writer := lockJournal(t, journal)
+	defer releaseJournal(t, writer)
+	return erasure.NewService(st, writer, slog.New(slog.DiscardHandler)).Recover(t.Context())
 }
 
-func closeService(t *testing.T, service *erasure.Service) {
+func lockJournal(t *testing.T, journal *erasure.Journal) *erasure.WriterLock {
 	t.Helper()
-	if err := service.Close(); err != nil {
-		t.Errorf("close service: %v", err)
+	writer, err := journal.Lock()
+	if err != nil {
+		t.Fatalf("lock journal: %v", err)
+	}
+	return writer
+}
+
+func releaseJournal(t *testing.T, writer *erasure.WriterLock) {
+	t.Helper()
+	if err := writer.Release(); err != nil {
+		t.Errorf("release journal: %v", err)
 	}
 }
 
@@ -101,14 +110,17 @@ func startLogging(t *testing.T, log *slog.Logger, dsn, dir string, opts ...erasu
 	if err != nil {
 		t.Fatalf("open journal: %v", err)
 	}
-	service := erasure.NewService(st, journal, log, opts...)
+	writer := lockJournal(t, journal)
+	service := erasure.NewService(st, writer, log, opts...)
 	if err := service.Recover(t.Context()); err != nil {
+		releaseJournal(t, writer)
 		closeStore(t, st)
 		t.Fatalf("recover: %v", err)
 	}
 	s := &server{t: t, st: st, service: service}
 	stopService, err := service.Start()
 	if err != nil {
+		releaseJournal(t, writer)
 		closeStore(t, st)
 		t.Fatalf("start: %v", err)
 	}
@@ -119,6 +131,7 @@ func startLogging(t *testing.T, log *slog.Logger, dsn, dir string, opts ...erasu
 		}
 		stopped = true
 		stopService()
+		releaseJournal(t, writer)
 		closeStore(t, st)
 	}
 	t.Cleanup(s.stop)
@@ -307,10 +320,8 @@ func TestRecoverRefusesAStartedService(t *testing.T) {
 	if err != nil {
 		t.Fatalf("open journal: %v", err)
 	}
-	second := erasure.NewService(s.st, journal, slog.New(slog.DiscardHandler))
-	defer closeService(t, second)
-	if err := second.Recover(t.Context()); err == nil {
-		t.Fatal("a second service recovered over the journal of a running one")
+	if _, err := journal.Lock(); !errors.Is(err, erasure.ErrJournalInUse) {
+		t.Fatalf("lock beside a running service = %v, want ErrJournalInUse", err)
 	}
 	s.erase(s.user("+15551820001").ID, erasedAt)
 }
@@ -668,8 +679,9 @@ func TestStopDoesNotCancelAHeartbeat(t *testing.T) {
 	if err != nil {
 		t.Fatalf("open journal: %v", err)
 	}
-	service := erasure.NewService(st, journal, slog.New(slog.DiscardHandler))
-	defer closeService(t, service)
+	writer := lockJournal(t, journal)
+	defer releaseJournal(t, writer)
+	service := erasure.NewService(st, writer, slog.New(slog.DiscardHandler))
 	if err := service.Recover(t.Context()); err != nil {
 		t.Fatalf("recover: %v", err)
 	}
@@ -1041,7 +1053,9 @@ func TestEraseAccountBeforeStartFails(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	service := erasure.NewService(st, journal, slog.New(slog.DiscardHandler))
+	writer := lockJournal(t, journal)
+	defer releaseJournal(t, writer)
+	service := erasure.NewService(st, writer, slog.New(slog.DiscardHandler))
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 	if err := service.EraseAccount(ctx, 1, erasedAt); err == nil || errors.Is(err, context.DeadlineExceeded) {
@@ -1203,7 +1217,8 @@ func TestOneServiceWritesAJournal(t *testing.T) {
 	}
 	st := openStore(t, dsn)
 	t.Cleanup(func() { closeStore(t, st) })
-	first := erasure.NewService(st, journal, slog.New(slog.DiscardHandler), erasure.WithBeatInterval(time.Hour))
+	writer := lockJournal(t, journal)
+	first := erasure.NewService(st, writer, slog.New(slog.DiscardHandler), erasure.WithBeatInterval(time.Hour))
 	if err := first.Recover(t.Context()); err != nil {
 		t.Fatal(err)
 	}
@@ -1221,23 +1236,16 @@ func TestOneServiceWritesAJournal(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// A second service must not get to the file while the first may still take
+	// A second writer must not get to the file while the first may still take
 	// back an append of its own.
-	// It shares the store, as SQLite lets only one open the database.
-	second := func() error {
+	refused := func() {
 		t.Helper()
 		other, err := erasure.OpenJournal(dir)
 		if err != nil {
 			t.Fatal(err)
 		}
-		service := erasure.NewService(st, other, slog.New(slog.DiscardHandler))
-		defer closeService(t, service)
-		return service.Recover(t.Context())
-	}
-	refused := func() {
-		t.Helper()
-		if err := second(); !errors.Is(err, erasure.ErrJournalInUse) {
-			t.Fatalf("second service recover = %v, want ErrJournalInUse", err)
+		if _, err := other.Lock(); !errors.Is(err, erasure.ErrJournalInUse) {
+			t.Fatalf("second writer lock = %v, want ErrJournalInUse", err)
 		}
 	}
 	refused()
@@ -1256,8 +1264,12 @@ func TestOneServiceWritesAJournal(t *testing.T) {
 	}
 	stop()
 
-	// Stopping the first one hands the journal over, with both records.
-	if err := second(); err != nil {
+	// Stopping the first one and releasing its lock hands the journal over, with
+	// both records.
+	releaseJournal(t, writer)
+	next := lockJournal(t, journal)
+	defer releaseJournal(t, next)
+	if err := erasure.NewService(st, next, slog.New(slog.DiscardHandler)).Recover(t.Context()); err != nil {
 		t.Fatal(err)
 	}
 	if got := journalRecords(t, dir); len(got) != 2 {
@@ -1403,8 +1415,9 @@ func TestRecoverSyncsARecordBeforeReplayingIt(t *testing.T) {
 	}
 	failure := errors.New("sync failed")
 	erasure.SetSync(journal, func(*os.File) error { return failure })
-	service := erasure.NewService(st, journal, slog.New(slog.DiscardHandler))
-	defer closeService(t, service)
+	writer := lockJournal(t, journal)
+	defer releaseJournal(t, writer)
+	service := erasure.NewService(st, writer, slog.New(slog.DiscardHandler))
 	if err := service.Recover(t.Context()); !errors.Is(err, failure) {
 		t.Fatalf("recover = %v, want the sync failure", err)
 	}

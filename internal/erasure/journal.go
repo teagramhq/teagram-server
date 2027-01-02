@@ -133,10 +133,17 @@ func (j *Journal) usable() error {
 
 func (j *Journal) path() string { return filepath.Join(j.dir, JournalFile) }
 
-// lock takes the writer lock until the returned function is called. A failed
-// append is taken back by truncating, which would discard what a second writer
-// had appended and acknowledged meanwhile. It never waits.
-func (j *Journal) lock() (unlock func() error, err error) {
+// WriterLock is a journal's writer lock, held.
+type WriterLock struct {
+	journal *Journal
+	file    *os.File
+}
+
+// Lock takes the writer lock, which a server or a reseed must hold before it
+// first touches the database. A failed append is taken back by truncating, which
+// would discard what a second writer had appended and acknowledged meanwhile. It
+// never waits.
+func (j *Journal) Lock() (*WriterLock, error) {
 	if err := j.usable(); err != nil {
 		return nil, err
 	}
@@ -150,28 +157,12 @@ func (j *Journal) lock() (unlock func() error, err error) {
 		}
 		return nil, errors.Join(fmt.Errorf("erasure journal: take the writer lock: %w", err), file.Close())
 	}
-	return file.Close, nil
-}
-
-// WriterLock is a journal's writer lock, held.
-type WriterLock struct {
-	journal *Journal
-	release func() error
-}
-
-// Lock takes the writer lock for a reseed, which must hold it before it first
-// touches the database. It never waits.
-func (j *Journal) Lock() (*WriterLock, error) {
-	release, err := j.lock()
-	if err != nil {
-		return nil, err
-	}
-	return &WriterLock{journal: j, release: release}, nil
+	return &WriterLock{journal: j, file: file}, nil
 }
 
 // Release gives the lock up.
 func (l *WriterLock) Release() error {
-	if err := l.release(); err != nil {
+	if err := l.file.Close(); err != nil {
 		return fmt.Errorf("erasure journal: release the writer lock: %w", err)
 	}
 	return nil

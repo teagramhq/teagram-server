@@ -113,13 +113,17 @@ func TestRunCommandMaintenanceReseedRefusesBeforeOpeningTheDatabase(t *testing.T
 	if err != nil {
 		t.Fatal(err)
 	}
-	running := erasure.NewService(st, journal, slog.New(slog.DiscardHandler))
+	held, err := journal.Lock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	running := erasure.NewService(st, held, slog.New(slog.DiscardHandler))
 	if err := running.Recover(t.Context()); err != nil {
 		t.Fatalf("recover: %v", err)
 	}
 	defer func() {
-		if err := running.Close(); err != nil {
-			t.Errorf("close service: %v", err)
+		if err := held.Release(); err != nil {
+			t.Errorf("release journal: %v", err)
 		}
 	}()
 

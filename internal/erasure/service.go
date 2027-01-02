@@ -65,8 +65,8 @@ type Service struct {
 	failed   chan error
 	stopped  chan struct{}
 	started  atomic.Bool
-	// unlock releases the journal's writer lock, held from Recover to Close.
-	unlock func() error
+	// recovered is set by a Recover that succeeded.
+	recovered bool
 
 	// Owned by the flusher goroutine.
 	breakerOpen bool
@@ -80,12 +80,12 @@ type eraseRequest struct {
 	reply     chan error
 }
 
-// NewService returns a service over st and journal. Call Recover, then Start,
-// and Close if Start is never reached.
-func NewService(st *store.Store, journal *Journal, log *slog.Logger, opts ...Option) *Service {
+// NewService returns a service over st and the journal writer holds. Call
+// Recover, then Start. The caller releases writer once the service has stopped.
+func NewService(st *store.Store, writer *WriterLock, log *slog.Logger, opts ...Option) *Service {
 	s := &Service{
 		st:           st,
-		journal:      journal,
+		journal:      writer.journal,
 		log:          log,
 		beatInterval: DefaultBeatInterval,
 		requests:     make(chan eraseRequest),
@@ -102,30 +102,17 @@ func NewService(st *store.Store, journal *Journal, log *slog.Logger, opts ...Opt
 // listener opens. It flushes pending records, replays the ones a restore removed
 // from the database, and records when a restore was detected or could not be
 // ruled out. An error means the two cannot be reconciled and the server must not
-// start. The service holds the journal from then on, so a second one cannot
-// recover over the same directory.
-func (s *Service) Recover(ctx context.Context) (err error) {
-	// The flusher owns the journal from Start on. This returns before the
-	// deferred Close, which would take the writer lock from under it.
+// start.
+func (s *Service) Recover(ctx context.Context) error {
+	// The flusher owns the journal from Start on.
 	if s.started.Load() {
 		return errAlreadyStarted
 	}
+	s.recovered = false
 	// First, so nothing is written where the database might be.
 	if err := s.journal.rejectDatabase(s.st.SQLiteFile()); err != nil {
 		return err
 	}
-	if s.unlock == nil {
-		unlock, err := s.journal.lock()
-		if err != nil {
-			return err
-		}
-		s.unlock = unlock
-	}
-	defer func() {
-		if err != nil {
-			err = errors.Join(err, s.Close())
-		}
-	}()
 	// Read the heartbeat file before the database and the database before the
 	// journal: each is written in the opposite order.
 	fileBeat, err := s.journal.readBeat()
@@ -230,26 +217,17 @@ func (s *Service) Recover(ctx context.Context) (err error) {
 	if err := s.st.RaiseAccountErasureBeat(ctx, beat); err != nil {
 		return err
 	}
-	return s.journal.writeBeat(beat)
-}
-
-// Close releases the journal. The function Start returns does it too.
-func (s *Service) Close() error {
-	if s.unlock == nil {
-		return nil
+	if err := s.journal.writeBeat(beat); err != nil {
+		return err
 	}
-	unlock := s.unlock
-	s.unlock = nil
-	if err := unlock(); err != nil {
-		return fmt.Errorf("erasure journal: release the writer lock: %w", err)
-	}
+	s.recovered = true
 	return nil
 }
 
 // Start runs the flusher until the returned function is called. A service
 // starts once, after Recover.
 func (s *Service) Start() (stop func(), err error) {
-	if s.unlock == nil {
+	if !s.recovered {
 		return nil, errNotRecovered
 	}
 	if !s.started.CompareAndSwap(false, true) {
@@ -260,9 +238,6 @@ func (s *Service) Start() (stop func(), err error) {
 	return sync.OnceFunc(func() {
 		cancel()
 		<-s.stopped
-		if err := s.Close(); err != nil {
-			s.log.Error("close the erasure service", "err", err)
-		}
 	}), nil
 }
 
