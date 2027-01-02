@@ -43,6 +43,9 @@ openssl rand -hex 24 > "$tmp_dir/password"
 chmod 0600 "$tmp_dir/username" "$tmp_dir/password"
 
 kubectl apply --filename deploy/k8s/test-postgres-backup-account-job.yaml >/dev/null
+# The job controller creates the pod after apply returns.
+kubectl wait --for=create pod --selector=job-name=postgres-backup-account-seed \
+  --namespace teagram --timeout=180s >/dev/null
 account_pod="$(kubectl get pods --namespace teagram \
   --selector=job-name=postgres-backup-account-seed \
   --output 'jsonpath={.items[0].metadata.name}')"

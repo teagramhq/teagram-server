@@ -13,7 +13,9 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -481,6 +483,11 @@ func TestRestoreDrillCheckFailedCallbackAfterContextEndedNeverPasses(t *testing.
 			canceled:  restoredrill.CategoryAuthFailure,
 		},
 	}
+	// No limit of its own may cover the handshake, which a busy host can stretch
+	// without bound: not gotd's limit on a connection attempt, set here, nor
+	// the checker's, removed by unbounded. Only the -timeout of go test does,
+	// through runCheck.
+	restoredrill.SetDialTimeout(t, time.Hour)
 	for _, check := range checks {
 		t.Run(check.name+" canceled", func(t *testing.T) {
 			t.Parallel()
@@ -491,7 +498,7 @@ func TestRestoreDrillCheckFailedCallbackAfterContextEndedNeverPasses(t *testing.
 				return nil
 			})
 
-			result := check.run(ctx, endpoint, publicKeyPEM)
+			result := runCheck(t, check.run, unbounded(t, ctx), endpoint, publicKeyPEM)
 			if !stalled.Load() {
 				t.Fatal("the callback's request never reached the daemon")
 			}
@@ -501,13 +508,16 @@ func TestRestoreDrillCheckFailedCallbackAfterContextEndedNeverPasses(t *testing.
 		})
 		t.Run(check.name+" deadline", func(t *testing.T) {
 			t.Parallel()
+			// Expires once the request is in, so the deadline hits inside the
+			// callback.
+			ctx := newCuedContext()
 			endpoint, publicKeyPEM, stalled := stallingDaemon(t, check.stalledID,
-				func(*mtproto.Conn, *mtproto.Request) error { return nil })
-			// Long enough for the handshake, so the deadline hits inside the callback.
-			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-			defer cancel()
+				func(*mtproto.Conn, *mtproto.Request) error {
+					ctx.expire()
+					return nil
+				})
 
-			result := check.run(ctx, endpoint, publicKeyPEM)
+			result := runCheck(t, check.run, unbounded(t, ctx), endpoint, publicKeyPEM)
 			if !stalled.Load() {
 				t.Fatal("the callback's request never reached the daemon")
 			}
@@ -517,23 +527,146 @@ func TestRestoreDrillCheckFailedCallbackAfterContextEndedNeverPasses(t *testing.
 		})
 		// The connection takes its socket deadline from the context, so the
 		// callback can fail before the context's own timer has fired.
-		t.Run(check.name+" deadline before timer", func(t *testing.T) {
-			t.Parallel()
-			ctx := newLateTimerContext(t, 20*time.Second)
-			endpoint, publicKeyPEM, stalled := stallingDaemon(t, check.stalledID,
-				func(c *mtproto.Conn, req *mtproto.Request) error {
-					ctx.passed.Store(true)
+		for _, late := range []struct {
+			name      string
+			answer    mtproto.HandlerFunc
+			replyLost bool
+		}{
+			{
+				name: " deadline before timer",
+				answer: func(c *mtproto.Conn, req *mtproto.Request) error {
 					return c.SendErr(req, tgerr.New(500, "INTERNAL"))
-				})
+				},
+			},
+			// The connection drops before the request is acknowledged, so the
+			// client retries it until the context ends: only the backstop does.
+			{
+				name:      " deadline before timer, reply lost",
+				answer:    func(c *mtproto.Conn, _ *mtproto.Request) error { return c.Close() },
+				replyLost: true,
+			},
+		} {
+			t.Run(check.name+late.name, func(t *testing.T) {
+				t.Parallel()
+				// Nothing moves the deadline before the request arrives.
+				cued := newCuedContext()
+				ctx := &lateTimerContext{Context: cued}
+				endpoint, publicKeyPEM, stalled := stallingDaemon(t, check.stalledID,
+					func(c *mtproto.Conn, req *mtproto.Request) error {
+						ctx.passed.Store(true)
+						// A read that starts now takes the past deadline and loses
+						// the reply, as does every retry, so the context must end.
+						backstop := time.AfterFunc(10*time.Second, cued.expire)
+						t.Cleanup(func() { backstop.Stop() })
+						return late.answer(c, req)
+					})
 
-			result := check.run(ctx, endpoint, publicKeyPEM)
-			if !stalled.Load() {
-				t.Fatal("the callback's request never reached the daemon")
-			}
-			if result.Category != restoredrill.CategoryTimeout || check.assertion(result) != restoredrill.AssertionFail {
-				t.Fatalf("result = %q/%q, want timeout/fail", result.Category, check.assertion(result))
-			}
-		})
+				result := runCheck(t, check.run, unbounded(t, ctx), endpoint, publicKeyPEM)
+				if !stalled.Load() {
+					t.Fatal("the callback's request never reached the daemon")
+				}
+				if result.Category != restoredrill.CategoryTimeout || check.assertion(result) != restoredrill.AssertionFail {
+					t.Fatalf("result = %q/%q, want timeout/fail", result.Category, check.assertion(result))
+				}
+				if late.replyLost && cued.Err() == nil {
+					t.Fatal("the call ended before the backstop expired the context")
+				}
+			})
+		}
+	}
+}
+
+// runCheck returns the check's result. It fails the test if the check is still
+// running when a tenth of go test's remaining time is left, so that a request
+// which never arrives is reported by case. It leaves ctx alone, because only the
+// case may end it, and a handshake would outlive it anyway.
+func runCheck(t *testing.T, run func(context.Context, string, []byte) restoredrill.Result,
+	ctx context.Context, endpoint string, publicKeyPEM []byte) restoredrill.Result {
+	t.Helper()
+	deadline, ok := t.Deadline()
+	if !ok {
+		return run(ctx, endpoint, publicKeyPEM)
+	}
+	done := make(chan restoredrill.Result, 1)
+	go func() { done <- run(ctx, endpoint, publicKeyPEM) }()
+	select {
+	case result := <-done:
+		return result
+	case <-time.After(time.Until(deadline) * 9 / 10):
+		t.Fatal("the check was still running as go test was about to time out")
+		return restoredrill.Result{}
+	}
+}
+
+// unboundedContext keeps the checker from putting its time limit on a context.
+type unboundedContext struct {
+	context.Context
+
+	asked   atomic.Bool
+	limited atomic.Bool
+}
+
+// unbounded fails the test if the checker's limit was not the first to read the
+// deadline, because the limit then stays. The coupling to the name
+// boundedContext and to that order is intended.
+func unbounded(t *testing.T, parent context.Context) context.Context {
+	t.Helper()
+	ctx := &unboundedContext{Context: parent}
+	t.Cleanup(func() {
+		if !ctx.limited.Load() {
+			t.Error("boundedContext was not the first to read the deadline")
+		}
+	})
+	return ctx
+}
+
+// Deadline answers the first call, made by the context.WithTimeout that adds the
+// checker's limit, with an earlier deadline, so that no timer is started. The
+// zero time means no deadline to a socket. Later calls see the parent's.
+func (c *unboundedContext) Deadline() (time.Time, bool) {
+	if c.asked.CompareAndSwap(false, true) {
+		c.limited.Store(calledFrom(".boundedContext"))
+		return time.Time{}, true
+	}
+	return c.Context.Deadline()
+}
+
+// calledFrom reports whether a function with this name suffix is on the stack.
+func calledFrom(suffix string) bool {
+	callers := make([]uintptr, 16)
+	frames := runtime.CallersFrames(callers[:runtime.Callers(2, callers)])
+	for {
+		frame, more := frames.Next()
+		if strings.HasSuffix(frame.Function, suffix) {
+			return true
+		}
+		if !more {
+			return false
+		}
+	}
+}
+
+// cuedContext is a context whose deadline passes when expire is called.
+type cuedContext struct {
+	context.Context
+
+	done   chan struct{}
+	expire func()
+}
+
+func newCuedContext() *cuedContext {
+	done := make(chan struct{})
+	return &cuedContext{Context: context.Background(), done: done, expire: sync.OnceFunc(func() { close(done) })}
+}
+
+func (c *cuedContext) Done() <-chan struct{} { return c.done }
+
+func (c *cuedContext) Err() error {
+	select {
+	case <-c.done:
+		return context.DeadlineExceeded
+	default:
+		return nil
 	}
 }
 
