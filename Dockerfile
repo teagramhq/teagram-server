@@ -125,6 +125,11 @@ ENV TG_RSA_KEY_PATH=/var/lib/teagramd/server_key.pem
 # volume here — a separate one from the key volume.
 ENV TG_BLOB_DIR=/var/lib/teagramd-blobs
 
+# The erasure journal must not be restored along with what it guards. The config
+# default is beside the RSA key, which is on a volume that gets backed up. Mount
+# a volume here, separate from the key volume and left out of restores.
+ENV TG_ERASURE_JOURNAL_DIR=/var/lib/teagramd-erasure-journal
+
 # The generated sticker catalogue is read-only image content and is validated
 # by the server again at startup.
 ENV TG_STICKER_CATALOG_BUNDLE=/usr/share/teagram/sticker-bundle

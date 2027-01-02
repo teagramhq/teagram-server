@@ -41,6 +41,7 @@ import (
 	"github.com/teagramhq/teagram-server/internal/botapi"
 	"github.com/teagramhq/teagram-server/internal/config"
 	"github.com/teagramhq/teagram-server/internal/discovery"
+	"github.com/teagramhq/teagram-server/internal/erasure"
 	"github.com/teagramhq/teagram-server/internal/fleet"
 	"github.com/teagramhq/teagram-server/internal/mtproto"
 	"github.com/teagramhq/teagram-server/internal/peerhash"
@@ -371,7 +372,7 @@ func runMaintenanceCommand(args []string, log *slog.Logger, _ io.Writer, stderr 
 		return maintenanceUsageError()
 	}
 	switch args[0] {
-	case "assign-operator":
+	case "assign-operator", reseedErasureJournal:
 		if len(args) != 1 {
 			return maintenanceUsageError()
 		}
@@ -414,6 +415,25 @@ func runMaintenanceCommand(args []string, log *slog.Logger, _ io.Writer, stderr 
 	// Maintenance commands deliberately do not validate TG_REGISTRATION or
 	// initialize any of the server's listeners, keys, blob backends, or sweeps.
 	ctx := context.Background()
+	// A reseed holds the journal before the database is first touched, so that
+	// one beside a running server is refused without reaching it.
+	var journalWriter *erasure.WriterLock
+	if args[0] == reseedErasureJournal {
+		journal, err := erasure.OpenJournal(cfg.ErasureJournalDir)
+		if err != nil {
+			return err
+		}
+		journalWriter, err = journal.Lock()
+		if err != nil {
+			return err
+		}
+		// Deferred before the store's Close, so it runs after it.
+		defer func() {
+			if releaseErr := journalWriter.Release(); releaseErr != nil {
+				err = errors.Join(err, releaseErr)
+			}
+		}()
+	}
 	storeOptions := []store.Option{
 		store.WithLogger(log),
 		store.WithPoolConfig(cfg.PostgresPool),
@@ -466,6 +486,19 @@ func runMaintenanceCommand(args []string, log *slog.Logger, _ io.Writer, stderr 
 		}
 		return nil
 	}
+	if journalWriter != nil {
+		if _, err := fmt.Fprintf(stderr, "Warning: %s\n", erasure.ReseedWarning); err != nil {
+			return fmt.Errorf("write erasure journal warning: %w", err)
+		}
+		added, err := erasure.Reseed(ctx, st, journalWriter)
+		if err != nil {
+			return fmt.Errorf("reseed erasure journal: %w", err)
+		}
+		if _, err := fmt.Fprintf(stderr, "Erasure journal reseeded: %d records added\n", added); err != nil {
+			return fmt.Errorf("write erasure journal confirmation: %w", err)
+		}
+		return nil
+	}
 	if err := st.AssignOperatorServerAdministrator(ctx); err != nil {
 		return fmt.Errorf("assign operator server administrator: %w", err)
 	}
@@ -475,8 +508,10 @@ func runMaintenanceCommand(args []string, log *slog.Logger, _ io.Writer, stderr 
 	return nil
 }
 
+const reseedErasureJournal = "reseed-erasure-journal"
+
 func maintenanceUsageError() error {
-	return errors.New("usage: teagramd maintenance assign-operator | initialize-channel-post-summaries --channel-id <positive-id> | initialize-channel-post-expiring-summaries [--batch-size <1-1000>] | initialize-message-search-postings [--batch-size <1-1000>]")
+	return errors.New("usage: teagramd maintenance assign-operator | initialize-channel-post-summaries --channel-id <positive-id> | initialize-channel-post-expiring-summaries [--batch-size <1-1000>] | initialize-message-search-postings [--batch-size <1-1000>] | " + reseedErasureJournal)
 }
 
 func writeClientConfigUsage(w io.Writer) error {
@@ -1111,6 +1146,11 @@ func runAtBlobModePath(log *slog.Logger, blobModePath string) (runErr error) {
 	defer stop()
 	stopShutdownWatchdog := startProcessShutdownWatchdog(ctx, processShutdownTimeout)
 	defer stopShutdownWatchdog()
+	// The erasure tripwire shuts down without a signal, so it has its own.
+	trippedCtx, armTripwireDeadline := context.WithCancel(context.Background())
+	stopTripwireWatchdog := startProcessShutdownWatchdog(trippedCtx, processShutdownTimeout)
+	defer armTripwireDeadline()
+	defer stopTripwireWatchdog()
 	serviceCtx, cancelService := context.WithCancel(context.Background())
 	defer cancelService()
 
@@ -1133,6 +1173,23 @@ func runAtBlobModePath(log *slog.Logger, blobModePath string) (runErr error) {
 	if err != nil {
 		return err
 	}
+
+	// The journal's writer lock is taken before the database is first touched, so
+	// that a second server on the same journal is refused without reaching it.
+	journal, err := erasure.OpenJournal(cfg.ErasureJournalDir)
+	if err != nil {
+		return err
+	}
+	journalWriter, err := journal.Lock()
+	if err != nil {
+		return err
+	}
+	// Deferred before the store's Close, so it runs after it.
+	defer func() {
+		if releaseErr := journalWriter.Release(); releaseErr != nil {
+			runErr = errors.Join(runErr, releaseErr)
+		}
+	}()
 
 	st, err := store.Open(ctx, cfg.PostgresDSN, cfg.AuthKeyEncKey, store.WithLogger(log),
 		store.WithAuthKeyUnbindLogging(cfg.LogAuthKeyUnbinds), store.WithBlobStore(blobs),
@@ -1172,6 +1229,17 @@ func runAtBlobModePath(log *slog.Logger, blobModePath string) (runErr error) {
 		log.Warn("group history still scans expired unswept posts for channels awaiting the expiring-summary rollout; run `teagramd maintenance initialize-channel-post-expiring-summaries` until it reports 0 remaining",
 			"pending_channels", pending)
 	}
+	// Before any listener opens: erasures a restore removed are applied again,
+	// and a database that cannot be reconciled with the journal is not served.
+	erasures := erasure.NewService(st, journalWriter, log)
+	if err := erasures.Recover(ctx); err != nil {
+		return fmt.Errorf("erasure journal gate: %w", err)
+	}
+	stopErasures, err := erasures.Start()
+	if err != nil {
+		return err
+	}
+	defer stopErasures()
 	if err := st.RefreshCatalogSnapshot(ctx); err != nil {
 		// Catalog data is optional for the built-in English behavior. A failed
 		// refresh must not prevent the core server from starting.
@@ -1396,6 +1464,9 @@ func runAtBlobModePath(log *slog.Logger, blobModePath string) (runErr error) {
 		}
 	}()
 
+	// Every HTTP server that admits clients, for the erasure tripwire to close.
+	var httpServers []*http.Server
+
 	// Start the admin HTTP server on a separate listener with login, logout,
 	// CSRF protection, rate limiting, and security headers.
 	if cfg.AdminListenAddr != "" {
@@ -1437,6 +1508,7 @@ func runAtBlobModePath(log *slog.Logger, blobModePath string) (runErr error) {
 		if err != nil {
 			return fmt.Errorf("admin listen: %w", err)
 		}
+		httpServers = append(httpServers, adminSrv)
 		log.Info("admin server listening", "addr", cfg.AdminListenAddr)
 		go func() {
 			if err := adminSrv.Serve(adminLn); err != nil && err != http.ErrServerClosed {
@@ -1467,6 +1539,7 @@ func runAtBlobModePath(log *slog.Logger, blobModePath string) (runErr error) {
 		}
 		botAPILn = botapi.LimitConnectionsPerIP(botAPILn, botapi.DefaultMaxConnectionsPerIP)
 		log.Info("Bot API server listening", "addr", cfg.BotAPIListenAddr)
+		httpServers = append(httpServers, botAPIServer)
 		serveBotAPIServer(botAPIServer, botAPILn, "loopback", log, nil)
 		defer func() {
 			shutdownCtx, cancel := context.WithTimeout(context.Background(), botAPIShutdownTimeout)
@@ -1487,6 +1560,7 @@ func runAtBlobModePath(log *slog.Logger, blobModePath string) (runErr error) {
 		}
 		botAPILn = newPublicBotAPIListener(botAPILn, cfg.BotAPIPublicMaxConnections)
 		log.Info("public Bot API server listening", "addr", cfg.BotAPIPublicListenAddr)
+		httpServers = append(httpServers, botAPIServer)
 		serveBotAPIServer(botAPIServer, botAPILn, "public", log, botAPIErrors)
 		defer func() {
 			shutdownCtx, cancel := context.WithTimeout(context.Background(), botAPIShutdownTimeout)
@@ -1507,6 +1581,7 @@ func runAtBlobModePath(log *slog.Logger, blobModePath string) (runErr error) {
 		}
 		botAPILn = newTailnetBotAPIListener(botAPILn, log)
 		log.Info("tailnet Bot API server listening", "addr", cfg.BotAPITailnetListenAddr)
+		httpServers = append(httpServers, botAPIServer)
 		serveBotAPIServer(botAPIServer, botAPILn, "tailnet", log, botAPIErrors)
 		defer func() {
 			shutdownCtx, cancel := context.WithTimeout(context.Background(), botAPIShutdownTimeout)
@@ -1551,9 +1626,37 @@ func runAtBlobModePath(log *slog.Logger, blobModePath string) (runErr error) {
 		publicWebSocket = newPublicWebSocketListener(cfg, publicLn, publicHandler, publicClientDiscovery)
 	}
 
+	halt := haltAdmission(log, armTripwireDeadline, httpServers)
+	go forwardErasureFailure(serviceCtx, erasures.Failed(), halt, botAPIErrors)
+
 	return serveUntilBotAPIError(ctx, botAPIErrors, func(ctx context.Context) error {
 		return serveMTProto(ctx, server, ln, websocketLn, publicWebSocket)
 	})
+}
+
+// forwardErasureFailure makes the erasure tripwire end serving like a failed
+// listener does, after halt: the process exits non-zero.
+func forwardErasureFailure(ctx context.Context, failed <-chan error, halt func(), failures chan<- error) {
+	select {
+	case err := <-failed:
+		halt()
+		failures <- err
+	case <-ctx.Done():
+	}
+}
+
+// haltAdmission returns a function that starts the shutdown deadline and closes
+// the HTTP servers, listeners and connections alike, without waiting for any
+// drain. The MTProto listeners close when serving is cancelled.
+func haltAdmission(log *slog.Logger, armDeadline func(), servers []*http.Server) func() {
+	return func() {
+		armDeadline()
+		for _, server := range servers {
+			if err := server.Close(); err != nil {
+				log.Error("close HTTP server after the erasure tripwire", "err", err)
+			}
+		}
+	}
 }
 
 func closeStoreOnReturn(log *slog.Logger, closeStore func() error, runErr *error) {

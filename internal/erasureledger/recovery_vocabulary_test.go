@@ -132,6 +132,7 @@ func TestAllocatorReservationClassificationIsClosed(t *testing.T) {
 		"message_fanout_seq", "chat_admin_events_id_seq", "phone_codes_id_seq",
 		"registration_invites_id_seq", "language_catalog_publication_audit_id_seq", "admin_sticker_set_events_id_seq",
 		"browser_acceptance_binding_epoch_seq", "user_sticker_set_reports_id_seq",
+		"account_erasures_seq_seq",
 	}
 	component := []string{
 		"update_state_next_local_id", "update_state_pts",

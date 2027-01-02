@@ -335,7 +335,7 @@ umask 077
 backup_dir="$1"
 install -d -m 0700 "$backup_dir"
 docker exec teagram-postgres pg_dump -U postgres -d teagram --format=custom > "$backup_dir/database.dump"
-tar --numeric-owner -C / -cpf "$backup_dir/files.tar" var/lib/teagram etc/teagram
+tar --numeric-owner --exclude=var/lib/teagram/erasure-journal -C / -cpf "$backup_dir/files.tar" var/lib/teagram etc/teagram
 printf "Backup saved to %s\n" "$backup_dir"' sh "$backup_dir"
 sudo systemctl start teagramd
 trap - EXIT
@@ -354,10 +354,33 @@ sudo docker exec teagram-postgres dropdb --if-exists -U postgres teagram
 sudo docker exec teagram-postgres createdb -U postgres teagram
 sudo sh -c 'docker exec -i teagram-postgres pg_restore -U postgres --exit-on-error --dbname=teagram < "$1"' sh \
   "$backup_dir/database.dump"
-sudo tar --numeric-owner -C / -xpf "$backup_dir/files.tar"
+sudo tar --numeric-owner --exclude=var/lib/teagram/erasure-journal -C / -xpf "$backup_dir/files.tar"
 sudo chown -R teagram:teagram /var/lib/teagram
 sudo systemctl start teagramd
 ```
+
+The account erasure journal stays as it is through every restore: never back it
+up with the files above, restore it, or delete it. The commands above exclude only
+its default path, `/var/lib/teagram/erasure-journal`. If you set
+`TG_ERASURE_JOURNAL_DIR`, it must be outside `/var/lib/teagram` and
+`/etc/teagram`, which `files.tar` holds, and listed in the unit's
+`ReadWritePaths`. On the next start the
+server applies again every account erasure the restored database predates,
+before it accepts a connection. Restore only with `teagramd` stopped, and start a
+release that has the journal afterwards.
+
+If the server refuses to start because the journal and database disagree, keep
+both and read the logged reason. Once `teagramd` has run against a database, a
+missing journal stops the start even if no account was ever erased, including
+when a dump is loaded on a new host. A journal that is missing or behind the database
+has itself lost data: if you keep a copy of its directory apart from the backups
+above, put that back. Never reseed over a record the two hold differently.
+
+Only if no copy of the journal exists, run
+`teagramd maintenance reseed-erasure-journal` as the `teagram` user with the
+service's environment. It appends the database's records and nothing else: an
+erasure that only the lost journal held is never replayed, and that account stays
+un-erased. It refuses to run until the server has been stopped for two minutes.
 
 After restore, check the service status and HTTPS discovery endpoint as above.
 Never delete the Postgres volume as a substitute for restoring a dump.
@@ -386,7 +409,7 @@ umask 077
 backup_dir="$1"
 install -d -m 0700 "$backup_dir"
 docker exec teagram-postgres pg_dump -U postgres -d teagram --format=custom > "$backup_dir/database.dump"
-tar --numeric-owner -C / -cpf "$backup_dir/files.tar" var/lib/teagram etc/teagram
+tar --numeric-owner --exclude=var/lib/teagram/erasure-journal -C / -cpf "$backup_dir/files.tar" var/lib/teagram etc/teagram
 printf "Backup saved to %s\n" "$backup_dir"' sh "$backup_dir"
 # The update keeps teagramd stopped after the backup succeeds.
 sudo cp -p /opt/teagram/bin/teagramd "$backup_dir/teagramd.previous"

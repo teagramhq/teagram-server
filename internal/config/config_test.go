@@ -746,6 +746,26 @@ func TestLoadBlobDir(t *testing.T) {
 	}
 }
 
+func TestLoadErasureJournalDir(t *testing.T) {
+	t.Setenv("TG_POSTGRES_DSN", "postgres://localhost/tg")
+	t.Setenv("TG_AUTHKEY_ENC_KEY", validEncKey)
+	for _, test := range []struct{ rsaKey, dir, want string }{
+		{rsaKey: "", dir: "", want: "erasure-journal"},
+		{rsaKey: "/var/lib/teagram/server_key.pem", dir: "", want: "/var/lib/teagram/erasure-journal"},
+		{rsaKey: "/var/lib/teagram/server_key.pem", dir: "/srv/journal", want: "/srv/journal"},
+	} {
+		t.Setenv("TG_RSA_KEY_PATH", test.rsaKey)
+		t.Setenv("TG_ERASURE_JOURNAL_DIR", test.dir)
+		cfg, err := config.Load(discardLog())
+		if err != nil {
+			t.Fatalf("Load: %v", err)
+		}
+		if cfg.ErasureJournalDir != test.want {
+			t.Errorf("ErasureJournalDir with key %q and dir %q = %q, want %q", test.rsaKey, test.dir, cfg.ErasureJournalDir, test.want)
+		}
+	}
+}
+
 func TestLoadMaxUserStorageBytes(t *testing.T) {
 	t.Setenv("TG_POSTGRES_DSN", "postgres://localhost/tg")
 	t.Setenv("TG_AUTHKEY_ENC_KEY", validEncKey)
