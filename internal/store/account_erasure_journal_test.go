@@ -1,13 +1,11 @@
 package store_test
 
 import (
+	"os"
 	"strings"
 	"testing"
 	"time"
 
-	"github.com/jackc/pgx/v5"
-
-	"github.com/teagramhq/teagram-server/internal/pgtest"
 	"github.com/teagramhq/teagram-server/internal/store"
 )
 
@@ -15,27 +13,25 @@ import (
 // not grow with the erasures already flushed.
 func TestPendingAccountErasuresUseAPartialIndex(t *testing.T) {
 	t.Parallel()
-	pgtest.SkipSQLite(t, "reads the PostgreSQL planner")
 	ctx := t.Context()
-	conn, err := pgx.Connect(ctx, pgtest.DSN(t))
-	if err != nil {
-		t.Fatalf("connect: %v", err)
-	}
-	t.Cleanup(func() {
-		if err := conn.Close(t.Context()); err != nil {
-			t.Logf("close test connection: %v", err)
+	s := open(t)
+	sqliteDialect := os.Getenv("TG_DIALECT") == "sqlite"
+	explain := "EXPLAIN QUERY PLAN "
+	// SQLite picks this plan without statistics. PostgreSQL needs a table worth
+	// indexing.
+	if !sqliteDialect {
+		explain = "EXPLAIN (COSTS OFF) "
+		for _, statement := range []string{
+			`INSERT INTO account_erasures (user_id, deleted_at, flushed)
+			 SELECT n, now(), true FROM generate_series(1, 10000) AS n`,
+			`ANALYZE account_erasures`,
+		} {
+			if _, err := store.StorePool(s).Exec(ctx, statement); err != nil {
+				t.Fatalf("seed flushed erasures: %v", err)
+			}
 		}
-	})
-	if _, err := conn.Exec(ctx, `
-		INSERT INTO account_erasures (user_id, deleted_at, flushed)
-		SELECT n, now(), true FROM generate_series(1, 10000) AS n
-	`); err != nil {
-		t.Fatalf("seed flushed erasures: %v", err)
 	}
-	if _, err := conn.Exec(ctx, `ANALYZE account_erasures`); err != nil {
-		t.Fatalf("analyze erasures: %v", err)
-	}
-	rows, err := conn.Query(ctx, `EXPLAIN (COSTS OFF)
+	rows, err := store.QueryStoreSQLForTest(ctx, s, explain+`
 		SELECT seq, user_id, deleted_at, flushed FROM account_erasures
 		WHERE NOT flushed
 		ORDER BY seq
@@ -43,12 +39,25 @@ func TestPendingAccountErasuresUseAPartialIndex(t *testing.T) {
 	if err != nil {
 		t.Fatalf("explain pending erasures: %v", err)
 	}
-	lines, err := pgx.CollectRows(rows, pgx.RowTo[string])
-	if err != nil {
+	defer rows.Close()
+	var plan strings.Builder
+	for rows.Next() {
+		var line string
+		columns := []any{&line}
+		if sqliteDialect {
+			var id, parent, unused int
+			columns = []any{&id, &parent, &unused, &line}
+		}
+		if err := rows.Scan(columns...); err != nil {
+			t.Fatalf("scan plan: %v", err)
+		}
+		plan.WriteString(line + "\n")
+	}
+	if err := rows.Err(); err != nil {
 		t.Fatalf("read plan: %v", err)
 	}
-	if plan := strings.Join(lines, "\n"); !strings.Contains(plan, "account_erasures_pending_idx") {
-		t.Fatalf("pending erasures are not read through the partial index:\n%s", plan)
+	if !strings.Contains(plan.String(), "account_erasures_pending_idx") {
+		t.Fatalf("pending erasures are not read through the partial index:\n%s", plan.String())
 	}
 }
 
