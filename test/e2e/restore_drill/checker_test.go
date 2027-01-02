@@ -526,29 +526,47 @@ func TestRestoreDrillCheckFailedCallbackAfterContextEndedNeverPasses(t *testing.
 		})
 		// The connection takes its socket deadline from the context, so the
 		// callback can fail before the context's own timer has fired.
-		t.Run(check.name+" deadline before timer", func(t *testing.T) {
-			t.Parallel()
-			// Nothing moves the deadline before the request arrives.
-			cued := newCuedContext()
-			ctx := &lateTimerContext{Context: cued}
-			endpoint, publicKeyPEM, stalled := stallingDaemon(t, check.stalledID,
-				func(c *mtproto.Conn, req *mtproto.Request) error {
-					ctx.passed.Store(true)
-					// A read that starts now takes the past deadline and loses
-					// the reply, as does every retry, so the context must end.
-					backstop := time.AfterFunc(10*time.Second, cued.expire)
-					t.Cleanup(func() { backstop.Stop() })
+		for _, late := range []struct {
+			name   string
+			answer mtproto.HandlerFunc
+		}{
+			{
+				name: " deadline before timer",
+				answer: func(c *mtproto.Conn, req *mtproto.Request) error {
 					return c.SendErr(req, tgerr.New(500, "INTERNAL"))
-				})
+				},
+			},
+			// A dropped connection loses the reply for certain. A request left
+			// unanswered would instead end at gotd's retry limit.
+			{
+				name:   " deadline before timer, reply lost",
+				answer: func(c *mtproto.Conn, _ *mtproto.Request) error { return c.Close() },
+			},
+		} {
+			t.Run(check.name+late.name, func(t *testing.T) {
+				t.Parallel()
+				// Nothing moves the deadline before the request arrives.
+				cued := newCuedContext()
+				ctx := &lateTimerContext{Context: cued}
+				endpoint, publicKeyPEM, stalled := stallingDaemon(t, check.stalledID,
+					func(c *mtproto.Conn, req *mtproto.Request) error {
+						ctx.passed.Store(true)
+						// A read that starts now takes the past deadline and loses
+						// the reply, as does every retry, so the context must end.
+						backstop := time.AfterFunc(10*time.Second, cued.expire)
+						t.Cleanup(func() { backstop.Stop() })
+						return late.answer(c, req)
+					})
 
-			result := check.run(unbounded(t, ctx), endpoint, publicKeyPEM)
-			if !stalled.Load() {
-				t.Fatal("the callback's request never reached the daemon")
-			}
-			if result.Category != restoredrill.CategoryTimeout || check.assertion(result) != restoredrill.AssertionFail {
-				t.Fatalf("result = %q/%q, want timeout/fail", result.Category, check.assertion(result))
-			}
-		})
+				result := check.run(unbounded(t, ctx), endpoint, publicKeyPEM)
+				if !stalled.Load() {
+					t.Fatal("the callback's request never reached the daemon")
+				}
+				if result.Category != restoredrill.CategoryTimeout || check.assertion(result) != restoredrill.AssertionFail {
+					t.Fatalf("result = %q/%q, want timeout/fail", result.Category, check.assertion(result))
+				}
+			})
+		}
 	}
 }
 
