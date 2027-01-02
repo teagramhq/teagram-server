@@ -34,6 +34,7 @@ func dispatchChannelDeleteMessages(
 	key := testKey()
 	transport := &settingsDispatcherTransport{}
 	conn := mtproto.NewTestConn(transport, key)
+	declareCurrentLayer(t, conn)
 	var body bin.Buffer
 	if err := request.Encode(&body); err != nil {
 		return nil, err

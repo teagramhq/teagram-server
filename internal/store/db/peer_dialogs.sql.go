@@ -98,7 +98,7 @@ func (q *Queries) ChatsByIDs(ctx context.Context, chatIds []int64) ([]Chat, erro
 }
 
 const messagesByOwnerLocals = `-- name: MessagesByOwnerLocals :many
-SELECT owner_id, local_id, peer_id, from_id, date, message, out, edit_date, deleted, random_id, peer_local_id, peer_type, fanout_id, action_type, action_user_id, file_id, reply_to_msg_id, fwd_from_id, fwd_date, fwd_channel_id, fwd_channel_post, message_tsv, reply_to_trusted, grouped_id, fwd_post_author, ttl_period, expires_at, entities, sticker_document_id, quote_text, quote_entities, quote_offset FROM messages
+SELECT owner_id, local_id, peer_id, from_id, date, message, out, edit_date, deleted, random_id, peer_local_id, peer_type, fanout_id, action_type, action_user_id, file_id, reply_to_msg_id, fwd_from_id, fwd_date, fwd_channel_id, fwd_channel_post, message_tsv, reply_to_trusted, grouped_id, fwd_post_author, ttl_period, expires_at, entities, sticker_document_id, quote_text, quote_entities, quote_offset, media_kinds FROM messages
 WHERE owner_id = $1::bigint
   AND local_id = ANY($2::bigint[])
   AND deleted = false
@@ -152,6 +152,7 @@ func (q *Queries) MessagesByOwnerLocals(ctx context.Context, arg MessagesByOwner
 			&i.QuoteText,
 			&i.QuoteEntities,
 			&i.QuoteOffset,
+			&i.MediaKinds,
 		); err != nil {
 			return nil, err
 		}
@@ -180,6 +181,7 @@ SELECT
     c.current_photo_file_id AS channel_current_photo_file_id,
     c.current_photo_uploader_id AS channel_current_photo_uploader_id,
     p.role AS member_role,
+    p.admin_change_info AS member_admin_change_info,
     p.banned_until AS member_banned_until,
     p.join_pts AS member_join_pts,
     GREATEST(COALESCE(read_state.read_max_id, 0), p.available_min_id)::bigint AS read_inbox_max_id,
@@ -206,7 +208,12 @@ SELECT
     top.post_author AS top_post_author,
     top.quote_text AS top_quote_text,
     top.quote_entities AS top_quote_entities,
-    top.quote_offset AS top_quote_offset
+    top.quote_offset AS top_quote_offset,
+    top.fwd_from_id AS top_fwd_from_id,
+    top.fwd_date AS top_fwd_date,
+    top.fwd_channel_id AS top_fwd_channel_id,
+    top.fwd_channel_post AS top_fwd_channel_post,
+    top.fwd_post_author AS top_fwd_post_author
 FROM channels c
 JOIN channel_participants p ON p.channel_id = c.id
 JOIN users AS viewer ON viewer.id = p.user_id AND viewer.deleted_at IS NULL
@@ -230,7 +237,12 @@ CROSS JOIN LATERAL (
 LEFT JOIN LATERAL (
     SELECT cm.local_id, cm.from_id, cm.date, cm.message, cm.edit_date,
            cm.random_id, cm.grouped_id, cm.file_id, cm.sticker_document_id, cm.reply_to_msg_id, cm.action_type,
-           cm.ttl_period, cm.post_author, cm.quote_text, cm.quote_entities, cm.quote_offset
+           cm.ttl_period, cm.post_author, cm.quote_text, cm.quote_entities, cm.quote_offset,
+           cm.fwd_from_id,
+           cm.fwd_date,
+           cm.fwd_channel_id,
+           cm.fwd_channel_post,
+           cm.fwd_post_author
     FROM channel_messages cm
     WHERE cm.channel_id = c.id AND cm.deleted = false
       AND cm.local_id > p.available_min_id
@@ -264,6 +276,7 @@ type PeerChannelDialogsForOwnerRow struct {
 	ChannelCurrentPhotoFileID     *int64
 	ChannelCurrentPhotoUploaderID *int64
 	MemberRole                    int16
+	MemberAdminChangeInfo         bool
 	MemberBannedUntil             pgtype.Timestamptz
 	MemberJoinPts                 int64
 	ReadInboxMaxID                int64
@@ -291,6 +304,11 @@ type PeerChannelDialogsForOwnerRow struct {
 	TopQuoteText                  *string
 	TopQuoteEntities              []byte
 	TopQuoteOffset                *int32
+	TopFwdFromID                  *int64
+	TopFwdDate                    pgtype.Timestamptz
+	TopFwdChannelID               *int64
+	TopFwdChannelPost             *int32
+	TopFwdPostAuthor              *string
 }
 
 // PeerChannelDialogsForOwner is the channel counterpart of
@@ -323,6 +341,7 @@ func (q *Queries) PeerChannelDialogsForOwner(ctx context.Context, arg PeerChanne
 			&i.ChannelCurrentPhotoFileID,
 			&i.ChannelCurrentPhotoUploaderID,
 			&i.MemberRole,
+			&i.MemberAdminChangeInfo,
 			&i.MemberBannedUntil,
 			&i.MemberJoinPts,
 			&i.ReadInboxMaxID,
@@ -350,6 +369,11 @@ func (q *Queries) PeerChannelDialogsForOwner(ctx context.Context, arg PeerChanne
 			&i.TopQuoteText,
 			&i.TopQuoteEntities,
 			&i.TopQuoteOffset,
+			&i.TopFwdFromID,
+			&i.TopFwdDate,
+			&i.TopFwdChannelID,
+			&i.TopFwdChannelPost,
+			&i.TopFwdPostAuthor,
 		); err != nil {
 			return nil, err
 		}

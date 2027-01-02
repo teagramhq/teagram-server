@@ -1,0 +1,11 @@
+# source: github.com/telegramdesktop/tdesktop v7.5.3 (2ace1e894515be4cf8c9e9c69347346404effe42), layer 237
+# Telegram/SourceFiles/apiwrap.cpp:1008-1021 (first load, main folder)
+body: { messages.getDialogs flags: 3
+  exclude_pinned: true,
+  folder_id: 0,
+  offset_date: 0,
+  offset_id: 0,
+  offset_peer: { inputPeerEmpty },
+  limit: 20,
+  hash: 0,
+}

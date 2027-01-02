@@ -1547,6 +1547,18 @@ func EditMessageForTest(s *store.Store, userID int64, req *tg.MessagesEditMessag
 	return testHandlers(s).handleEditMessage(&mtproto.Request{Ctx: context.Background(), UserID: userID, Buf: &buf})
 }
 
+// EditMessageForTestWithDemoGeneralChat invokes messages.editMessage with the
+// demo General policies enabled.
+func EditMessageForTestWithDemoGeneralChat(s *store.Store, userID int64, req *tg.MessagesEditMessageRequest) (bin.Encoder, error) {
+	var buf bin.Buffer
+	if err := req.Encode(&buf); err != nil {
+		return nil, err
+	}
+	h := testHandlers(s)
+	h.demoGeneralChatEnabled = true
+	return h.handleEditMessage(&mtproto.Request{Ctx: context.Background(), UserID: userID, Buf: &buf})
+}
+
 // SendVoteForTest invokes messages.sendVote for the caller.
 func SendVoteForTest(s *store.Store, userID int64, req *tg.MessagesSendVoteRequest) (bin.Encoder, error) {
 	return SendVoteForTestWithLimits(s, userID, store.RateLimitConfig{}, req)
@@ -2502,4 +2514,61 @@ func UploadMediaForTestWithPhotoThumbs(
 	h.blobs, h.photoThumbs = blobs, photoThumbs
 	h.maxUserStorageBytes, h.uploadGrantTTL = TestMaxUserStorageBytes, time.Hour
 	return h.handleUploadMedia(&mtproto.Request{Ctx: context.Background(), UserID: userID, Buf: &buf})
+}
+
+// ForwardMessagesForTestWithDemoGeneralChat forwards with the demo General
+// chat's limits switched on.
+func ForwardMessagesForTestWithDemoGeneralChat(s *store.Store, userID int64, req *tg.MessagesForwardMessagesRequest, blobs blob.Store) (bin.Encoder, error) {
+	var buf bin.Buffer
+	if err := req.Encode(&buf); err != nil {
+		return nil, err
+	}
+	h := testHandlers(s)
+	if blobs != nil {
+		h.blobs = blobs
+	}
+	h.demoGeneralChatEnabled = true
+	return h.handleForwardMessages(&mtproto.Request{Ctx: context.Background(), UserID: userID, Buf: &buf})
+}
+
+// SharedDemoGeneralHandlersForTest is SharedHandlersForTest with the demo
+// General chat's limits on, so successive requests share one General lookup.
+func SharedDemoGeneralHandlersForTest(s *store.Store, blobs blob.Store) *handlers {
+	h := testHandlers(s)
+	h.blobs, h.maxUserStorageBytes, h.demoGeneralChatEnabled = blobs, TestMaxUserStorageBytes, true
+	return h
+}
+
+// HandleSendMedia invokes handleSendMedia on the given handler.
+func HandleSendMedia(h *handlers, userID int64, req *tg.MessagesSendMediaRequest) (bin.Encoder, error) {
+	var buf bin.Buffer
+	if err := req.Encode(&buf); err != nil {
+		return nil, err
+	}
+	return h.handleSendMedia(&mtproto.Request{Ctx: context.Background(), UserID: userID, Buf: &buf})
+}
+
+// HandleForwardMessages invokes handleForwardMessages on the given handler.
+func HandleForwardMessages(h *handlers, userID int64, req *tg.MessagesForwardMessagesRequest) (bin.Encoder, error) {
+	var buf bin.Buffer
+	if err := req.Encode(&buf); err != nil {
+		return nil, err
+	}
+	return h.handleForwardMessages(&mtproto.Request{Ctx: context.Background(), UserID: userID, Buf: &buf})
+}
+
+// ForwardMessagesForTestWithDemoGeneralChatFromTailnet is the same forward over
+// the tailnet listener, which General's limits do not apply to.
+func ForwardMessagesForTestWithDemoGeneralChatFromTailnet(
+	s *store.Store, userID int64, req *tg.MessagesForwardMessagesRequest, blobs blob.Store,
+) (bin.Encoder, error) {
+	var buf bin.Buffer
+	if err := req.Encode(&buf); err != nil {
+		return nil, err
+	}
+	h := testHandlers(s)
+	h.blobs, h.demoGeneralChatEnabled = blobs, true
+	r := &mtproto.Request{Ctx: context.Background(), UserID: userID, Buf: &buf}
+	mtproto.MarkRequestTailnetForTesting(r)
+	return h.handleForwardMessages(r)
 }

@@ -64,10 +64,12 @@ type schemaShape struct {
 var postgresOnlyIndexes = map[string]string{
 	"channel_messages_channel_custom_emoji_document_ids_gin_idx":      "GIN custom-emoji array search; search query port is deferred",
 	"channel_messages_message_tsv_idx":                                "PostgreSQL GIN full-text index is replaced by the SQLite FTS5 index and triggers",
+	"channel_messages_media_text_idx":                                 "GIN media-and-text index is replaced by ordered SQLite posting tables and triggers",
 	"channel_messages_visible_channels_custom_emoji_gist_idx":         "GiST trigram search; search query port is deferred",
 	"channel_poll_messages_channel_custom_emoji_document_ids_gin_idx": "GIN custom-emoji array search; search query port is deferred",
 	"channels_public_title_tsv_idx":                                   "PostgreSQL GIN full-text index is replaced by the SQLite FTS5 index and triggers",
 	"messages_message_tsv_idx":                                        "PostgreSQL GIN full-text index is replaced by the SQLite FTS5 index and triggers",
+	"messages_media_text_idx":                                         "GIN media-and-text index is replaced by ordered SQLite posting tables and triggers",
 	"messages_owner_custom_emoji_document_ids_gin_idx":                "GIN custom-emoji array search; search query port is deferred",
 	"poll_message_copies_owner_custom_emoji_document_ids_gin_idx":     "GIN custom-emoji array search; search query port is deferred",
 	"user_created_sticker_sets_live_short_name_literal_trgm_idx":      "GIN trigram search; search query port is deferred",
@@ -77,12 +79,14 @@ var postgresOnlyIndexes = map[string]string{
 	"users_name_tsv_idx":                                              "PostgreSQL GIN full-text index is replaced by the SQLite FTS5 index and triggers",
 }
 
-// SQLite-only indexes keep the SQLite dialog-preview plan bounded without
-// changing the PostgreSQL schema or queries.
+// SQLite-only indexes keep the SQLite dialog-preview and calendar plans bounded
+// without changing the PostgreSQL schema or queries.
 var sqliteOnlyIndexes = map[string]string{
 	"channel_messages_visible_local_idx":     "SQLite dialog-preview index for never-expiring posts",
 	"channel_messages_visible_expiry_idx":    "SQLite dialog-preview index for unexpired TTL existence checks",
 	"channel_messages_visible_ttl_local_idx": "SQLite dialog-preview index for local-ID ordered TTL lookups",
+	"messages_owner_peer_media_idx":          "SQLite calendar index for one dialog's media by ID",
+	"messages_owner_peer_media_date_idx":     "SQLite calendar index for one dialog's media by date",
 }
 
 // SQLite-only tables maintain the bounded per-local-ID TTL expiry lookup.
@@ -2076,7 +2080,12 @@ func normalizeIndexCollation(collation string) string {
 	}
 }
 
+// postgresMessageURLPredicate is how PostgreSQL prints the link predicate of
+// messages.search. SQLite states the same rule as sqlite_message_has_url.
+const postgresMessageURLPredicate = `message ~* '(^|[^[:alnum:]_@])(([[:alpha:]][[:alnum:]+.-]*://|www[.])[^[:space:]]+|[[:alnum:]-]+[.][[:alpha:]]{2,}(:[0-9]{1,5})?(/[[:graph:]]*)?)'::text`
+
 func normalizeIndexSQL(expression string) string {
+	expression = strings.ReplaceAll(expression, postgresMessageURLPredicate, "sqlite_message_has_url(message)")
 	tokens := tokenizeIndexSQL(expression)
 	for hasRedundantOuterParens(tokens) {
 		tokens = tokens[1 : len(tokens)-1]

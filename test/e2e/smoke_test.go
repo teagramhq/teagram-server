@@ -194,6 +194,10 @@ func TestSmoke(t *testing.T) {
 		t.Parallel()
 		testSmokeSavedMessages(t)
 	})
+	t.Run("forward-into-channel", func(t *testing.T) {
+		t.Parallel()
+		testSmokeForwardIntoChannel(t)
+	})
 	t.Run("default-dialog-filter", func(t *testing.T) {
 		t.Parallel()
 		testSmokeDefaultDialogFilter(t)
@@ -267,6 +271,10 @@ func TestSmoke(t *testing.T) {
 	t.Run("channel", func(t *testing.T) {
 		t.Parallel()
 		testSmokeChannel(t)
+	})
+	t.Run("channel-edit-post", func(t *testing.T) {
+		t.Parallel()
+		testSmokeChannelEditPost(t)
 	})
 	t.Run("channel-delete", func(t *testing.T) {
 		t.Parallel()
@@ -1266,6 +1274,22 @@ func testSmokeCloudDrafts(t *testing.T) {
 		t.Fatalf("getDialogs with cloud draft: %v", err)
 	}
 	assertCloudDraftInDialogs(t, listed, b.ID, "smoke cloud draft", false, 0)
+
+	if err := a1.call(f.ctx, func(ctx context.Context, api *tg.Client) error {
+		_, err := api.MessagesSendMessage(ctx, &tg.MessagesSendMessageRequest{
+			Peer: peerUser(a1.id, b.ID), Message: "smoke cloud draft", RandomID: 1049122, ClearDraft: true,
+		})
+		return err
+	}); err != nil {
+		t.Fatalf("send with clear_draft: %v", err)
+	}
+	cleared := recvOrCtx(t, f.ctx, a2.push.drafts, "same-owner draft clear after send")
+	if _, ok := cleared.Draft.(*tg.DraftMessageEmpty); !ok {
+		t.Fatalf("draft after send = %T, want *tg.DraftMessageEmpty", cleared.Draft)
+	}
+	if message, ok := allDraftMessage(t, f.ctx, a2, &tg.PeerUser{UserID: b.ID}); ok {
+		t.Fatalf("getAllDrafts after send still returns %q", message)
+	}
 }
 
 func testSmokeGetAllDrafts(t *testing.T) {
@@ -1467,6 +1491,52 @@ func testSmokeSharedMediaSearch(t *testing.T) {
 	}
 	testSmokePrivateSubtypeMediaSearch(t, f, a, b)
 	testSmokeChannelSharedMediaSearch(t, f, a, b)
+	testSmokeGlobalSharedMediaSearch(t, f, b)
+}
+
+// testSmokeGlobalSharedMediaSearch opens the search tabs across all chats, with
+// the request the client sends: no text, a media filter and limit 0.
+func testSmokeGlobalSharedMediaSearch(t *testing.T, f *smokeFixture, viewer *smokeClient) {
+	t.Helper()
+	cases := []struct {
+		name   string
+		filter tg.MessagesFilterClass
+		want   string
+	}{
+		{name: "files", filter: &tg.InputMessagesFilterDocument{}, want: "shared-media-document-smoke"},
+		{name: "links", filter: &tg.InputMessagesFilterURL{}, want: "shared-media-link-smoke https://example.test/shared-media"},
+		{name: "media", filter: &tg.InputMessagesFilterPhotoVideo{}, want: "private-shared-video-smoke"},
+		{name: "music", filter: &tg.InputMessagesFilterMusic{}, want: "private-shared-music-smoke"},
+		{name: "voice", filter: &tg.InputMessagesFilterRoundVoice{}, want: "private-shared-voice-smoke"},
+	}
+	for _, tc := range cases {
+		var texts []string
+		if err := viewer.call(f.ctx, func(ctx context.Context, api *tg.Client) error {
+			response, err := api.MessagesSearchGlobal(ctx, &tg.MessagesSearchGlobalRequest{
+				Filter: tc.filter, OffsetPeer: &tg.InputPeerEmpty{},
+			})
+			if err != nil {
+				return err
+			}
+			slice, ok := response.(*tg.MessagesMessagesSlice)
+			if !ok {
+				return fmt.Errorf("messages.searchGlobal result = %T, want *tg.MessagesMessagesSlice", response)
+			}
+			for _, class := range slice.Messages {
+				message, ok := class.(*tg.Message)
+				if !ok || message.Media == nil && tc.name != "links" {
+					return fmt.Errorf("%s hit = %T, want a message with media", tc.name, class)
+				}
+				texts = append(texts, message.Message)
+			}
+			return nil
+		}); err != nil {
+			t.Fatalf("%s tab: %v", tc.name, err)
+		}
+		if !slices.Contains(texts, tc.want) {
+			t.Fatalf("%s tab = %q, want it to hold %q", tc.name, texts, tc.want)
+		}
+	}
 }
 
 func testSmokePrivateSubtypeMediaSearch(t *testing.T, f *smokeFixture, sender, viewer *smokeClient) {
@@ -3678,6 +3748,22 @@ func testSmokeChannel(t *testing.T) {
 		}
 		if len(roles) != 2 || roles[creator.id] != "creator" || roles[subscriber.id] != "member" {
 			return fmt.Errorf("getParticipants roles = %v, want creator %d and subscriber %d", roles, creator.id, subscriber.id)
+		}
+		searchResult, err := api.ChannelsGetParticipants(ctx, &tg.ChannelsGetParticipantsRequest{
+			Channel: inputChannel(creator.id, channelID),
+			Filter:  &tg.ChannelParticipantsSearch{},
+			Limit:   10,
+		})
+		if err != nil {
+			return fmt.Errorf("getParticipants empty search: %w", err)
+		}
+		searched, ok := searchResult.(*tg.ChannelsChannelParticipants)
+		if !ok {
+			return fmt.Errorf("getParticipants empty search response = %T, want *tg.ChannelsChannelParticipants", searchResult)
+		}
+		if searched.Count != participants.Count || !reflect.DeepEqual(searched.Participants, participants.Participants) {
+			return fmt.Errorf("getParticipants empty search = %d %v, want %d %v",
+				searched.Count, searched.Participants, participants.Count, participants.Participants)
 		}
 		return nil
 	}); err != nil {

@@ -27,6 +27,8 @@ type PeerDialog struct {
 	Pts            int
 	Message        *Message
 	ChannelMessage *ChannelMessage
+	// ChannelReactions are ChannelMessage's reactions as the owner sees them.
+	ChannelReactions []ChannelReactionCount
 }
 
 // PeerDialogsSnapshot is the complete read set needed to render one
@@ -236,6 +238,22 @@ func (s *Store) peerDialogsSnapshotInTx(ctx context.Context, tx Tx, ownerID int6
 		}
 		snapshot.Channels[channel.ID] = channel
 		snapshot.ChannelMembers[channel.ID] = member
+	}
+	topPosts := make([]ChannelPostRef, 0, len(channelRows))
+	for _, row := range channelRows {
+		if row.TopLocalID != 0 {
+			topPosts = append(topPosts, ChannelPostRef{row.ChannelID, row.TopLocalID})
+		}
+	}
+	topReactions, err := channelReactionsForPosts(ctx, qtx, ownerID, topPosts)
+	if err != nil {
+		return PeerDialogsSnapshot{}, err
+	}
+	for _, post := range topPosts {
+		key := PeerDialogKey{PeerType: PeerTypeChannel, PeerID: post.ChannelID}
+		d := selected[key]
+		d.ChannelReactions = topReactions[post]
+		selected[key] = d
 	}
 	channelPhotoIDs := make([]int64, 0, len(channelRows))
 	for _, row := range channelRows {
@@ -479,11 +497,12 @@ func channelFromPeerDialogRow(row db.PeerChannelDialogsForOwnerRow) Channel {
 
 func channelMemberFromPeerDialogRow(row db.PeerChannelDialogsForOwnerRow, ownerID int64) ChannelMember {
 	return channelMemberFromRow(db.ChannelParticipant{
-		ChannelID:   row.ChannelID,
-		UserID:      ownerID,
-		Role:        row.MemberRole,
-		BannedUntil: row.MemberBannedUntil,
-		JoinPts:     row.MemberJoinPts,
+		ChannelID:       row.ChannelID,
+		UserID:          ownerID,
+		Role:            row.MemberRole,
+		AdminChangeInfo: row.MemberAdminChangeInfo,
+		BannedUntil:     row.MemberBannedUntil,
+		JoinPts:         row.MemberJoinPts,
 	})
 }
 
@@ -507,5 +526,10 @@ func channelMessageFromPeerDialogRow(row db.PeerChannelDialogsForOwnerRow) Chann
 		QuoteText:         row.TopQuoteText,
 		QuoteEntities:     row.TopQuoteEntities,
 		QuoteOffset:       row.TopQuoteOffset,
+		FwdFromID:         row.TopFwdFromID,
+		FwdDate:           row.TopFwdDate,
+		FwdChannelID:      row.TopFwdChannelID,
+		FwdChannelPost:    row.TopFwdChannelPost,
+		FwdPostAuthor:     row.TopFwdPostAuthor,
 	})
 }

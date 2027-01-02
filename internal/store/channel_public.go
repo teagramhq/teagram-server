@@ -97,6 +97,10 @@ func (s *Store) PublicChannelDifference(ctx context.Context, channelID, userID i
 			}
 		}
 		read.EventMessages, err = channelMessagesByLocalIDs(ctx, qtx, channelID, localIDs)
+		if err != nil || len(localIDs) == 0 {
+			return err
+		}
+		read.Reactions, err = channelMessageReactionsByMessageIDs(ctx, qtx, channelID, userID, localIDs)
 		return err
 	})
 }
@@ -147,8 +151,9 @@ func (s *Store) readPublicChannel(
 }
 
 // completePublicChannelRead withholds the channel's picture from the posts read
-// and adds their polls. Only the history and by-id posts get reaction counts: a
-// difference renders none, and counting them reads every reaction on the posts.
+// and adds their polls. Only the history and by-id posts get reaction counts
+// here, as counting them reads every reaction on the posts; a difference has
+// already counted them for the posts its events name.
 func completePublicChannelRead(ctx context.Context, qtx Querier, userID int64, read *PublicChannelRead) error {
 	var posts []int64
 	for i, m := range read.Messages {
@@ -168,7 +173,7 @@ func completePublicChannelRead(ctx context.Context, qtx Querier, userID int64, r
 		return nil
 	}
 
-	polls, err := publicChannelPolls(ctx, qtx, read.Channel.ID, userID, posts)
+	polls, err := channelPolls(ctx, qtx, read.Channel.ID, userID, posts)
 	if err != nil {
 		return err
 	}
@@ -187,16 +192,17 @@ func completePublicChannelRead(ctx context.Context, qtx Querier, userID int64, r
 	return err
 }
 
-// publicChannelPolls returns the polls of the posts that carry one, by post id.
-// It runs two statements however many polls there are: the read it serves has
-// no rate limit. A post that expired since the page was read has no row here and
-// is shown without its poll, as to a member.
-func publicChannelPolls(ctx context.Context, qtx Querier, channelID, userID int64, posts []int64) (map[int64]*Poll, error) {
+// channelPolls returns the polls of the posts that carry one, by post id. It
+// runs two statements however many polls there are: a public read has no rate
+// limit, and a delivery repeats the read for every subscriber. A post that
+// expired since the page was read has no row here and is shown without its poll.
+// The caller checks that userID may read these posts.
+func channelPolls(ctx context.Context, qtx Querier, channelID, userID int64, posts []int64) (map[int64]*Poll, error) {
 	rows, err := qtx.PollsByChannelMessages(ctx, db.PollsByChannelMessagesParams{
 		ChannelID: channelID, ViewerID: userID, LocalIds: posts,
 	})
 	if err != nil {
-		return nil, fmt.Errorf("public channel polls: %w", err)
+		return nil, fmt.Errorf("channel polls: %w", err)
 	}
 	polls := make(map[int64]*Poll, len(rows))
 	if len(rows) == 0 {
@@ -210,7 +216,7 @@ func publicChannelPolls(ctx context.Context, qtx Querier, channelID, userID int6
 		ViewerID: userID, PollIds: pollIDs,
 	})
 	if err != nil {
-		return nil, fmt.Errorf("public channel poll options: %w", err)
+		return nil, fmt.Errorf("channel poll options: %w", err)
 	}
 	options := make(map[int64][]db.PollOptionResultsRow, len(rows))
 	for _, o := range optionRows {

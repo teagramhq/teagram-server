@@ -18,6 +18,8 @@ import (
 	"github.com/gotd/td/proto"
 	"github.com/gotd/td/tg"
 	"github.com/gotd/td/tgerr"
+
+	"github.com/teagramhq/teagram-server/internal/layercompat"
 )
 
 // Copies of one msg_id are queued separately and their deferred enqueues can
@@ -684,7 +686,7 @@ var droppedRequestCases = map[string]struct {
 			if execute, err := c.admitContentRPC(&req); err != nil || !execute {
 				t.Fatalf("admit first request = (%t, %v), want it executed", execute, err)
 			}
-			c.rpcReplay.record(requestCipherKeyID(&req), droppedSession, droppedMsgID, rpcReplayResult{userID: droppedFirstUser, wire: []byte{1}})
+			c.rpcReplay.record(requestCipherKeyID(&req), droppedSession, droppedMsgID, rpcReplayResult{userID: droppedFirstUser, wire: []byte{1}, tier: layercompat.TierLayer231})
 		},
 		again: func(*Conn) {},
 		level: slog.LevelInfo,
@@ -788,8 +790,8 @@ func TestConnectionDropReportsSuppressedRequestLogs(t *testing.T) {
 	handler := HandlerFunc(func(c *Conn, req *Request) error {
 		c.writeMu.Lock()
 		defer c.writeMu.Unlock()
-		c.rpcReplay.begin(requestCipherKeyID(req), req.SessionID, repeatedID, false)
-		c.rpcReplay.record(requestCipherKeyID(req), req.SessionID, repeatedID, rpcReplayResult{userID: droppedFirstUser, wire: []byte{1}})
+		c.rpcReplay.begin(requestCipherKeyID(req), req.SessionID, repeatedID, layercompat.TierLayer231)
+		c.rpcReplay.record(requestCipherKeyID(req), req.SessionID, repeatedID, rpcReplayResult{userID: droppedFirstUser, wire: []byte{1}, tier: layercompat.TierLayer231})
 		return nil
 	})
 	sink := &serverErrorLogSink{}
@@ -816,7 +818,7 @@ func TestDroppedDuplicateRequestsAreLogged(t *testing.T) {
 	handler := HandlerFunc(func(c *Conn, req *Request) error {
 		c.writeMu.Lock()
 		defer c.writeMu.Unlock()
-		c.rpcReplay.begin(requestCipherKeyID(req), req.SessionID, repeatedID, false)
+		c.rpcReplay.begin(requestCipherKeyID(req), req.SessionID, repeatedID, layercompat.TierLayer231)
 		return nil
 	})
 	sink := &serverErrorLogSink{}
@@ -864,8 +866,8 @@ func TestConnectionDropReportsRequestRefusedByRunningWorker(t *testing.T) {
 			c.writeMu.Lock()
 			defer c.writeMu.Unlock()
 			for _, msgID := range []int64{repeatedID, queuedID} {
-				c.rpcReplay.begin(requestCipherKeyID(req), req.SessionID, msgID, false)
-				c.rpcReplay.record(requestCipherKeyID(req), req.SessionID, msgID, rpcReplayResult{userID: droppedFirstUser, wire: []byte{1}})
+				c.rpcReplay.begin(requestCipherKeyID(req), req.SessionID, msgID, layercompat.TierLayer231)
+				c.rpcReplay.record(requestCipherKeyID(req), req.SessionID, msgID, rpcReplayResult{userID: droppedFirstUser, wire: []byte{1}, tier: layercompat.TierLayer231})
 			}
 			return nil
 		}), tg.MessagesGetSearchCountersRequestTypeID)

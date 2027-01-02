@@ -22,6 +22,7 @@ import (
 	"github.com/teagramhq/teagram-server/internal/config"
 	"github.com/teagramhq/teagram-server/internal/mtproto"
 	"github.com/teagramhq/teagram-server/internal/pgtest"
+	"github.com/teagramhq/teagram-server/internal/store"
 )
 
 func encodedUnhandledBody(t *testing.T, request bin.Encoder) *bin.Buffer {
@@ -39,10 +40,38 @@ func bodyForConstructor(id uint32) *bin.Buffer {
 	return &body
 }
 
-func TestInlineWidgetMessageRemainsUnimplementedAtLayer233(t *testing.T) {
+// rpcErrorAtLayer serves request from a connection of userID that declares
+// layer and returns the RPC error it is answered with.
+func rpcErrorAtLayer(t *testing.T, s *store.Store, userID int64, layer int, request bin.Object) mt.RPCError {
+	t.Helper()
+	blobs, err := blob.NewLocal(t.TempDir())
+	if err != nil {
+		t.Fatalf("blob store: %v", err)
+	}
+	key := unhandledGatedServeTestKey()
+	handler := api.New(s, 2, api.DefaultConfig(2, "127.0.0.1", 0), slog.New(slog.DiscardHandler), false, 100<<20, blobs, 2<<30, pgtest.PeerDeriver(), pgtest.PhotoDeriver(), config.RateLimitsConfig{}, config.RegistrationClosed)
+	server := mtproto.New(exchange.PrivateKey{}, 2, &unhandledGatedServeKeyStore{key: key, userID: userID}, handler, nil)
+	requestID := int64(proto.NewMessageID(time.Now(), proto.MessageFromClient)) &^ 3
+	frame := unhandledGatedServeClientFrame(t, key, requestID, &tg.InvokeWithLayerRequest{Layer: layer, Query: request})
+	conn := &unhandledGatedServeFrameConn{frames: [][]byte{frame}}
+	if err := server.ServeConn(context.Background(), conn); !errors.Is(err, io.EOF) {
+		t.Fatalf("ServeConn = %v, want end of input", err)
+	}
+	result := unhandledGatedServeResult(unhandledGatedServeReplies(t, conn.sent, key), requestID)
+	if result == nil {
+		t.Fatalf("layer %d call received no RPC result", layer)
+	}
+	var rpcError mt.RPCError
+	if err := rpcError.Decode(&bin.Buffer{Buf: result.Result}); err != nil {
+		t.Fatalf("decode layer %d RPC error: %v", layer, err)
+	}
+	return rpcError
+}
+
+func TestInlineWidgetMessageRemainsUnimplementedAtLayer237(t *testing.T) {
 	t.Parallel()
-	if tg.Layer != 233 {
-		t.Fatalf("gotd schema layer = %d, want layer 233", tg.Layer)
+	if tg.Layer != 237 {
+		t.Fatalf("gotd schema layer = %d, want layer 237", tg.Layer)
 	}
 	request := &tg.MessagesSetInlineBotResultsRequest{
 		QueryID: 1,
@@ -55,31 +84,11 @@ func TestInlineWidgetMessageRemainsUnimplementedAtLayer233(t *testing.T) {
 			},
 		}},
 	}
-	blobs, err := blob.NewLocal(t.TempDir())
-	if err != nil {
-		t.Fatalf("blob store: %v", err)
-	}
-	key := unhandledGatedServeTestKey()
-	activityStore := unhandledGatedServeStore(t, 1)
-	handler := api.New(activityStore, 2, api.DefaultConfig(2, "127.0.0.1", 0), slog.New(slog.DiscardHandler), false, 100<<20, blobs, 2<<30, pgtest.PeerDeriver(), pgtest.PhotoDeriver(), config.RateLimitsConfig{}, config.RegistrationClosed)
-	server := mtproto.New(exchange.PrivateKey{}, 2, &unhandledGatedServeKeyStore{key: key, userID: 1}, handler, nil)
-	requestID := int64(proto.NewMessageID(time.Now(), proto.MessageFromClient)) &^ 3
-	frame := unhandledGatedServeClientFrame(t, key, requestID, &tg.InvokeWithLayerRequest{Layer: 233, Query: request})
-	conn := &unhandledGatedServeFrameConn{frames: [][]byte{frame}}
-	if err := server.ServeConn(context.Background(), conn); !errors.Is(err, io.EOF) {
-		t.Fatalf("ServeConn = %v, want end of input", err)
-	}
-	replies := unhandledGatedServeReplies(t, conn.sent, key)
-	result := unhandledGatedServeResult(replies, requestID)
-	if result == nil {
-		t.Fatal("inline widget call received no RPC result")
-	}
-	var rpcError mt.RPCError
-	if err := rpcError.Decode(&bin.Buffer{Buf: result.Result}); err != nil {
-		t.Fatalf("decode inline widget RPC error: %v", err)
-	}
-	if rpcError.ErrorCode != 400 || rpcError.ErrorMessage != "INPUT_METHOD_INVALID" {
-		t.Fatalf("inline widget method returned %d %s, want 400 INPUT_METHOD_INVALID", rpcError.ErrorCode, rpcError.ErrorMessage)
+	for _, layer := range []int{233, 234, tg.Layer} {
+		rpcError := rpcErrorAtLayer(t, unhandledGatedServeStore(t, 1), 1, layer, request)
+		if rpcError.ErrorCode != 400 || rpcError.ErrorMessage != "INPUT_METHOD_INVALID" {
+			t.Fatalf("layer %d inline widget method returned %d %s, want 400 INPUT_METHOD_INVALID", layer, rpcError.ErrorCode, rpcError.ErrorMessage)
+		}
 	}
 }
 

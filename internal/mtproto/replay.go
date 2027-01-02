@@ -272,9 +272,9 @@ type rpcReplayExpiryBatch struct {
 }
 
 type rpcReplayResult struct {
-	wire        []byte
-	message     bin.Encoder
-	legacyLayer bool
+	wire    []byte
+	message bin.Encoder
+	tier    layercompat.Tier
 	// userID is the user the result was produced for, 0 when nobody was signed
 	// in. removedUser marks the answer to the request that took that user off
 	// the key.
@@ -371,7 +371,7 @@ func (r *rpcReplayCache) evictedIDs(now time.Time) int {
 // constructor set. An evicted request is also dropped while its msg_id remains
 // within the accepted time window; an unseen low-water msg_id gets the usual
 // too-low response.
-func (r *rpcReplayCache) begin(authKey, session, msgID int64, legacyLayer bool) (rpcReplayVerdict, *rpcReplayResult) {
+func (r *rpcReplayCache) begin(authKey, session, msgID int64, tier layercompat.Tier) (rpcReplayVerdict, *rpcReplayResult) {
 	if r.authKey != authKey || r.session != session {
 		r.reset(authKey, session)
 	}
@@ -381,7 +381,7 @@ func (r *rpcReplayCache) begin(authKey, session, msgID int64, legacyLayer bool) 
 		if result == nil {
 			return rpcReplayDrop, nil
 		}
-		if legacyLayer != result.legacyLayer && result.message == nil {
+		if tier != result.tier && result.message == nil {
 			return rpcReplayDrop, nil
 		}
 		return rpcReplayAnswer, result
@@ -668,9 +668,9 @@ func (c *Conn) admitContentRPC(req *Request) (bool, error) {
 	var sendErr error
 	c.writeMu.Lock()
 	layer, known := c.DeclaredLayer()
-	legacyLayer := layercompat.NeedsLegacyConstructors(layer, known)
+	tier := layercompat.TierFor(layer, known)
 	c.switchReplayLocked(requestCipherKeyID(req), req.SessionID)
-	verdict, result := c.rpcReplay.begin(requestCipherKeyID(req), req.SessionID, req.MsgID, legacyLayer)
+	verdict, result := c.rpcReplay.begin(requestCipherKeyID(req), req.SessionID, req.MsgID, tier)
 	message := rpcMessage{scope: rpcScope{authKey: requestCipherKeyID(req), session: req.SessionID}, msgID: req.MsgID}
 	_, taken := c.rpcOwners.owners[message]
 	sameOwner := c.rpcOwners.claim(message, rpcOwner{userID: req.UserID, authKeyID: requestAuthKeyID(req)})
@@ -704,7 +704,7 @@ func (c *Conn) admitContentRPC(req *Request) (bool, error) {
 		// constructor family while keeping the original request deduplicated.
 		wire := result.wire
 		layer, known = c.DeclaredLayer()
-		if layercompat.NeedsLegacyConstructors(layer, known) != result.legacyLayer {
+		if layercompat.TierFor(layer, known) != result.tier {
 			if result.message == nil {
 				c.writeMu.Unlock()
 				c.logDroppedRequest(&c.duplicateRequestLog, slog.LevelInfo, duplicateRequestMessage, req)

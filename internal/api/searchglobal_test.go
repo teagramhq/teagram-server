@@ -739,7 +739,8 @@ func TestSearchGlobalReportsContentionAsRetryable(t *testing.T) {
 	}
 }
 
-// The two input rejections messages.search makes, made the same way here.
+// Without a filter a text is needed, and only the media filters of
+// messages.search other than polls are served.
 func TestSearchGlobalRejectsEmptyQueryAndUnsupportedFilters(t *testing.T) {
 	t.Parallel()
 	s := openStore(t)
@@ -750,10 +751,17 @@ func TestSearchGlobalRejectsEmptyQueryAndUnsupportedFilters(t *testing.T) {
 	})
 	rpcError(t, err, "SEARCH_QUERY_EMPTY")
 
-	_, err = api.SearchGlobalForTest(s, d.caller.ID, &tg.MessagesSearchGlobalRequest{
-		Q: "deadline", Filter: &tg.InputMessagesFilterPhotos{}, OffsetPeer: &tg.InputPeerEmpty{},
-	})
-	rpcError(t, err, "INPUT_FILTER_INVALID")
+	for _, filter := range []tg.MessagesFilterClass{
+		&tg.InputMessagesFilterPoll{}, &tg.InputMessagesFilterPinned{}, &tg.InputMessagesFilterChatPhotos{},
+		&tg.InputMessagesFilterMyMentions{}, &tg.InputMessagesFilterVoice{},
+	} {
+		for _, q := range []string{"", "deadline"} {
+			_, err = api.SearchGlobalForTest(s, d.caller.ID, &tg.MessagesSearchGlobalRequest{
+				Q: q, Filter: filter, OffsetPeer: &tg.InputPeerEmpty{},
+			})
+			rpcError(t, err, "INPUT_FILTER_INVALID")
+		}
+	}
 
 	long := make([]rune, 501)
 	for i := range long {

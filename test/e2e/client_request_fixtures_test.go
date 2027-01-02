@@ -36,9 +36,13 @@ func validClientFixtureMetadata(fixture clientRequestFixture) bool {
 	case 228:
 		return fixture.Client == "Teagram Desktop 7.0.9" || fixture.Client == "Teagram Desktop dev b70b98b" || fixture.Client == "gotd v0.162.0" || fixture.Client == "gotd/td v0.162.0"
 	case 229:
-		return fixture.Client == "gotd/td v0.162.0" || fixture.Client == "Teagram Web 1c6fcb83"
+		return fixture.Client == "gotd/td v0.162.0" || fixture.Client == "Teagram Web 1c6fcb83" || fixture.Client == "Teagram Desktop 7.2.9"
 	case 233:
 		return fixture.Client == "gotd v0.166.1"
+	case 234:
+		return fixture.Client == "Telegram Desktop 7.4.6"
+	case 237:
+		return fixture.Client == "Telegram Desktop 7.5.3"
 	default:
 		return false
 	}
@@ -59,7 +63,9 @@ func TestValidClientFixtureMetadata(t *testing.T) {
 		{name: "gotd layer 229", layer: 229, client: "gotd/td v0.162.0", want: true},
 		{name: "gotd layer 233", layer: 233, client: "gotd v0.166.1", want: true},
 		{name: "unsupported client", layer: 228, client: "unknown", want: false},
-		{name: "unsupported layer", layer: 234, client: "gotd v0.166.1", want: false},
+		{name: "desktop layer 234", layer: 234, client: "Telegram Desktop 7.4.6", want: true},
+		{name: "desktop layer 237", layer: 237, client: "Telegram Desktop 7.5.3", want: true},
+		{name: "unsupported layer", layer: 235, client: "gotd v0.166.1", want: false},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
@@ -535,6 +541,7 @@ func TestSmokeClientRequestFixturesHaveRecordedShapes(t *testing.T) {
 		"messages_editChatAbout.1",
 		"messages_editChatAbout.2",
 		"messages_editMessage.1",
+		"messages_editMessage.2",
 		"messages_exportChatInvite.1",
 		"messages_getFullChat.1",
 		"messages_getHistory.1",
@@ -565,6 +572,7 @@ func TestSmokeClientRequestFixturesHaveRecordedShapes(t *testing.T) {
 		"messages_sendMessage.customEmoji.private.1",
 		"messages_sendMessage.customEmoji.group.1",
 		"messages_sendMessage.customEmoji.channel.1",
+		"messages_forwardMessages.channel.1",
 		"messages_saveGif.1",
 		"messages_saveGif.2",
 		"messages_getSavedGifs.1",
@@ -587,6 +595,7 @@ func TestSmokeClientRequestFixturesHaveRecordedShapes(t *testing.T) {
 		"upload_saveFilePart.1",
 		"upload_saveFilePart.8",
 		"layer-229/ephemeral_getWelcomeMessages.1",
+		"layer-229/messages_searchGlobal.1",
 		"layer-229/updates_getChannelDifference.1",
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -608,6 +617,7 @@ func TestSmokeClientRequestFixturesAreLayer233Shapes(t *testing.T) {
 		"layer-233/messages_sendMessage.quote.1",
 		"layer-233/messages_getDialogs.1",
 		"layer-233/users_getUsers.1",
+		"layer-233/messages_getMyStickers.1",
 	} {
 		t.Run(name, func(t *testing.T) {
 			if _, err := readClientRequestFixture(name); err != nil {
@@ -708,6 +718,105 @@ func bindShapeAuthKey(t *testing.T) crypto.AuthKey {
 	return raw.WithID()
 }
 
+// replayLayer234Difference replays Telegram Desktop's getDifference and checks
+// that it returns what arrived after the state it starts from. The checker runs
+// no updates manager, so no other getDifference can be the one compared.
+func replayLayer234Difference(t *testing.T, creator, checker *smokeClient) {
+	t.Helper()
+	const text = "Layer 234 difference"
+	var state *tg.UpdatesState
+	if err := checker.call(checker.lifecycle.ctx, func(ctx context.Context, api *tg.Client) error {
+		var err error
+		state, err = api.UpdatesGetState(ctx)
+		return err
+	}); err != nil {
+		t.Fatalf("state before layer-234 difference: %v", err)
+	}
+	if err := creator.call(creator.lifecycle.ctx, func(ctx context.Context, api *tg.Client) error {
+		_, err := api.MessagesSendMessage(ctx, &tg.MessagesSendMessageRequest{
+			Peer: peerUser(creator.id, checker.id), Message: text, RandomID: 23400001,
+		})
+		return err
+	}); err != nil {
+		t.Fatalf("send before layer-234 difference: %v", err)
+	}
+	if err := fixtureClientCall(t, checker, "layer-234/updates_getDifference.1", func(ctx context.Context, api *tg.Client) error {
+		result, err := api.UpdatesGetDifference(ctx, &tg.UpdatesGetDifferenceRequest{Pts: state.Pts, Date: state.Date, Qts: state.Qts})
+		if err != nil {
+			return err
+		}
+		difference, ok := result.(*tg.UpdatesDifference)
+		if !ok {
+			return fmt.Errorf("updates.getDifference = %T, want *tg.UpdatesDifference", result)
+		}
+		for _, candidate := range difference.NewMessages {
+			if message, ok := candidate.(*tg.Message); ok && message.Message == text {
+				return nil
+			}
+		}
+		return fmt.Errorf("updates.getDifference omitted %q", text)
+	}); err != nil {
+		t.Fatalf("replay layer-234 getDifference fixture: %v", err)
+	}
+}
+
+// replayLayer237JoinAndReadMetrics replays Telegram Desktop adding a broadcast
+// channel to News and then reporting a read of one of its posts.
+func replayLayer237JoinAndReadMetrics(t *testing.T, f *smokeFixture, creator, reader *smokeClient) {
+	t.Helper()
+	channelID := createBroadcastChannel(t, f.ctx, creator.cmds, "Fixture joined channel")
+	if err := creator.call(f.ctx, func(ctx context.Context, api *tg.Client) error {
+		_, err := api.ChannelsUpdateUsername(ctx, &tg.ChannelsUpdateUsernameRequest{
+			Channel: inputChannel(creator.id, channelID), Username: "fixturejoined",
+		})
+		return err
+	}); err != nil {
+		t.Fatalf("publish joined fixture channel: %v", err)
+	}
+	if err := fixtureClientCall(t, reader, "layer-237/channels.joinChannel.1", func(ctx context.Context, api *tg.Client) error {
+		result, err := api.ChannelsJoinChannel(ctx, &tg.ChannelsJoinChannelRequest{
+			ForNews: true, Channel: inputChannel(reader.id, channelID),
+		})
+		if err != nil {
+			return err
+		}
+		joined, ok := result.(*tg.MessagesChatInviteJoinResultOk)
+		if !ok {
+			return fmt.Errorf("channels.joinChannel = %T, want *tg.MessagesChatInviteJoinResultOk", result)
+		}
+		updates, ok := joined.Updates.(*tg.Updates)
+		if !ok || len(updates.Chats) != 1 {
+			return fmt.Errorf("join updates = %v, want the channel", joined.Updates)
+		}
+		if channel, ok := updates.Chats[0].(*tg.Channel); !ok || channel.ID != channelID || channel.Left {
+			return fmt.Errorf("joined chat = %v, want member of %d", updates.Chats[0], channelID)
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("replay layer-237 join fixture: %v", err)
+	}
+	if err := fixtureClientCall(t, reader, "layer-237/messages_reportReadMetrics.1", func(ctx context.Context, api *tg.Client) error {
+		metric := tg.InputMessageReadMetric{
+			MsgID: 1, ViewID: 2, TimeInViewMs: 1200, ActiveTimeInViewMs: 900,
+			HeightToViewportRatioPermille: 900, SeenRangeRatioPermille: 1000,
+		}
+		metric.SetSurface("channel")
+		metric.SetEventTime(int(time.Now().Unix()))
+		ok, err := api.MessagesReportReadMetrics(ctx, &tg.MessagesReportReadMetricsRequest{
+			Peer: peerChannel(reader.id, channelID), Metrics: []tg.InputMessageReadMetric{metric},
+		})
+		if err != nil {
+			return err
+		}
+		if !ok {
+			return errors.New("messages.reportReadMetrics = false, want true")
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("replay layer-237 read metrics fixture: %v", err)
+	}
+}
+
 func testSmokeClientRequestFixtures(t *testing.T) {
 	t.Helper()
 	// This replay covers many RPCs; allow room for the parallel CI smoke load.
@@ -730,6 +839,12 @@ func testSmokeClientRequestFixtures(t *testing.T) {
 		}
 		if err := creator.requests.matchFixtureSince(0, filepath.Join("layer-233", fixtureName)); err != nil {
 			t.Fatalf("replay layer-233 login fixture %s: %v", fixtureName, err)
+		}
+		if err := creator.requests.matchFixtureSince(0, filepath.Join("layer-234", fixtureName)); err != nil {
+			t.Fatalf("replay layer-234 login fixture %s: %v", fixtureName, err)
+		}
+		if err := creator.requests.matchFixtureSince(0, filepath.Join("layer-237", fixtureName)); err != nil {
+			t.Fatalf("replay layer-237 login fixture %s: %v", fixtureName, err)
 		}
 	}
 	replayBindTempAuthKeyShape(t, creator.requests)
@@ -779,6 +894,23 @@ func testSmokeClientRequestFixtures(t *testing.T) {
 		return nil
 	}); err != nil {
 		t.Fatalf("replay app-config sticker import preflight fixture: %v", err)
+	}
+	if err := fixtureClientCall(t, creator, "layer-229/messages_searchGlobal.1", func(ctx context.Context, api *tg.Client) error {
+		request := &tg.MessagesSearchGlobalRequest{
+			Filter:     &tg.InputMessagesFilterDocument{},
+			OffsetPeer: &tg.InputPeerEmpty{},
+		}
+		request.SetFolderID(0)
+		result, err := api.MessagesSearchGlobal(ctx, request)
+		if err != nil {
+			return err
+		}
+		if _, ok := result.(*tg.MessagesMessagesSlice); !ok {
+			return fmt.Errorf("searchGlobal result = %T, want *tg.MessagesMessagesSlice", result)
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("replay search-global media tab fixture: %v", err)
 	}
 	if err := fixtureClientCall(t, creator, "messages_getAllDrafts.1", func(ctx context.Context, api *tg.Client) error {
 		response, err := api.MessagesGetAllDrafts(ctx)
@@ -1330,6 +1462,12 @@ func testSmokeClientRequestFixtures(t *testing.T) {
 			if err := creator.requests.matchFixtureSince(start, "layer-233/messages_getDialogs.1"); err != nil {
 				t.Fatalf("replay layer-233 dialogs fixture: %v", err)
 			}
+			if err := creator.requests.matchFixtureSince(start, "layer-234/messages_getDialogs.1"); err != nil {
+				t.Fatalf("replay layer-234 dialogs fixture: %v", err)
+			}
+			if err := creator.requests.matchFixtureSince(start, "layer-237/messages_getDialogs.1"); err != nil {
+				t.Fatalf("replay layer-237 dialogs fixture: %v", err)
+			}
 		}
 	}
 	if err := fixtureClientCall(t, creator, "messages_getFullChat.1", func(ctx context.Context, api *tg.Client) error {
@@ -1786,6 +1924,20 @@ func testSmokeClientRequestFixtures(t *testing.T) {
 	}
 	if directRecipientMessageID == 0 {
 		t.Fatal("layer-233 reply target was not delivered to its recipient")
+	}
+	channelEdit := &tg.MessagesEditMessageRequest{Peer: peerChannel(creator.id, channelID), ID: channelMessageID}
+	channelEdit.SetNoWebpage(true)
+	channelEdit.SetMessage("Hello, followers!")
+	var channelEditResult tg.UpdatesClass
+	if err := fixtureClientCall(t, creator, "messages_editMessage.2", func(ctx context.Context, api *tg.Client) error {
+		var err error
+		channelEditResult, err = api.MessagesEditMessage(ctx, channelEdit)
+		return err
+	}); err != nil {
+		t.Fatalf("replay channel edit fixture: %v", err)
+	}
+	if edited := editedChannelPost(t, channelEditResult); edited.ID != channelMessageID || edited.Message != "Hello, followers!" || edited.EditDate == 0 {
+		t.Fatalf("channel edit fixture post = %+v, want the edited post %d", edited, channelMessageID)
 	}
 	replyRequest := &tg.MessagesSendMessageRequest{
 		Peer:     peerUser(creator.id, member.id),
@@ -2287,6 +2439,8 @@ func testSmokeClientRequestFixtures(t *testing.T) {
 		}
 		// Last, so its channel cannot shift the dialogs the replays above count.
 		replayPublicChannelDifference(t, f, creator, checker)
+		replayLayer234Difference(t, creator, checker)
+		replayLayer237JoinAndReadMetrics(t, f, creator, checker)
 		return
 	}
 	t.Fatal("poll answer web-page fixture response omitted updateNewMessage")
@@ -2598,4 +2752,35 @@ func assertSmokeClientPollSend(result tg.UpdatesClass, wantMessage string) error
 		return nil
 	}
 	return errors.New("sendMedia response omitted updateNewMessage")
+}
+
+func TestSmokeClientRequestFixturesAreLayer234Shapes(t *testing.T) {
+	for _, name := range []string{
+		"layer-234/auth.sendCode.1",
+		"layer-234/auth.signIn.1",
+		"layer-234/messages_getDialogs.1",
+		"layer-234/updates_getDifference.1",
+	} {
+		t.Run(name, func(t *testing.T) {
+			if _, err := readClientRequestFixture(name); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+func TestSmokeClientRequestFixturesAreLayer237Shapes(t *testing.T) {
+	for _, name := range []string{
+		"layer-237/auth.sendCode.1",
+		"layer-237/auth.signIn.1",
+		"layer-237/messages_getDialogs.1",
+		"layer-237/channels.joinChannel.1",
+		"layer-237/messages_reportReadMetrics.1",
+	} {
+		t.Run(name, func(t *testing.T) {
+			if _, err := readClientRequestFixture(name); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
 }

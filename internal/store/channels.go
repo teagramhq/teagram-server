@@ -54,6 +54,10 @@ import (
 // lock — the usernames table PRIMARY KEY is what serialises cross-channel claims.
 // The advisory lock is released at transaction end, so it cannot cycle with the
 // per-owner advisory locks in fanout.go (which are keyed on userID).
+//
+// A post locks its channel's channel_post_date_skews row, through an insert
+// trigger, after channel_state and holds both to commit. Any other writer of that
+// row must take channel_state first, or it can deadlock against a post.
 
 // defaultMaxChannelParticipants and defaultMaxChannelsPerUser are the bounds
 // recorded in the M7 migration. They seed the per-Store fields of the same name
@@ -551,7 +555,11 @@ func (s *Store) ChannelDeliverySnapshotForUsers(ctx context.Context, channelID i
 	if len(userIDs) == 0 {
 		return nil, 0, nil
 	}
-	rows, err := s.q.ChannelDeliverySnapshotForUsers(ctx, db.ChannelDeliverySnapshotForUsersParams{
+	return channelDeliveryMembers(ctx, s.q, channelID, userIDs)
+}
+
+func channelDeliveryMembers(ctx context.Context, q Querier, channelID int64, userIDs []int64) ([]ChannelMember, int, error) {
+	rows, err := q.ChannelDeliverySnapshotForUsers(ctx, db.ChannelDeliverySnapshotForUsersParams{
 		ChannelID: channelID,
 		UserIds:   userIDs,
 	})
@@ -1525,36 +1533,36 @@ func (s *Store) SetChannelTitle(
 
 // SetChannelAbout stores the new description and appends a durable channel
 // refresh event after the same current-member and change_info check as a title
-// edit.
-func (s *Store) SetChannelAbout(ctx context.Context, channelID, callerID int64, about string) (Channel, error) {
+// edit. It returns the pts of that event.
+func (s *Store) SetChannelAbout(ctx context.Context, channelID, callerID int64, about string) (Channel, int, error) {
 	tx, qtx, locked, err := s.beginChannelInfoMutation(ctx, channelID, callerID)
 	if err != nil {
-		return Channel{}, err
+		return Channel{}, 0, err
 	}
 	defer func() { _ = tx.Rollback(ctx) }() //nolint:errcheck // no-op after commit
 	if locked.About == about {
-		return Channel{}, ErrChannelAboutNotModified
+		return Channel{}, 0, ErrChannelAboutNotModified
 	}
 	if _, err = qtx.LockChannelState(ctx, channelID); err != nil {
-		return Channel{}, fmt.Errorf("lock channel state for about: %w", err)
+		return Channel{}, 0, fmt.Errorf("lock channel state for about: %w", err)
 	}
 	pts, err := bumpChannelPtsOnly(ctx, qtx, channelID)
 	if err != nil {
-		return Channel{}, fmt.Errorf("bump channel pts for about: %w", err)
+		return Channel{}, 0, fmt.Errorf("bump channel pts for about: %w", err)
 	}
 	row, err := qtx.SetChannelAbout(ctx, db.SetChannelAboutParams{ID: channelID, About: about})
 	if err != nil {
-		return Channel{}, fmt.Errorf("set channel about: %w", err)
+		return Channel{}, 0, fmt.Errorf("set channel about: %w", err)
 	}
 	if err = qtx.InsertChannelEvent(ctx, db.InsertChannelEventParams{
 		ChannelID: channelID, Pts: pts, Type: int16(ChannelEventMetadataRefresh), LocalID: 0,
 	}); err != nil {
-		return Channel{}, fmt.Errorf("insert channel about event: %w", err)
+		return Channel{}, 0, fmt.Errorf("insert channel about event: %w", err)
 	}
 	if err = tx.Commit(ctx); err != nil {
-		return Channel{}, fmt.Errorf("commit channel about: %w", err)
+		return Channel{}, 0, fmt.Errorf("commit channel about: %w", err)
 	}
-	return channelFromRow(row), nil
+	return channelFromRow(row), int(pts), nil
 }
 
 // SetChannelBan bans or unbans targetID, under the G3 rule set above and in one
@@ -1971,10 +1979,12 @@ func (s *Store) ChannelsForUser(ctx context.Context, userID int64) ([]Channel, e
 	return out, nil
 }
 
-// AdminedPublicChannel is a public channel and the caller's current role in it.
+// AdminedPublicChannel is a public channel and the caller's current role and
+// admin rights in it.
 type AdminedPublicChannel struct {
-	Channel Channel
-	Role    int
+	Channel         Channel
+	Role            int
+	AdminChangeInfo bool
 }
 
 // AdminedPublicChannels returns only public channels where userID is a
@@ -2018,11 +2028,12 @@ func (s *Store) AdminedPublicChannels(ctx context.Context, userID int64) ([]Admi
 		handle := r.Handle
 		channel.Username = &handle
 		channels[i] = channel
-		member := ChannelMember{UserID: userID, Role: int(r.Role)}
+		member := ChannelMember{UserID: userID, Role: int(r.Role), AdminChangeInfo: r.AdminChangeInfo}
 		members[r.ID] = member
 		out[i] = AdminedPublicChannel{
-			Channel: channels[i],
-			Role:    member.Role,
+			Channel:         channels[i],
+			Role:            member.Role,
+			AdminChangeInfo: member.AdminChangeInfo,
 		}
 	}
 	if err := s.hydrateCurrentChannelPhotos(ctx, qtx, channels, members); err != nil {
@@ -2202,7 +2213,7 @@ func (s *Store) SearchMemberChannels(
 		}
 		channel.Username = r.Handle
 		channels[i] = channel
-		members[r.ID] = ChannelMember{UserID: viewerID, Role: int(r.Role)}
+		members[r.ID] = ChannelMember{UserID: viewerID, Role: int(r.Role), AdminChangeInfo: r.AdminChangeInfo}
 		out[i] = MemberChannelMatch{
 			Channel: channels[i],
 			// The query already excluded banned rows, so BannedUntil is left
@@ -2234,6 +2245,8 @@ type ChannelDialogRow struct {
 	UnreadCount    int
 	Pinned         bool
 	Top            *ChannelMessage
+	// TopReactions are Top's reactions as the dialog owner sees them.
+	TopReactions []ChannelReactionCount
 }
 
 func sortChannelDialogRowsByID(rows []db.ChannelDialogsForUserRow) {
@@ -2297,11 +2310,12 @@ func (s *Store) ChannelDialogsForUserWithPins(ctx context.Context, userID int64,
 			DefaultBannedRights: r.DefaultBannedRights,
 		}
 		member := channelMemberFromRow(db.ChannelParticipant{
-			ChannelID:   r.ChannelID,
-			UserID:      userID,
-			Role:        r.MemberRole,
-			BannedUntil: r.MemberBannedUntil,
-			JoinPts:     r.MemberJoinPts,
+			ChannelID:       r.ChannelID,
+			UserID:          userID,
+			Role:            r.MemberRole,
+			AdminChangeInfo: r.MemberAdminChangeInfo,
+			BannedUntil:     r.MemberBannedUntil,
+			JoinPts:         r.MemberJoinPts,
 		})
 		row := ChannelDialogRow{
 			Channel:        ch,
@@ -2332,14 +2346,32 @@ func (s *Store) ChannelDialogsForUserWithPins(ctx context.Context, userID int64,
 				r.TopQuoteText,
 				r.TopQuoteEntities,
 				r.TopQuoteOffset,
+				r.TopFwdFromID,
+				r.TopFwdDate,
+				r.TopFwdChannelID,
+				r.TopFwdChannelPost,
+				r.TopFwdPostAuthor,
 			})
 			row.Top = &top
 		}
 		out[i] = row
 	}
 	channelIDs := make([]int64, len(out))
+	topPosts := make([]ChannelPostRef, 0, len(out))
 	for i := range out {
 		channelIDs[i] = out[i].Channel.ID
+		if top := out[i].Top; top != nil {
+			topPosts = append(topPosts, ChannelPostRef{top.ChannelID, top.LocalID})
+		}
+	}
+	topReactions, err := channelReactionsForPosts(ctx, qtx, userID, topPosts)
+	if err != nil {
+		return nil, err
+	}
+	for i := range out {
+		if top := out[i].Top; top != nil {
+			out[i].TopReactions = topReactions[ChannelPostRef{top.ChannelID, top.LocalID}]
+		}
 	}
 	channelRows, err := qtx.ChannelsByIDs(ctx, channelIDs)
 	if err != nil {

@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"time"
 
 	"github.com/gotd/td/bin"
@@ -59,7 +60,7 @@ func (h *handlers) handleSendPollAfterReplyOnConn(
 			h.log.Error("resolve channel poll retry", "user_id", r.UserID, "channel_id", peerID, "err", retryErr)
 			return nil, nil, nil, errInternal
 		case duplicate:
-			return h.channelPollSendResponse(r, req, peerID, message, poll, pts)
+			return h.channelPollSendResponse(r, req, peerID, message, poll, pts, true)
 		}
 	}
 
@@ -193,6 +194,7 @@ func (h *handlers) sendPrivatePoll(
 	if !duplicate {
 		h.notifyOwners(r.Ctx, perOwner, r.UserID)
 	}
+	commitSentDraft(r, !duplicate)
 	return h.pollSendResponseWithAttempt(c, r, sender, poll, senderPts, req.RandomID, attempt, perOwner)
 }
 
@@ -234,9 +236,10 @@ func (h *handlers) sendChannelPoll(
 		return nil, nil, nil, errInternal
 	}
 	if !duplicate {
-		h.notifyChannelPost(r.Ctx, channelID)
+		h.notifyChannelPost(r.Ctx, channelID, pts)
 	}
-	return h.channelPollSendResponse(r, req, channelID, message, poll, pts)
+	commitSentDraft(r, !duplicate)
+	return h.channelPollSendResponse(r, req, channelID, message, poll, pts, duplicate)
 }
 
 func (h *handlers) channelPollSendResponse(
@@ -246,6 +249,7 @@ func (h *handlers) channelPollSendResponse(
 	message store.ChannelMessage,
 	poll store.Poll,
 	pts int,
+	replay bool,
 ) (bin.Encoder, *replyUpdate, func(), error) {
 	message.Poll = &poll
 	channels, err := h.loadChannels(r.Ctx, map[int64]bool{channelID: true}, r.UserID)
@@ -267,6 +271,12 @@ func (h *handlers) channelPollSendResponse(
 	if err != nil {
 		h.log.Error("render channel poll description", "user_id", r.UserID, "channel_id", channelID, "local_id", message.LocalID, "err", err)
 		return nil, nil, nil, errInternal
+	}
+	if replay {
+		if err := h.loadPostReactions(r.Ctx, channelID, r.UserID, !broadcast, messageTL); err != nil {
+			h.log.Error("load channel poll reactions", "channel_id", channelID, "local_id", message.LocalID, "err", err)
+			return nil, nil, nil, errInternal
+		}
 	}
 	return &tg.Updates{
 		Updates: []tg.UpdateClass{
@@ -426,6 +436,58 @@ func (h *handlers) handleGetPollVotes(r *mtproto.Request) (bin.Encoder, error) {
 	return result, nil
 }
 
+// closedChannelPollReply renders the edit a channel poll close committed at pts.
+func (h *handlers) closedChannelPollReply(r *mtproto.Request, channelID, localID int64, pts int) (*tg.Updates, error) {
+	if pts <= 0 {
+		return nil, errors.New("channel poll close has no pts")
+	}
+	messages, err := h.store.ChannelMessages(r.Ctx, channelID, []int64{localID})
+	if err != nil {
+		return nil, fmt.Errorf("load post: %w", err)
+	}
+	message, ok := messages[localID]
+	if !ok {
+		return nil, errors.New("post not found")
+	}
+	channelMessages := []store.ChannelMessage{message}
+	if err = h.attachChannelPollViews(r.Ctx, r.UserID, channelID, channelMessages); err != nil {
+		return nil, fmt.Errorf("load poll: %w", err)
+	}
+	broadcast, err := h.channelIsBroadcast(r.Ctx, channelID)
+	if err != nil {
+		return nil, fmt.Errorf("load channel kind: %w", err)
+	}
+	userRefs := map[int64]bool{}
+	if !broadcast {
+		userRefs[message.FromID] = true
+	}
+	users, err := h.loadUsers(r.Ctx, userRefs, r.UserID)
+	if err != nil {
+		return nil, fmt.Errorf("load author: %w", err)
+	}
+	channels, err := h.loadChannels(r.Ctx, map[int64]bool{channelID: true}, r.UserID)
+	if err != nil {
+		return nil, fmt.Errorf("load channel: %w", err)
+	}
+	messageTL, err := h.channelMessageToTL(channelMessages[0], r.UserID, nil, broadcast, h.dcID)
+	if err != nil {
+		return nil, fmt.Errorf("render post: %w", err)
+	}
+	// The edit replaces the post on the caller's screen, reactions included.
+	if err = h.loadPostReactions(r.Ctx, channelID, r.UserID, !broadcast, messageTL); err != nil {
+		return nil, fmt.Errorf("load reactions: %w", err)
+	}
+	return &tg.Updates{
+		Updates: []tg.UpdateClass{&tg.UpdateEditChannelMessage{
+			Message: messageTL,
+			Pts:     pts, PtsCount: 1,
+		}},
+		Users: users,
+		Chats: channels,
+		Date:  int(h.now().Unix()),
+	}, nil
+}
+
 func (h *handlers) handleClosePollAfterReplyOnConn(
 	c *mtproto.Conn,
 	r *mtproto.Request,
@@ -448,55 +510,15 @@ func (h *handlers) handleClosePollAfterReplyOnConn(
 		h.notifyOwners(r.Ctx, ownerPts, 0)
 	}
 	if peerType == store.PeerTypeChannel {
-		pts := ownerPts[r.UserID]
-		if pts <= 0 {
-			return nil, nil, nil, errInternal
-		}
-		messages, loadErr := h.store.ChannelMessages(r.Ctx, peerID, []int64{localID})
-		message, ok := messages[localID]
-		if loadErr != nil || !ok {
-			h.log.Error("load closed channel poll", "channel_id", peerID, "local_id", localID, "err", loadErr)
-			return nil, nil, nil, errInternal
-		}
-		channelMessages := []store.ChannelMessage{message}
-		if loadErr = h.attachChannelPollViews(r.Ctx, r.UserID, peerID, channelMessages); loadErr != nil {
-			h.log.Error("render closed channel poll", "channel_id", peerID, "local_id", localID, "err", loadErr)
-			return nil, nil, nil, errInternal
-		}
-		broadcast, kindErr := h.channelIsBroadcast(r.Ctx, peerID)
-		if kindErr != nil {
-			h.log.Error("load closed channel poll kind", "channel_id", peerID, "err", kindErr)
-			return nil, nil, nil, errInternal
-		}
-		userRefs := map[int64]bool{}
-		if !broadcast {
-			userRefs[message.FromID] = true
-		}
-		users, userErr := h.loadUsers(r.Ctx, userRefs, r.UserID)
-		if userErr != nil {
-			h.log.Error("load closed channel poll author", "channel_id", peerID, "err", userErr)
-			return nil, nil, nil, errInternal
-		}
-		channels, channelErr := h.loadChannels(r.Ctx, map[int64]bool{peerID: true}, r.UserID)
-		if channelErr != nil {
-			h.log.Error("load closed channel poll channel", "channel_id", peerID, "err", channelErr)
-			return nil, nil, nil, errInternal
-		}
-		messageTL, renderErr := h.channelMessageToTL(channelMessages[0], r.UserID, nil, broadcast, h.dcID)
+		h.notifyChannelPost(r.Ctx, peerID, ownerPts[r.UserID])
+		reply, renderErr := h.closedChannelPollReply(r, peerID, localID, ownerPts[r.UserID])
 		if renderErr != nil {
-			h.log.Error("render closed channel poll message", "channel_id", peerID, "local_id", localID, "err", renderErr)
-			return nil, nil, nil, errInternal
+			// The close is saved, so it must not be reported as failed. The push
+			// and getChannelDifference carry it.
+			h.log.Error("render closed channel poll", "user_id", r.UserID, "channel_id", peerID, "local_id", localID, "err", renderErr)
+			return &tg.Updates{Date: int(h.now().Unix())}, nil, nil, nil
 		}
-		h.notifyChannelPost(r.Ctx, peerID)
-		return &tg.Updates{
-			Updates: []tg.UpdateClass{&tg.UpdateEditChannelMessage{
-				Message: messageTL,
-				Pts:     pts, PtsCount: 1,
-			}},
-			Users: users,
-			Chats: channels,
-			Date:  int(h.now().Unix()),
-		}, nil, nil, nil
+		return reply, nil, nil, nil
 	}
 	pts := ownerPts[r.UserID]
 	if pts <= 0 {
@@ -628,6 +650,7 @@ func (h *handlers) sendChatPoll(
 	if !duplicate {
 		h.notifyOwners(r.Ctx, perOwner, 0)
 	}
+	commitSentDraft(r, !duplicate)
 	return h.pollSendResponse(nil, r, sender, poll, perOwner[r.UserID], req.RandomID, perOwner)
 }
 
@@ -658,6 +681,7 @@ func (h *handlers) sendSavedPoll(
 	}
 	setSenderRPCPts(attempt, pts)
 	h.logDirectMessageOutcome(r.UserID, r.UserID, sender.LocalID, pts, true, duplicate)
+	commitSentDraft(r, !duplicate)
 	return h.pollSendResponseWithAttempt(c, r, sender, poll, pts, req.RandomID, attempt)
 }
 
@@ -934,23 +958,16 @@ func (h *handlers) attachChannelPollViews(ctx context.Context, viewerID, channel
 	if err != nil {
 		return err
 	}
-	for _, localID := range pollIDs {
-		poll, err := h.store.PollForMessage(ctx, viewerID, store.PollMessageRef{
-			PeerType: store.PeerTypeChannel,
-			PeerID:   channelID,
-			LocalID:  localID,
-		})
-		if errors.Is(err, store.ErrNotMember) || errors.Is(err, store.ErrMessageInvalid) {
-			continue
-		}
-		if err != nil {
-			return err
-		}
-		for i := range messages {
-			if messages[i].LocalID == localID {
-				messages[i].Poll = &poll
-				break
-			}
+	if len(pollIDs) == 0 {
+		return nil
+	}
+	polls, err := h.store.ChannelPollViews(ctx, viewerID, channelID, pollIDs)
+	if err != nil {
+		return err
+	}
+	for i := range messages {
+		if poll, ok := polls[messages[i].LocalID]; ok {
+			messages[i].Poll = poll
 		}
 	}
 	return nil

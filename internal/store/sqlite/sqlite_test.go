@@ -45,8 +45,11 @@ func TestTransactionStartedAtUnixMicrosReportsValiditySeparately(t *testing.T) {
 		t.Fatalf("zero-valued writer clock = %d, valid %t; want 0 and true", got, valid)
 	}
 	reader := &Tx{backend: &sqlTxBackend{}}
-	if got, valid := reader.TransactionStartedAtUnixMicros(); got != 0 || valid {
-		t.Fatalf("reader clock = %d, valid %t; want 0 and false", got, valid)
+	if got, valid := reader.TransactionStartedAtUnixMicros(); got != 0 || !valid {
+		t.Fatalf("zero-valued reader clock = %d, valid %t; want 0 and true", got, valid)
+	}
+	if got, valid := (&Tx{}).TransactionStartedAtUnixMicros(); got != 0 || valid {
+		t.Fatalf("clock without a transaction = %d, valid %t; want 0 and false", got, valid)
 	}
 }
 

@@ -54,15 +54,17 @@ const maxPeerDialogs = 100
 
 // channelDialogs builds dialog entries and channel peers for the unbanned
 // memberships of userID, returning the top posts so the caller can hydrate
-// media for the whole reply in one query. New and backfilled channels use
+// media for the whole reply in one query, and their reactions by channel. New and backfilled channels use
 // their channel-create service message as the top message until the first post.
 //
 // Single query via ChannelDialogsForUser replaces the previous per-channel
 // ChannelHistory + ChannelState loop (2N queries).
-func (h *handlers) channelDialogs(ctx context.Context, userID int64, excludePinned bool) ([]tg.ChatClass, []tg.DialogClass, []store.ChannelMessage, map[int64]bool, error) {
+func (h *handlers) channelDialogs(ctx context.Context, userID int64, excludePinned bool) (
+	[]tg.ChatClass, []tg.DialogClass, []store.ChannelMessage, map[int64]bool, map[int64][]store.ChannelReactionCount, error,
+) {
 	rows, err := h.store.ChannelDialogsForUserWithPins(ctx, userID, excludePinned)
 	if err != nil {
-		return nil, nil, nil, nil, err
+		return nil, nil, nil, nil, nil, err
 	}
 	if len(rows) > maxChannelDialogs {
 		rows = rows[:maxChannelDialogs]
@@ -72,6 +74,7 @@ func (h *handlers) channelDialogs(ctx context.Context, userID int64, excludePinn
 	dialogs := make([]tg.DialogClass, 0, len(rows))
 	tops := make([]store.ChannelMessage, 0, len(rows))
 	broadcasts := make(map[int64]bool, len(rows))
+	reactions := make(map[int64][]store.ChannelReactionCount, len(rows))
 	for _, r := range rows {
 		broadcasts[r.Channel.ID] = !r.Channel.Megagroup
 		d := &tg.Dialog{
@@ -84,12 +87,13 @@ func (h *handlers) channelDialogs(ctx context.Context, userID int64, excludePinn
 		if r.Top != nil {
 			d.TopMessage = int(r.Top.LocalID)
 			tops = append(tops, *r.Top)
+			reactions[r.Channel.ID] = r.TopReactions
 		}
 		d.SetPts(r.Pts)
 		dialogs = append(dialogs, d)
 		chats = append(chats, h.channelToTL(r.Channel, r.Member, true, userID))
 	}
-	return chats, dialogs, tops, broadcasts, nil
+	return chats, dialogs, tops, broadcasts, reactions, nil
 }
 
 // handleGetDialogs serves messages.getDialogs: the caller's conversation list
@@ -270,8 +274,9 @@ func (h *handlers) handleGetDialogs(r *mtproto.Request) (bin.Encoder, error) {
 	// distinguishes it from the initial request.
 	var channelPeers []tg.ChatClass
 	var channelDialogs []tg.DialogClass
+	fwdChannels := make(map[int64]bool)
 	if firstPage {
-		peers, ds, channelTops, channelBroadcasts, cerr := h.channelDialogs(r.Ctx, r.UserID, req.ExcludePinned)
+		peers, ds, channelTops, channelBroadcasts, channelReactions, cerr := h.channelDialogs(r.Ctx, r.UserID, req.ExcludePinned)
 		if cerr != nil {
 			h.log.Error("get dialogs channels", "user_id", r.UserID, "err", cerr)
 			return nil, errInternal
@@ -297,10 +302,12 @@ func (h *handlers) handleGetDialogs(r *mtproto.Request) (bin.Encoder, error) {
 				h.log.Error("render channel dialog poll description", "user_id", r.UserID, "channel_id", m.ChannelID, "local_id", m.LocalID, "err", renderErr)
 				return nil, errInternal
 			}
+			setPostReactions(message, channelReactions[m.ChannelID], !channelBroadcasts[m.ChannelID])
 			channelMsgs = append(channelMsgs, message)
 			if !channelBroadcasts[m.ChannelID] {
 				peerIDs[m.FromID] = true
 			}
+			addChannelForwardRefs(m, peerIDs, fwdChannels)
 		}
 		tlMsgs = append(channelMsgs, tlMsgs...)
 		profile.mark("channel message rendering")
@@ -340,6 +347,11 @@ func (h *handlers) handleGetDialogs(r *mtproto.Request) (bin.Encoder, error) {
 	}
 	profile.mark("chat loading")
 	chats = append(chats, channelPeers...)
+	chats, err = h.appendForwardChannels(r.Ctx, chats, fwdChannels, r.UserID)
+	if err != nil {
+		h.log.Error("get dialogs forward channels", "user_id", r.UserID, "err", err)
+		return nil, errInternal
+	}
 	// Read the exact total on every page so short and full pages issue the same
 	// statements. The maintained count makes this lookup independent of list size.
 	total, err := h.store.CountDialogsWithPins(r.Ctx, r.UserID, req.ExcludePinned)
@@ -458,6 +470,8 @@ func (h *handlers) peerDialogsToTL(ctx context.Context, snapshot store.PeerDialo
 	seenChats := map[int64]bool{}
 	seenChannels := map[int64]bool{}
 
+	fwdUsers := make(map[int64]bool)
+	fwdChannels := make(map[int64]bool)
 	for _, selected := range snapshot.Dialogs {
 		d := selected.Dialog
 		tlDialog := &tg.Dialog{
@@ -504,10 +518,12 @@ func (h *handlers) peerDialogsToTL(ctx context.Context, snapshot store.PeerDialo
 			}
 		case selected.ChannelMessage != nil:
 			channel := snapshot.Channels[d.PeerID]
+			addChannelForwardRefs(*selected.ChannelMessage, fwdUsers, fwdChannels)
 			tlMessage, renderErr := h.channelMessageToTL(*selected.ChannelMessage, viewerID, media, !channel.Megagroup, h.dcID)
 			if renderErr != nil {
 				return nil, renderErr
 			}
+			setPostReactions(tlMessage, selected.ChannelReactions, channel.Megagroup)
 			tlMsgs = append(tlMsgs, tlMessage)
 		}
 	}
@@ -542,6 +558,18 @@ func (h *handlers) peerDialogsToTL(ctx context.Context, snapshot store.PeerDialo
 		return nil, err
 	}
 
+	// The snapshot holds nobody a forward header alone names.
+	for id := range snapshot.Users {
+		delete(fwdUsers, id)
+	}
+	if len(fwdUsers) > 0 {
+		forwarded, err := h.loadUsers(ctx, fwdUsers, viewerID)
+		if err != nil {
+			return nil, err
+		}
+		users = append(users, forwarded...)
+	}
+
 	chats := make([]tg.ChatClass, 0, len(chatIDs)+len(channelIDs))
 	for _, chatID := range chatIDs {
 		chat, ok := snapshot.Chats[chatID]
@@ -564,6 +592,10 @@ func (h *handlers) peerDialogsToTL(ctx context.Context, snapshot store.PeerDialo
 			continue
 		}
 		chats = append(chats, h.channelToTL(channel, snapshot.ChannelMembers[channelID], true, viewerID))
+	}
+	chats, err = h.appendForwardChannels(ctx, chats, fwdChannels, viewerID)
+	if err != nil {
+		return nil, err
 	}
 	if err = h.attachDialogUnreadMarks(ctx, viewerID, tlDialogs); err != nil {
 		return nil, err

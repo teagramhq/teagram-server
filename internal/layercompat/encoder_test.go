@@ -2,6 +2,7 @@ package layercompat_test
 
 import (
 	"bytes"
+	"cmp"
 	"encoding/binary"
 	"testing"
 
@@ -34,6 +35,16 @@ func TestDependsOnLayer(t *testing.T) {
 	if !layercompat.DependsOnLayer(update) {
 		t.Fatal("nested reply header needs the declared layer's constructor")
 	}
+	// Constructors that changed after layer 231 only.
+	for name, enc := range map[string]bin.Encoder{
+		"updatePeerSettings": &tg.Updates{Updates: []tg.UpdateClass{&tg.UpdatePeerSettings{Peer: &tg.PeerUser{UserID: 7}}}},
+		"draftMessage":       &tg.Updates{Updates: []tg.UpdateClass{&tg.UpdateDraftMessage{Peer: &tg.PeerUser{UserID: 7}, Draft: &tg.DraftMessage{}}}},
+		"users.userFull":     &tg.UsersUserFull{},
+	} {
+		if !layercompat.DependsOnLayer(enc) {
+			t.Errorf("%s needs the declared layer's constructor", name)
+		}
+	}
 }
 
 func TestForLayerKeepsConstructorFormsPerConnection(t *testing.T) {
@@ -52,11 +63,13 @@ func TestForLayerKeepsConstructorFormsPerConnection(t *testing.T) {
 		enc  bin.Encoder
 		old  uint32
 		new  uint32
-		off  int
+		// latest is the id from layer 235 where it differs from new.
+		latest uint32
+		off    int
 	}{
 		{name: "channel", enc: channel, old: 0xd49f34c6, new: 0x7ad15240, off: 0},
 		{name: "channelFull", enc: channelFull, old: 0xa04e8d3a, new: 0xc4c4dd40, off: 0},
-		{name: "userFull", enc: userFull, old: 0x06cbe645, new: 0xb90c2afd, off: 4},
+		{name: "userFull", enc: userFull, old: 0x06cbe645, new: 0xb90c2afd, latest: 0x12c774ad, off: 4},
 		{name: "messageReplyHeader", enc: replyHeader, old: 0x1b97dd66, new: 0xddb5ab75, off: 0},
 	}
 
@@ -76,14 +89,15 @@ func TestForLayerKeepsConstructorFormsPerConnection(t *testing.T) {
 				}
 			}
 
-			for _, layer := range []struct {
-				value int64
-				known bool
-			}{{known: false}, {value: 10000, known: true}} {
-				newer := encodeForTest(t, tt.enc, layer.value, layer.known)
-				if got := idAt(newer, tt.off); got != tt.new {
-					t.Fatalf("unknown/future constructor = %#08x, want %#08x", got, tt.new)
-				}
+			undeclared := encodeForTest(t, tt.enc, 0, false)
+			if got := idAt(undeclared, tt.off); got != tt.old {
+				t.Fatalf("undeclared constructor = %#08x, want %#08x", got, tt.old)
+			}
+
+			future := encodeForTest(t, tt.enc, 10000, true)
+			want := cmp.Or(tt.latest, tt.new)
+			if got := idAt(future, tt.off); got != want {
+				t.Fatalf("future constructor = %#08x, want %#08x", got, want)
 			}
 		})
 	}
@@ -199,6 +213,58 @@ func TestForLayerAdaptsNestedConstructorInterfaces(t *testing.T) {
 	updateBytes := encodeForTest(t, &tg.UpdateNewMessage{Message: message}, 228, true)
 	if !bytes.Contains(updateBytes, oldHeader) || bytes.Contains(updateBytes, newHeader) {
 		t.Fatal("getDifference message reply did not use only the legacy constructor")
+	}
+}
+
+func TestForLayerAdaptsReplyTargetInDrafts(t *testing.T) {
+	const olderID, newerID = 0x3bd4b7c2, 0x75c1ad70
+
+	reply := &tg.InputReplyToMessage{
+		ReplyToMsgID: 3,
+		QuoteRich:    []tg.RichTextClass{&tg.TextPlain{Text: "omit-this-quote"}},
+	}
+	reply.SetQuoteText("kept-quote")
+	draft := &tg.DraftMessage{ReplyTo: reply, Message: "draft text", Date: 1}
+	dialogs := &tg.MessagesDialogs{Dialogs: []tg.DialogClass{
+		&tg.Dialog{Peer: &tg.PeerUser{UserID: 7}, Draft: draft},
+	}}
+	update := &tg.UpdateDraftMessage{Peer: &tg.PeerUser{UserID: 7}, Draft: draft}
+	results := map[string]bin.Encoder{
+		"dialogs":    dialogs,
+		"difference": &tg.UpdatesDifference{OtherUpdates: []tg.UpdateClass{update}},
+		"push":       &tg.Updates{Updates: []tg.UpdateClass{update}},
+	}
+
+	olderTag := binary.LittleEndian.AppendUint32(nil, olderID)
+	newerTag := binary.LittleEndian.AppendUint32(nil, newerID)
+	for name, result := range results {
+		t.Run(name, func(t *testing.T) {
+			for _, layer := range []int64{228, 231} {
+				encoded := encodeForTest(t, result, layer, true)
+				at := bytes.Index(encoded, olderTag)
+				if at < 0 || bytes.Contains(encoded, newerTag) {
+					t.Fatalf("layer %d reply target did not use only the older constructor", layer)
+				}
+				if flags := idAt(encoded, at+4); flags&(1<<8) != 0 {
+					t.Fatalf("layer %d reply target has quote_rich flag %#08x", layer, flags)
+				}
+				if bytes.Contains(encoded, []byte("omit-this-quote")) || !bytes.Contains(encoded, []byte("kept-quote")) {
+					t.Fatalf("layer %d reply target has the wrong quote fields", layer)
+				}
+			}
+			for _, layer := range []int64{232, 233, 234} {
+				encoded := encodeForTest(t, result, layer, true)
+				if !bytes.Contains(encoded, newerTag) || bytes.Contains(encoded, olderTag) {
+					t.Fatalf("layer %d reply target did not use only the current constructor", layer)
+				}
+				if !bytes.Contains(encoded, []byte("omit-this-quote")) {
+					t.Fatalf("layer %d reply target lost quote_rich", layer)
+				}
+			}
+		})
+	}
+	if draft.ReplyTo != reply || len(reply.QuoteRich) != 1 || !reply.Flags.Has(8) {
+		t.Fatal("older encoding changed the shared draft reply target")
 	}
 }
 

@@ -28,7 +28,7 @@ func TestNormalizeLegacyInputReplyToMessage(t *testing.T) {
 	}
 	var encoded bin.Buffer
 	if err := request.Encode(&encoded); err != nil {
-		t.Fatalf("encode layer 233 request: %v", err)
+		t.Fatalf("encode current request: %v", err)
 	}
 	newID := make([]byte, 4)
 	binary.LittleEndian.PutUint32(newID, newInputReplyToMessageTypeID)
@@ -429,7 +429,7 @@ func assertLayerCompatReplyHeader(t *testing.T, path string, updates []tg.Update
 	t.Fatalf("%s has no new-message update", path)
 }
 
-func TestCustomConstructorsDoNotCollideWithLayer233(t *testing.T) {
+func TestCustomConstructorsDoNotCollideWithLayer237(t *testing.T) {
 	types := tg.TypesMap()
 	for _, constructor := range []struct {
 		name string
@@ -446,5 +446,154 @@ func TestCustomConstructorsDoNotCollideWithLayer233(t *testing.T) {
 		if name, exists := types[constructor.id]; exists {
 			t.Errorf("custom constructor %s (%#08x) collides with Telegram type %q", constructor.name, constructor.id, name)
 		}
+	}
+}
+
+// TestLayer233ConnectionLoadsDialogsAndDifference drives a layer-233 and a
+// layer-234 connection of one account through dialog load, getDifference, a
+// resent getDifference and a draft push.
+func TestLayer233ConnectionLoadsDialogsAndDifference(t *testing.T) {
+	ctx := context.Background()
+	blobs, err := blob.NewLocal(t.TempDir())
+	if err != nil {
+		t.Fatalf("blob store: %v", err)
+	}
+	s, err := store.Open(ctx, pgtest.DSN(t), pgtest.EncKey(), store.WithBlobStore(blobs))
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := s.Close(); err != nil {
+			t.Errorf("close store: %v", err)
+		}
+	})
+	viewer, err := s.CreateUser(ctx, "+15551296411")
+	if err != nil {
+		t.Fatalf("viewer: %v", err)
+	}
+	peer, err := s.CreateUser(ctx, "+15551296412")
+	if err != nil {
+		t.Fatalf("peer: %v", err)
+	}
+	if _, _, _, duplicate, err := s.SendMessage(ctx, peer.ID, viewer.ID, "incoming", 9940110, 0, 0); err != nil || duplicate {
+		t.Fatalf("store message: duplicate=%v err=%v", duplicate, err)
+	}
+
+	h := testHandlers(s)
+	registry := mtproto.NewSessionRegistry()
+	dispatcher := New(s, 2, &tg.Config{}, slog.New(slog.DiscardHandler), false, TestMaxFileBytes, blobs, TestMaxUserStorageBytes, h.peers, h.photos, config.RateLimitsConfig{}, config.RegistrationClosed)
+	type client struct {
+		layer     int
+		conn      *mtproto.Conn
+		key       crypto.AuthKey
+		transport *recordingNotifyTransport
+	}
+	layers := []int{233, 234}
+	clients := make([]client, 0, len(layers))
+	for i, layer := range layers {
+		c := client{layer: layer, key: retryTestKey(byte(43 + i)), transport: &recordingNotifyTransport{}}
+		c.conn = mtproto.NewTestConn(c.transport, c.key)
+		c.conn.SetOwner(viewer.ID)
+		declareLayerForTest(t, c.conn, layer)
+		if !registry.Add(viewer.ID, c.conn) {
+			t.Fatalf("register layer %d connection", layer)
+		}
+		t.Cleanup(func() { registry.Remove(viewer.ID, c.conn) })
+		clients = append(clients, c)
+	}
+
+	call := func(c client, msgID int64, request bin.Encoder) []byte {
+		t.Helper()
+		var body bin.Buffer
+		if err := request.Encode(&body); err != nil {
+			t.Fatalf("encode %T: %v", request, err)
+		}
+		start := c.transport.count()
+		if err := dispatcher.OnMessage(c.conn, &mtproto.Request{
+			KeyKind:   mtproto.AuthKeyPermanent,
+			AuthKeyID: c.key.ID, UserID: viewer.ID, SessionID: 1, MsgID: msgID, Buf: &body, Ctx: ctx,
+		}); err != nil {
+			t.Fatalf("layer %d dispatch %T: %v", c.layer, request, err)
+		}
+		return rpcResultPayload(t, c.key, c.transport.framesFrom(start), msgID)
+	}
+	call(clients[1], 1<<32, &tg.MessagesSaveDraftRequest{
+		Peer:    &tg.InputPeerUser{UserID: peer.ID, AccessHash: h.peers.Derive(viewer.ID, peerhash.KindUser, peer.ID)},
+		Message: "unsent draft",
+	})
+
+	id := func(v uint32) []byte { return binary.LittleEndian.AppendUint32(nil, v) }
+	assertDraftForm := func(path string, layer int, body []byte) {
+		t.Helper()
+		want, other := uint32(tg.DraftMessageTypeID), uint32(0x60fe3294)
+		if layer == 233 {
+			want, other = other, want
+		}
+		if !bytes.Contains(body, id(want)) || bytes.Contains(body, id(other)) {
+			t.Fatalf("layer %d %s: draft is not %#08x: %x", layer, path, want, body)
+		}
+		if !bytes.Contains(body, []byte("unsent draft")) {
+			t.Fatalf("layer %d %s lost the draft text", layer, path)
+		}
+	}
+	// decode233 rewrites a layer-233 body into the layer-234 schema that this
+	// build can decode: a new empty flags word and the newer draft id.
+	decode233 := func(body []byte, current uint32) []byte {
+		upgraded := append(id(current), 0, 0, 0, 0)
+		upgraded = append(upgraded, body[4:]...)
+		return bytes.ReplaceAll(upgraded, id(0x60fe3294), id(tg.DraftMessageTypeID))
+	}
+
+	for _, c := range clients {
+		dialogsBody := call(c, 1<<32+4, &tg.MessagesGetDialogsRequest{OffsetPeer: &tg.InputPeerEmpty{}, Limit: 20})
+		assertDraftForm("messages.getDialogs", c.layer, dialogsBody)
+		wantDialogs, wantDifference := uint32(tg.MessagesDialogsTypeID), uint32(tg.UpdatesDifferenceTypeID)
+		if c.layer == 233 {
+			wantDialogs, wantDifference = 0x15ba6c40, 0x00f49ca0
+		}
+		if got := binary.LittleEndian.Uint32(dialogsBody); got != wantDialogs {
+			t.Fatalf("layer %d messages.getDialogs = %#08x, want %#08x", c.layer, got, wantDialogs)
+		}
+		if c.layer == 233 {
+			dialogsBody = decode233(dialogsBody, tg.MessagesDialogsTypeID)
+		}
+		var dialogs tg.MessagesDialogs
+		if err := dialogs.Decode(&bin.Buffer{Buf: dialogsBody}); err != nil {
+			t.Fatalf("layer %d decode dialogs: %v", c.layer, err)
+		}
+		if len(dialogs.Dialogs) != 1 || len(dialogs.Messages) != 1 || len(dialogs.Users) == 0 {
+			t.Fatalf("layer %d dialogs = %d, messages = %d, users = %d", c.layer, len(dialogs.Dialogs), len(dialogs.Messages), len(dialogs.Users))
+		}
+
+		differenceBody := call(c, 1<<32+8, &tg.UpdatesGetDifferenceRequest{Date: 1})
+		if got := binary.LittleEndian.Uint32(differenceBody); got != wantDifference {
+			t.Fatalf("layer %d updates.getDifference = %#08x, want %#08x", c.layer, got, wantDifference)
+		}
+		assertDraftForm("updates.getDifference", c.layer, differenceBody)
+		if c.layer == 233 {
+			differenceBody = decode233(differenceBody, tg.UpdatesDifferenceTypeID)
+		}
+		var difference tg.UpdatesDifference
+		if err := difference.Decode(&bin.Buffer{Buf: differenceBody}); err != nil {
+			t.Fatalf("layer %d decode difference: %v", c.layer, err)
+		}
+		if len(difference.NewMessages) != 1 {
+			t.Fatalf("layer %d difference has %d new messages, want 1", c.layer, len(difference.NewMessages))
+		}
+	}
+
+	updater := NewUpdater(s, 2, registry, nil, pgtest.PeerDeriver())
+	starts := []int{clients[0].transport.count(), clients[1].transport.count()}
+	updater.DeliverCloudDraft(ctx, viewer.ID, store.PeerDialogKey{PeerType: store.PeerTypeUser, PeerID: peer.ID})
+	for i, c := range clients {
+		frames := c.transport.framesFrom(starts[i])
+		if len(frames) != 1 {
+			t.Fatalf("layer %d draft push frames = %d, want 1", c.layer, len(frames))
+		}
+		message, err := crypto.NewClientCipher(crypto.DefaultRand()).DecryptFromBuffer(c.key, &bin.Buffer{Buf: frames[0]})
+		if err != nil {
+			t.Fatalf("layer %d decrypt draft push: %v", c.layer, err)
+		}
+		assertDraftForm("draft push", c.layer, message.Data())
 	}
 }

@@ -7,6 +7,8 @@ package dbsqlite
 
 import (
 	"context"
+
+	"github.com/jackc/pgx/v5/pgtype"
 )
 
 const bumpChannelVersionForAvailableReactions = `-- name: BumpChannelVersionForAvailableReactions :execrows
@@ -61,6 +63,104 @@ func (q *Queries) ChannelAvailableReactionsByIDs(ctx context.Context, channelIds
 	return items, nil
 }
 
+const channelMessageReactionListForMember = `-- name: ChannelMessageReactionListForMember :many
+WITH clock AS MATERIALIZED (
+    SELECT sqlite_now_unix_micros() AS now
+), visible_message AS MATERIALIZED (
+    SELECT message.channel_id, message.local_id
+    FROM channel_messages AS message
+    JOIN channels AS channel ON channel.id = message.channel_id
+    JOIN channel_participants AS participant
+      ON participant.channel_id = message.channel_id
+     AND participant.user_id = ?1
+    WHERE message.channel_id = ?2
+      AND message.local_id = ?3
+      AND (participant.banned_until IS NULL OR participant.banned_until <= (SELECT now FROM clock))
+      AND message.local_id > participant.available_min_id
+      AND message.deleted = false
+      AND message.action_type = 0
+      AND (message.expires_at IS NULL OR message.expires_at > (SELECT now FROM clock))
+      AND channel.deleted_at IS NULL
+      AND EXISTS (
+          SELECT 1 FROM users AS viewer
+          WHERE viewer.id = ?1 AND viewer.deleted_at IS NULL
+      )
+      AND channel.megagroup = true
+), matching AS MATERIALIZED (
+    SELECT reaction.reactor_id, reaction.reaction, reaction.created_at
+    FROM visible_message AS message
+    CROSS JOIN channel_message_reactions AS reaction
+      ON reaction.channel_id = message.channel_id
+     AND reaction.local_id = message.local_id
+    WHERE ?4 = ''
+       OR reaction.reaction = ?4
+), page AS MATERIALIZED (
+    SELECT reactor_id, reaction, created_at
+    FROM matching
+    WHERE reactor_id > ?5
+    ORDER BY reactor_id
+    LIMIT ?6
+)
+SELECT EXISTS (SELECT 1 FROM visible_message) AS message_visible,
+       (SELECT count(*) FROM matching) AS reaction_count,
+       page.reactor_id,
+       page.reaction,
+       page.created_at
+FROM (SELECT 1) AS requested
+LEFT JOIN page ON true
+ORDER BY page.reactor_id NULLS LAST;
+`
+
+type ChannelMessageReactionListForMemberParams struct {
+	UserID          int64
+	ChannelID       int64
+	LocalID         int64
+	Reaction        string
+	OffsetReactorID int64
+	PageSize        int64
+}
+
+type ChannelMessageReactionListForMemberRow struct {
+	MessageVisible bool
+	ReactionCount  int64
+	ReactorID      *int64
+	Reaction       *string
+	CreatedAt      pgtype.Timestamptz
+}
+
+func (q *Queries) ChannelMessageReactionListForMember(ctx context.Context, arg ChannelMessageReactionListForMemberParams) ([]ChannelMessageReactionListForMemberRow, error) {
+	rows, err := q.db.QueryContext(ctx, channelMessageReactionListForMember,
+		arg.UserID,
+		arg.ChannelID,
+		arg.LocalID,
+		arg.Reaction,
+		arg.OffsetReactorID,
+		arg.PageSize,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ChannelMessageReactionListForMemberRow
+	for rows.Next() {
+		var i ChannelMessageReactionListForMemberRow
+		if err := rows.Scan(
+			&i.MessageVisible,
+			&i.ReactionCount,
+			&i.ReactorID,
+			&i.Reaction,
+			&i.CreatedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const channelOwnReactionsByMessageIDs = `-- name: ChannelOwnReactionsByMessageIDs :many
 SELECT reaction.local_id, reaction.reaction
 FROM channel_message_reactions AS reaction
@@ -76,6 +176,10 @@ WHERE reaction.channel_id = CAST(?1 AS INTEGER)
   AND (message.expires_at IS NULL OR message.expires_at > sqlite_now_unix_micros())
   AND channel.deleted_at IS NULL
 ORDER BY reaction.local_id;
+
+
+
+
 
 
 
@@ -104,6 +208,48 @@ func (q *Queries) ChannelOwnReactionsByMessageIDs(ctx context.Context, arg Chann
 	for rows.Next() {
 		var i ChannelOwnReactionsByMessageIDsRow
 		if err := rows.Scan(&i.LocalID, &i.Reaction); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const channelReactionChoicesByReactors = `-- name: ChannelReactionChoicesByReactors :many
+SELECT reactor_id, local_id, reaction
+FROM channel_message_reactions
+WHERE channel_id = CAST(?1 AS INTEGER)
+  AND reactor_id IN (SELECT value FROM json_each(CAST(?2 AS TEXT)))
+  AND local_id IN (SELECT value FROM json_each(CAST(?3 AS TEXT)));
+`
+
+type ChannelReactionChoicesByReactorsParams struct {
+	ChannelID  int64
+	ReactorIds []int64
+	LocalIds   []int64
+}
+
+type ChannelReactionChoicesByReactorsRow struct {
+	ReactorID int64
+	LocalID   int64
+	Reaction  string
+}
+
+// ChannelReactionChoicesByReactors marks which of the counted reactions each of
+// several viewers chose, so one delivery reads them for all its viewers.
+func (q *Queries) ChannelReactionChoicesByReactors(ctx context.Context, arg ChannelReactionChoicesByReactorsParams) ([]ChannelReactionChoicesByReactorsRow, error) {
+	rows, err := q.db.QueryContext(ctx, channelReactionChoicesByReactors, arg.ChannelID, arg.ReactorIds, arg.LocalIds)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ChannelReactionChoicesByReactorsRow
+	for rows.Next() {
+		var i ChannelReactionChoicesByReactorsRow
+		if err := rows.Scan(&i.ReactorID, &i.LocalID, &i.Reaction); err != nil {
 			return nil, err
 		}
 		items = append(items, i)
@@ -244,6 +390,98 @@ func (q *Queries) ChannelReactionParticipantForShare(ctx context.Context, arg Ch
 	return i, err
 }
 
+const channelReactionsByPosts = `-- name: ChannelReactionsByPosts :many
+WITH clock AS MATERIALIZED (
+    SELECT sqlite_now_unix_micros() AS now
+), requested AS MATERIALIZED (
+    
+    
+    SELECT max(CASE WHEN field = 1 THEN value END) AS channel_id,
+           max(CASE WHEN field = 2 THEN value END) AS local_id
+    FROM (
+        SELECT key AS position, 1 AS field, CAST(value AS INTEGER) AS value
+        FROM json_each(?2)
+        UNION ALL
+        SELECT key AS position, 2 AS field, CAST(value AS INTEGER) AS value
+        FROM json_each(?3)
+    )
+    GROUP BY position
+), visible AS MATERIALIZED (
+    
+    SELECT message.channel_id, message.local_id
+    FROM requested
+    CROSS JOIN channel_messages AS message
+      ON message.channel_id = requested.channel_id
+     AND message.local_id = requested.local_id
+    CROSS JOIN channels AS channel ON channel.id = message.channel_id
+    CROSS JOIN channel_participants AS participant
+      ON participant.channel_id = message.channel_id
+     AND participant.user_id = ?1
+    CROSS JOIN users AS viewer ON viewer.id = participant.user_id AND viewer.deleted_at IS NULL
+    WHERE message.action_type = 0
+      AND message.deleted = false
+      AND (message.expires_at IS NULL OR message.expires_at > (SELECT now FROM clock))
+      AND channel.deleted_at IS NULL
+      AND message.local_id > participant.available_min_id
+      AND (participant.banned_until IS NULL OR participant.banned_until <= (SELECT now FROM clock))
+)
+SELECT reaction.channel_id, reaction.local_id, reaction.reaction,
+       CAST(count(*) AS INTEGER) AS reaction_count,
+       CAST(count(*) FILTER (WHERE reaction.reactor_id = ?1) AS INTEGER) AS viewer_count
+FROM visible
+CROSS JOIN channel_message_reactions AS reaction
+  ON reaction.channel_id = visible.channel_id
+ AND reaction.local_id = visible.local_id
+GROUP BY reaction.channel_id, reaction.local_id, reaction.reaction
+ORDER BY reaction.channel_id, reaction.local_id, reaction.reaction;
+`
+
+type ChannelReactionsByPostsParams struct {
+	ViewerID   int64
+	ChannelIds []int64
+	LocalIds   []int64
+}
+
+type ChannelReactionsByPostsRow struct {
+	ChannelID     int64
+	LocalID       int64
+	Reaction      string
+	ReactionCount int64
+	ViewerCount   int64
+}
+
+// ChannelReactionsByPosts counts the reactions of posts in several channels
+// and how many of each are the viewer's, so a list of channels takes one
+// statement. The arrays pair by position. A post counts only while the viewer
+// is an unbanned member who can read it, checked in this statement because the
+// caller's own check may be older. Only a count of the viewer's own rows leaves
+// the store, never another reactor's identity.
+func (q *Queries) ChannelReactionsByPosts(ctx context.Context, arg ChannelReactionsByPostsParams) ([]ChannelReactionsByPostsRow, error) {
+	rows, err := q.db.QueryContext(ctx, channelReactionsByPosts, arg.ViewerID, arg.ChannelIds, arg.LocalIds)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ChannelReactionsByPostsRow
+	for rows.Next() {
+		var i ChannelReactionsByPostsRow
+		if err := rows.Scan(
+			&i.ChannelID,
+			&i.LocalID,
+			&i.Reaction,
+			&i.ReactionCount,
+			&i.ViewerCount,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const deleteChannelMessageReaction = `-- name: DeleteChannelMessageReaction :exec
 DELETE FROM channel_message_reactions
 WHERE channel_id = CAST(?1 AS INTEGER)
@@ -302,6 +540,34 @@ func (q *Queries) LockChannelForReaction(ctx context.Context, channelID int64) (
 	var id int64
 	err := row.Scan(&id)
 	return id, err
+}
+
+const setChannelAvailableReactions = `-- name: SetChannelAvailableReactions :exec
+INSERT INTO channel_available_reactions (channel_id, mode, reactions, allow_custom, custom_emoji_ids)
+VALUES (?1, ?2, ?3,
+        ?4, ?5)
+ON CONFLICT (channel_id)
+DO UPDATE SET mode = EXCLUDED.mode, reactions = EXCLUDED.reactions,
+              allow_custom = EXCLUDED.allow_custom, custom_emoji_ids = EXCLUDED.custom_emoji_ids;
+`
+
+type SetChannelAvailableReactionsParams struct {
+	ChannelID      int64
+	Mode           string
+	Reactions      []string
+	AllowCustom    bool
+	CustomEmojiIds []int64
+}
+
+func (q *Queries) SetChannelAvailableReactions(ctx context.Context, arg SetChannelAvailableReactionsParams) error {
+	_, err := q.db.ExecContext(ctx, setChannelAvailableReactions,
+		arg.ChannelID,
+		arg.Mode,
+		arg.Reactions,
+		arg.AllowCustom,
+		arg.CustomEmojiIds,
+	)
+	return err
 }
 
 const upsertChannelMessageReaction = `-- name: UpsertChannelMessageReaction :exec

@@ -38,11 +38,14 @@ func parseChannelParticipantsFilter(filter tg.ChannelParticipantsFilterClass) (c
 		parsed.query = f.Q
 		parsed.adminOnly = true
 	case *tg.ChannelParticipantsSearch:
+		// Clients list members with an empty search. Serving it as the recent
+		// filter also keeps it off the per-user name matching.
+		if f.Q == "" {
+			parsed.storeFilter = store.ChannelParticipantFilterRecent
+			break
+		}
 		parsed.storeFilter = store.ChannelParticipantFilterSearch
 		parsed.query = f.Q
-		if parsed.query == "" {
-			return channelParticipantsFilter{}, errSearchQueryEmpty
-		}
 	case *tg.ChannelParticipantsContacts:
 		parsed.storeFilter = store.ChannelParticipantFilterContacts
 	case *tg.ChannelParticipantsBots:
@@ -125,7 +128,7 @@ func (h *handlers) handleGetParticipants(r *mtproto.Request) (bin.Encoder, error
 	participants := make([]tg.ChannelParticipantClass, len(snapshot.Participants))
 	now := time.Now()
 	for i, member := range snapshot.Participants {
-		participants[i] = channelParticipantToTL(member, r.UserID, now, deleted[member.UserID])
+		participants[i] = channelParticipantToTL(member, snapshot.Channel.Megagroup, r.UserID, now, deleted[member.UserID])
 	}
 	return &tg.ChannelsChannelParticipants{
 		Count:        int(snapshot.Count),
@@ -176,7 +179,7 @@ func (h *handlers) handleGetParticipant(r *mtproto.Request) (bin.Encoder, error)
 		return nil, errInternal
 	}
 	return &tg.ChannelsChannelParticipant{
-		Participant: channelParticipantToTL(snapshot.Participant, r.UserID, time.Now(), deletedParticipantIDs(users)[participantID]),
+		Participant: channelParticipantToTL(snapshot.Participant, snapshot.Channel.Megagroup, r.UserID, time.Now(), deletedParticipantIDs(users)[participantID]),
 		Chats:       []tg.ChatClass{h.channelToTL(snapshot.Channel, snapshot.Viewer, true, r.UserID)},
 		Users:       users,
 	}, nil
@@ -192,7 +195,14 @@ func deletedParticipantIDs(users []tg.UserClass) map[int64]bool {
 	return deleted
 }
 
-func channelParticipantToTL(member store.ChannelMember, viewerID int64, now time.Time, deleted bool) tg.ChannelParticipantClass {
+// channelAdminRights is what an admin is told they hold. The channel object and
+// the participant state the same set, since a client keeps whichever it read
+// last. Only a broadcast's admins may edit posts.
+func channelAdminRights(member store.ChannelMember, megagroup bool) tg.ChatAdminRights {
+	return tg.ChatAdminRights{ChangeInfo: member.AdminChangeInfo, Other: true, EditMessages: !megagroup}
+}
+
+func channelParticipantToTL(member store.ChannelMember, megagroup bool, viewerID int64, now time.Time, deleted bool) tg.ChannelParticipantClass {
 	if deleted {
 		return &tg.ChannelParticipantLeft{Peer: &tg.PeerUser{UserID: member.UserID}}
 	}
@@ -227,7 +237,7 @@ func channelParticipantToTL(member store.ChannelMember, viewerID int64, now time
 			UserID:      member.UserID,
 			PromotedBy:  0,
 			Date:        date,
-			AdminRights: tg.ChatAdminRights{ChangeInfo: member.AdminChangeInfo, Other: true},
+			AdminRights: channelAdminRights(member, megagroup),
 		}
 	default:
 		return &tg.ChannelParticipant{UserID: member.UserID, Date: date}

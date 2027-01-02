@@ -11,10 +11,10 @@ import (
 	"github.com/teagramhq/teagram-server/internal/store"
 )
 
-// handleSearchGlobal serves messages.searchGlobal: keyword search across every
-// dialog the caller is in, user, chat and channel peers in one reply. Only
-// InputMessagesFilterEmpty is accepted, and an empty query is refused, the same
-// two rejections messages.search makes.
+// handleSearchGlobal serves messages.searchGlobal: search across every dialog
+// the caller is in, user, chat and channel peers in one reply. It accepts the
+// empty filter, which needs a text, and the media filters messages.search
+// accepts except polls, with or without a text.
 //
 // The result set is the union of two authorized sets and widens neither: owned
 // rows for user and chat peers, membership-gated shared rows for channel peers.
@@ -34,14 +34,19 @@ func (h *handlers) handleSearchGlobal(r *mtproto.Request) (bin.Encoder, error) {
 	if r.UserID == 0 {
 		return nil, errAuthKeyUnreg
 	}
-	if req.Q == "" {
+	var mediaFilter store.MediaSearchFilter
+	if _, ok := req.Filter.(*tg.InputMessagesFilterEmpty); !ok {
+		filter, supported := mediaSearchFilterFromTL(req.Filter)
+		if !supported || filter == store.MediaSearchFilterPoll {
+			return nil, errInputFilterInvalid
+		}
+		mediaFilter = filter
+	}
+	if req.Q == "" && mediaFilter == 0 {
 		return nil, errSearchQueryEmpty
 	}
 	if utf8.RuneCountInString(req.Q) > maxSearchQueryLen {
 		return nil, errMessageTooLong
-	}
-	if _, ok := req.Filter.(*tg.InputMessagesFilterEmpty); !ok {
-		return nil, errInputFilterInvalid
 	}
 	// Classifying the cursor's peer is the access_hash check and nothing else —
 	// pure derivation, no database access — so it belongs above the quota with
@@ -95,7 +100,12 @@ func (h *handlers) handleSearchGlobal(r *mtproto.Request) (bin.Encoder, error) {
 			MsgID:    int64(req.OffsetID),
 		}
 	}
-	hits, err := h.store.SearchGlobal(r.Ctx, r.UserID, req.Q, cursor, limit)
+	var hits []store.GlobalSearchHit
+	if mediaFilter != 0 {
+		hits, err = h.store.SearchGlobalMedia(r.Ctx, r.UserID, mediaFilter, req.Q, cursor, limit)
+	} else {
+		hits, err = h.store.SearchGlobal(r.Ctx, r.UserID, req.Q, cursor, limit)
+	}
 	if err != nil {
 		return nil, h.searchGlobalError(r.UserID, err)
 	}
@@ -269,8 +279,19 @@ func (h *handlers) globalSearchSlice(r *mtproto.Request, hits []store.GlobalSear
 		}
 	}
 
+	postRefs := make([]store.ChannelPostRef, len(posts))
+	for i, post := range posts {
+		postRefs[i] = store.ChannelPostRef{ChannelID: post.ChannelID, LocalID: post.LocalID}
+	}
+	postReactions, err := h.store.ChannelReactionsForPosts(r.Ctx, r.UserID, postRefs)
+	if err != nil {
+		h.log.Error("search global reactions", "user_id", r.UserID, "err", err)
+		return nil, errInternal
+	}
+
 	msgs := make([]tg.MessageClass, 0, len(hits))
 	users := map[int64]bool{r.UserID: true}
+	fwdChannels := make(map[int64]bool)
 	for _, hit := range hits {
 		switch {
 		case hit.Post != nil:
@@ -281,10 +302,13 @@ func (h *handlers) globalSearchSlice(r *mtproto.Request, hits []store.GlobalSear
 				h.log.Error("render global channel poll description", "user_id", r.UserID, "channel_id", post.ChannelID, "local_id", post.LocalID, "err", renderErr)
 				return nil, errInternal
 			}
+			ref := store.ChannelPostRef{ChannelID: post.ChannelID, LocalID: post.LocalID}
+			setPostReactions(message, postReactions[ref], !broadcasts[post.ChannelID])
 			msgs = append(msgs, message)
 			if !broadcasts[post.ChannelID] {
 				users[hit.Post.FromID] = true
 			}
+			addChannelForwardRefs(post, users, fwdChannels)
 		case hit.Owned != nil:
 			if poll, ok := pollViews[hit.Owned.LocalID]; ok {
 				message, renderErr := messageToTLWithPoll(*hit.Owned, createUsers[hit.PeerID], ownedFiles, nil, poll)
@@ -318,11 +342,16 @@ func (h *handlers) globalSearchSlice(r *mtproto.Request, hits []store.GlobalSear
 		h.log.Error("search global users", "err", err)
 		return nil, errInternal
 	}
+	allChats, err := h.appendForwardChannels(r.Ctx, append(chats, channels...), fwdChannels, r.UserID)
+	if err != nil {
+		h.log.Error("search global forward channels", "user_id", r.UserID, "err", err)
+		return nil, errInternal
+	}
 	res := &tg.MessagesMessagesSlice{
 		Inexact:  true,
 		Count:    len(msgs),
 		Messages: msgs,
-		Chats:    append(chats, channels...),
+		Chats:    allChats,
 		Users:    tlUsers,
 	}
 	// next_rate is the date of the last row served, so the cursor a client sends

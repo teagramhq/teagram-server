@@ -13,7 +13,7 @@ import (
 
 const adminedPublicChannels = `-- name: AdminedPublicChannels :many
 SELECT c.id, c.title, c.about, c.creator_id, c.megagroup, c.version, c.date,
-       c.pinned_message_id, c.signatures, un.handle, p.role
+       c.pinned_message_id, c.signatures, un.handle, p.role, p.admin_change_info
 FROM channel_participants p
 JOIN channels c ON c.id = p.channel_id
 JOIN users u ON u.id = p.user_id AND u.deleted_at IS NULL
@@ -36,6 +36,7 @@ type AdminedPublicChannelsRow struct {
 	Signatures      bool
 	Handle          string
 	Role            int16
+	AdminChangeInfo bool
 }
 
 // AdminedPublicChannels is scoped to the caller's own current admin rows. The
@@ -62,6 +63,7 @@ func (q *Queries) AdminedPublicChannels(ctx context.Context, userID int64) ([]Ad
 			&i.Signatures,
 			&i.Handle,
 			&i.Role,
+			&i.AdminChangeInfo,
 		); err != nil {
 			return nil, err
 		}
@@ -302,6 +304,7 @@ SELECT
     c.ttl_period AS channel_ttl_period,
     c.date AS channel_date,
     p.role AS member_role,
+    p.admin_change_info AS member_admin_change_info,
     p.banned_until AS member_banned_until,
     p.join_pts AS member_join_pts,
     GREATEST(COALESCE(read_state.read_max_id, 0), p.available_min_id)::bigint AS read_inbox_max_id,
@@ -333,6 +336,11 @@ SELECT
     top.quote_text AS top_quote_text,
     top.quote_entities AS top_quote_entities,
     top.quote_offset AS top_quote_offset,
+    top.fwd_from_id AS top_fwd_from_id,
+    top.fwd_date AS top_fwd_date,
+    top.fwd_channel_id AS top_fwd_channel_id,
+    top.fwd_channel_post AS top_fwd_channel_post,
+    top.fwd_post_author AS top_fwd_post_author,
     EXISTS (
         SELECT 1 FROM user_dialog_pins pin
         WHERE pin.owner_id = p.user_id AND pin.peer_type = 3
@@ -362,7 +370,8 @@ LEFT JOIN LATERAL (
     SELECT cm.channel_id, cm.local_id, cm.from_id, cm.date, cm.message, cm.edit_date,
            cm.deleted, cm.random_id, cm.grouped_id, cm.file_id, cm.sticker_document_id,
            cm.reply_to_msg_id, cm.action_type,
-           cm.ttl_period, cm.post_author, cm.entities, cm.quote_text, cm.quote_entities, cm.quote_offset
+           cm.ttl_period, cm.post_author, cm.entities, cm.quote_text, cm.quote_entities, cm.quote_offset,
+       cm.fwd_from_id, cm.fwd_date, cm.fwd_channel_id, cm.fwd_channel_post, cm.fwd_post_author
     FROM channel_messages cm
     WHERE cm.channel_id = c.id AND cm.deleted = false
       AND cm.local_id > p.available_min_id
@@ -387,50 +396,56 @@ type ChannelDialogsForUserParams struct {
 }
 
 type ChannelDialogsForUserRow struct {
-	ChannelID            int64
-	Title                string
-	About                string
-	CreatorID            int64
-	Megagroup            bool
-	Signatures           bool
-	Version              int32
-	Username             *string
-	DefaultBannedRights  []string
-	ChannelTtlPeriod     int32
-	ChannelDate          pgtype.Timestamptz
-	MemberRole           int16
-	MemberBannedUntil    pgtype.Timestamptz
-	MemberJoinPts        int64
-	ReadInboxMaxID       int64
-	UnreadCount          int32
-	SummaryEntitled      bool
-	SummaryStatusExists  bool
-	SummaryVersion       int16
-	SummaryReady         bool
-	SummaryTotalLive     int64
-	SummaryAuthorLive    int64
-	Pts                  int64
-	NextLocalID          int64
-	StateDate            pgtype.Timestamptz
-	TopLocalID           int64
-	TopFromID            int64
-	TopDate              pgtype.Timestamptz
-	TopMessage           string
-	TopEditDate          pgtype.Timestamptz
-	TopDeleted           bool
-	TopRandomID          int64
-	TopGroupedID         *int64
-	TopFileID            *int64
-	TopStickerDocumentID *int64
-	TopReplyToMsgID      *int32
-	TopActionType        int16
-	TopTtlPeriod         int32
-	TopPostAuthor        *string
-	TopEntities          []byte
-	TopQuoteText         *string
-	TopQuoteEntities     []byte
-	TopQuoteOffset       *int32
-	Pinned               bool
+	ChannelID             int64
+	Title                 string
+	About                 string
+	CreatorID             int64
+	Megagroup             bool
+	Signatures            bool
+	Version               int32
+	Username              *string
+	DefaultBannedRights   []string
+	ChannelTtlPeriod      int32
+	ChannelDate           pgtype.Timestamptz
+	MemberRole            int16
+	MemberAdminChangeInfo bool
+	MemberBannedUntil     pgtype.Timestamptz
+	MemberJoinPts         int64
+	ReadInboxMaxID        int64
+	UnreadCount           int32
+	SummaryEntitled       bool
+	SummaryStatusExists   bool
+	SummaryVersion        int16
+	SummaryReady          bool
+	SummaryTotalLive      int64
+	SummaryAuthorLive     int64
+	Pts                   int64
+	NextLocalID           int64
+	StateDate             pgtype.Timestamptz
+	TopLocalID            int64
+	TopFromID             int64
+	TopDate               pgtype.Timestamptz
+	TopMessage            string
+	TopEditDate           pgtype.Timestamptz
+	TopDeleted            bool
+	TopRandomID           int64
+	TopGroupedID          *int64
+	TopFileID             *int64
+	TopStickerDocumentID  *int64
+	TopReplyToMsgID       *int32
+	TopActionType         int16
+	TopTtlPeriod          int32
+	TopPostAuthor         *string
+	TopEntities           []byte
+	TopQuoteText          *string
+	TopQuoteEntities      []byte
+	TopQuoteOffset        *int32
+	TopFwdFromID          *int64
+	TopFwdDate            pgtype.Timestamptz
+	TopFwdChannelID       *int64
+	TopFwdChannelPost     *int32
+	TopFwdPostAuthor      *string
+	Pinned                bool
 }
 
 // ChannelDialogsForUser returns every unbanned channel the user belongs to,
@@ -462,6 +477,7 @@ func (q *Queries) ChannelDialogsForUser(ctx context.Context, arg ChannelDialogsF
 			&i.ChannelTtlPeriod,
 			&i.ChannelDate,
 			&i.MemberRole,
+			&i.MemberAdminChangeInfo,
 			&i.MemberBannedUntil,
 			&i.MemberJoinPts,
 			&i.ReadInboxMaxID,
@@ -493,6 +509,11 @@ func (q *Queries) ChannelDialogsForUser(ctx context.Context, arg ChannelDialogsF
 			&i.TopQuoteText,
 			&i.TopQuoteEntities,
 			&i.TopQuoteOffset,
+			&i.TopFwdFromID,
+			&i.TopFwdDate,
+			&i.TopFwdChannelID,
+			&i.TopFwdChannelPost,
+			&i.TopFwdPostAuthor,
 			&i.Pinned,
 		); err != nil {
 			return nil, err
@@ -1908,7 +1929,7 @@ func (q *Queries) RevokeChannelInvite(ctx context.Context, arg RevokeChannelInvi
 
 const searchMemberChannels = `-- name: SearchMemberChannels :many
 SELECT c.id, c.title, c.about, c.creator_id, c.megagroup, c.version, c.date,
-       c.pinned_message_id, c.signatures, un.handle, p.role
+       c.pinned_message_id, c.signatures, un.handle, p.role, p.admin_change_info
 FROM channels c
 JOIN channel_participants p ON p.channel_id = c.id AND p.user_id = $1::bigint
 JOIN users u ON u.id = p.user_id AND u.deleted_at IS NULL
@@ -1947,6 +1968,7 @@ type SearchMemberChannelsRow struct {
 	Signatures      bool
 	Handle          *string
 	Role            int16
+	AdminChangeInfo bool
 }
 
 // SearchMemberChannels finds the channels the caller belongs to by title or by
@@ -2022,6 +2044,7 @@ func (q *Queries) SearchMemberChannels(ctx context.Context, arg SearchMemberChan
 			&i.Signatures,
 			&i.Handle,
 			&i.Role,
+			&i.AdminChangeInfo,
 		); err != nil {
 			return nil, err
 		}

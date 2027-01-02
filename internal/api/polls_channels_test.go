@@ -215,6 +215,9 @@ func TestChannelPollCloseIsOneDurableChannelEdit(t *testing.T) {
 	if err != nil {
 		t.Fatalf("channel state before close: %v", err)
 	}
+	if _, err = s.SetChannelMessageReaction(ctx, channel.ID, member.ID, int64(message.ID), "👍"); err != nil {
+		t.Fatalf("react to poll: %v", err)
+	}
 	closeRequest := func(userID int64) *tg.MessagesEditMessageRequest {
 		closedPoll := fixedPollMedia("ignored", "ignored A", "ignored B")
 		closedPoll.Poll.SetClosed(true)
@@ -244,6 +247,10 @@ func TestChannelPollCloseIsOneDurableChannelEdit(t *testing.T) {
 	closedMedia, ok := closedMessage.Media.(*tg.MessageMediaPoll)
 	if !ok || !closedMedia.Poll.Closed || closedMedia.Poll.Question.Text != "Close this?" {
 		t.Fatalf("closed poll media = %#v, want original canonical poll closed", closedMessage.Media)
+	}
+	// The edit replaces the post on the closer's screen, reactions included.
+	if reactions, has := closedMessage.GetReactions(); !has || len(reactions.Results) != 1 || reactions.Results[0].Count != 1 {
+		t.Fatalf("closed poll reactions = %v (%+v), want the one reaction", has, reactions)
 	}
 	afterPts, err := s.ChannelState(ctx, channel.ID)
 	if err != nil || afterPts != beforePts+1 || edit.Pts != afterPts {

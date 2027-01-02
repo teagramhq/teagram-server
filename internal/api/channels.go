@@ -179,7 +179,7 @@ func (h *handlers) handleCreateChannel(r *mtproto.Request) (bin.Encoder, error) 
 		h.log.Error("create channel", "user_id", r.UserID, "err", err)
 		return nil, errInternal
 	}
-	h.notifyChannelPost(r.Ctx, ch.ID)
+	h.notifyChannelPost(r.Ctx, ch.ID, pts)
 
 	chats, err := h.loadChannels(r.Ctx, map[int64]bool{ch.ID: true}, r.UserID)
 	if err != nil {
@@ -239,7 +239,7 @@ func (h *handlers) handleEditChannelTitle(r *mtproto.Request) (bin.Encoder, erro
 		h.log.Error("edit channel title", "channel_id", channelID, "user_id", r.UserID, "err", err)
 		return nil, errInternal
 	}
-	h.notifyChannelPost(r.Ctx, channelID)
+	h.notifyChannelPost(r.Ctx, channelID, pts)
 
 	chats, err := h.loadChannels(r.Ctx, map[int64]bool{channelID: true}, r.UserID)
 	if err != nil {
@@ -350,7 +350,7 @@ func (h *handlers) handleEditChannelPhoto(r *mtproto.Request) (bin.Encoder, erro
 	if !changed {
 		return &tg.Updates{Updates: []tg.UpdateClass{}, Date: int(h.now().Unix())}, nil
 	}
-	h.notifyChannelPost(r.Ctx, channelID)
+	h.notifyChannelPost(r.Ctx, channelID, pts)
 	chats, err := h.loadChannels(r.Ctx, map[int64]bool{channelID: true}, r.UserID)
 	if err != nil {
 		h.log.Error("edit channel photo render", "channel_id", channelID, "user_id", r.UserID, "err", err)
@@ -948,6 +948,10 @@ func (h *handlers) sendChannelMessage(r *mtproto.Request, channelID int64, req *
 				h.log.Error("render channel retry message", "channel_id", channelID, "local_id", existing.LocalID, "err", err)
 				return nil, errInternal
 			}
+			if err = h.loadPostReactions(r.Ctx, channelID, r.UserID, !broadcast, message); err != nil {
+				h.log.Error("load channel retry reactions", "channel_id", channelID, "local_id", existing.LocalID, "err", err)
+				return nil, errInternal
+			}
 			return &tg.Updates{
 				Updates: []tg.UpdateClass{
 					&tg.UpdateMessageID{ID: int(existing.LocalID), RandomID: req.RandomID},
@@ -1010,8 +1014,9 @@ func (h *handlers) sendChannelMessage(r *mtproto.Request, channelID int64, req *
 	// Only notify when the post is new. A duplicate means another caller
 	// already committed the same random_id and fired the notify.
 	if !dup {
-		h.notifyChannelPost(r.Ctx, channelID)
+		h.notifyChannelPost(r.Ctx, channelID, pts)
 	}
+	commitSentDraft(r, !dup)
 	broadcast, kindErr := h.channelIsBroadcast(r.Ctx, channelID)
 	if kindErr != nil {
 		h.log.Error("load channel kind for send", "user_id", r.UserID, "channel_id", channelID, "err", kindErr)
@@ -1032,6 +1037,12 @@ func (h *handlers) sendChannelMessage(r *mtproto.Request, channelID int64, req *
 	if err != nil {
 		h.log.Error("render channel message", "channel_id", channelID, "local_id", msg.LocalID, "err", err)
 		return nil, errInternal
+	}
+	if dup {
+		if err = h.loadPostReactions(r.Ctx, channelID, r.UserID, !broadcast, message); err != nil {
+			h.log.Error("load channel message reactions", "channel_id", channelID, "local_id", msg.LocalID, "err", err)
+			return nil, errInternal
+		}
 	}
 	return &tg.Updates{
 		Updates: []tg.UpdateClass{
@@ -1072,35 +1083,45 @@ func (h *handlers) handleGetChannelDifference(r *mtproto.Request) (bin.Encoder, 
 // channelDifference answers updates.getChannelDifference for a member or, with
 // no participant row, for a reader of a public channel.
 func (h *handlers) channelDifference(r *mtproto.Request, channelID int64, req *tg.UpdatesGetChannelDifferenceRequest) (bin.Encoder, error) {
-	members, currentPts, err := h.store.ChannelDeliverySnapshotForUsers(r.Ctx, channelID, []int64{r.UserID})
-	if err != nil {
-		h.log.Error("channel difference snapshot", "channel_id", channelID, "user_id", r.UserID, "err", err)
-		return nil, errInternal
-	}
-	if len(members) == 0 {
-		return h.publicChannelDifference(r, channelID, req)
-	}
-	if len(members) != 1 || members[0].UserID != r.UserID || members[0].Banned(time.Now()) {
-		return nil, errPeerIDInvalid
-	}
-	member := members[0]
-	if h.channelDifferenceAfterSnapshotHook != nil {
-		h.channelDifferenceAfterSnapshotHook()
-	}
+	// Clamp req.Limit into [1, maxDiffEvents].
+	limit := max(1, min(req.Limit, maxDiffEvents))
 
+	// The membership, the pts, the events and their posts come from one
+	// snapshot, so nothing written after access ends reaches this reply.
+	//
 	// A client that previewed the channel keeps that history and its pts when it
 	// joins, so a member with no history floor continues from the pts it sends,
 	// even one below join_pts. Without a pts, or with a floor, the difference
 	// starts at join_pts at the earliest (G5 cost control). This is NOT a
 	// confidentiality control: getHistory serves the full history to such a
 	// member, and the floor filters events whatever the starting pts.
-	fromPts := req.Pts
-	if req.Pts <= 0 || member.AvailableMinID > 0 {
-		fromPts = max(req.Pts, member.JoinPts)
+	var fromPts int
+	// One instant for the read and the refusal: a ban expiring between two
+	// would move the reader's pts past events that were never read.
+	now := time.Now()
+	read, err := h.store.ReadChannelUpdates(r.Ctx, channelID, []int64{r.UserID}, now,
+		func(members []store.ChannelMember, _ int) (int, int) {
+			fromPts = req.Pts
+			if req.Pts <= 0 || members[0].AvailableMinID > 0 {
+				fromPts = max(req.Pts, members[0].JoinPts)
+			}
+			return fromPts, limit + 1
+		})
+	if err != nil {
+		h.log.Error("channel difference snapshot", "channel_id", channelID, "user_id", r.UserID, "err", err)
+		return nil, errInternal
 	}
-
-	// Clamp req.Limit into [1, maxDiffEvents].
-	limit := max(1, min(req.Limit, maxDiffEvents))
+	members, currentPts := read.Members, read.Pts
+	if len(members) == 0 {
+		return h.publicChannelDifference(r, channelID, req)
+	}
+	if len(members) != 1 || members[0].UserID != r.UserID || members[0].Banned(now) {
+		return nil, errPeerIDInvalid
+	}
+	member := members[0]
+	if h.channelDifferenceAfterSnapshotHook != nil {
+		h.channelDifferenceAfterSnapshotHook()
+	}
 
 	// Client pts above server's current pts: clamp to empty (same as
 	// handleGetDifference for the per-account stream).
@@ -1115,7 +1136,7 @@ func (h *handlers) channelDifference(r *mtproto.Request, channelID int64, req *t
 		h.log.Error("load channel kind for difference", "channel_id", channelID, "err", err)
 		return nil, errInternal
 	}
-	b, err := h.buildChannelUpdates(r.Ctx, channelID, r.UserID, fromPts, limit, currentPts, broadcast, member.AvailableMinID)
+	b, err := h.buildChannelUpdates(r.Ctx, channelID, r.UserID, read.Log, limit, currentPts, broadcast, member.AvailableMinID)
 	if err != nil {
 		h.log.Error("channel difference build", "channel_id", channelID, "err", err)
 		return nil, errInternal
@@ -1290,7 +1311,8 @@ func (h *handlers) handleDeleteChannelMessages(r *mtproto.Request) (bin.Encoder,
 		return nil, errInternal
 	}
 	if count > 0 {
-		h.notifyChannelPost(r.Ctx, channelID)
+		// The deletions take count consecutive pts ending at pts.
+		h.notifyChannelPost(r.Ctx, channelID, pts-count+1)
 	}
 	return &tg.MessagesAffectedMessages{Pts: pts, PtsCount: count}, nil
 }
@@ -1474,11 +1496,12 @@ func (h *handlers) channelMessagesWithCountAndCaller(
 		h.log.Error("render channel history message", "user_id", r.UserID, "channel_id", channelID, "err", err)
 		return nil, errInternal
 	}
-	if !broadcast {
-		for _, m := range msgs {
-			if !m.Deleted {
-				authors[m.FromID] = true
-			}
+	fwdUsers := make(map[int64]bool)
+	channelRefs := map[int64]bool{channelID: true}
+	for _, m := range msgs {
+		addChannelForwardRefs(m, fwdUsers, channelRefs)
+		if !broadcast && !m.Deleted {
+			authors[m.FromID] = true
 		}
 	}
 
@@ -1497,7 +1520,12 @@ func (h *handlers) channelMessagesWithCountAndCaller(
 		h.log.Error("channel messages users", "err", err)
 		return nil, errInternal
 	}
-	channels, err := h.loadChannels(r.Ctx, map[int64]bool{channelID: true}, r.UserID)
+	users, err = h.appendForwardUsers(r.Ctx, users, fwdUsers, r.UserID)
+	if err != nil {
+		h.log.Error("channel messages forward users", "err", err)
+		return nil, errInternal
+	}
+	channels, err := h.loadChannels(r.Ctx, channelRefs, r.UserID)
 	if err != nil {
 		h.log.Error("channel messages channels", "err", err)
 		return nil, errInternal
@@ -2130,14 +2158,14 @@ func (h *handlers) handleImportChatInvite(r *mtproto.Request) (bin.Encoder, erro
 // errPeerIDInvalid. A distinguishable rejection turns the refusal into an
 // existence oracle for every id an attacker can name.
 func (h *handlers) handleJoinChannel(r *mtproto.Request) (bin.Encoder, error) {
-	var req tg.ChannelsJoinChannelRequest
-	if err := req.Decode(r.BodyBuffer()); err != nil {
+	input, err := decodeJoinChannel(r.BodyBuffer())
+	if err != nil {
 		return nil, errMethodNotImpl
 	}
 	if r.UserID == 0 {
 		return nil, errAuthKeyUnreg
 	}
-	channelID, err := h.inputChannelID(req.Channel, r.UserID)
+	channelID, err := h.inputChannelID(input, r.UserID)
 	if err != nil {
 		return nil, err
 	}
@@ -2327,8 +2355,9 @@ func (h *handlers) handleGetAdminedPublicChannels(r *mtproto.Request) (bin.Encod
 	chats := make([]tg.ChatClass, len(admined))
 	for i, entry := range admined {
 		chats[i] = h.channelToTL(entry.Channel, store.ChannelMember{
-			UserID: r.UserID,
-			Role:   entry.Role,
+			UserID:          r.UserID,
+			Role:            entry.Role,
+			AdminChangeInfo: entry.AdminChangeInfo,
 		}, true, r.UserID)
 	}
 	return &tg.MessagesChats{Chats: chats}, nil

@@ -306,6 +306,20 @@ func (transport *settingsDispatcherTransport) result(t *testing.T, key crypto.Au
 	return nil
 }
 
+// declareCurrentLayer makes conn a client of the schema this build decodes, as
+// a gotd client is once it has sent invokeWithLayer.
+func declareCurrentLayer(t *testing.T, conn *mtproto.Conn) {
+	t.Helper()
+	var body bin.Buffer
+	if err := (&tg.InvokeWithLayerRequest{Layer: tg.Layer, Query: &tg.HelpGetConfigRequest{}}).Encode(&body); err != nil {
+		t.Fatalf("encode layer declaration: %v", err)
+	}
+	declare := mtproto.UnpackInvoke(mtproto.HandlerFunc(func(*mtproto.Conn, *mtproto.Request) error { return nil }))
+	if err := declare.OnMessage(conn, &mtproto.Request{KeyKind: mtproto.AuthKeyPermanent, Buf: &body, Ctx: context.Background()}); err != nil {
+		t.Fatalf("declare layer: %v", err)
+	}
+}
+
 func dispatchSettings(t *testing.T, h mtproto.Handler, method settingsHandler, userID int64, provisional bool) []byte {
 	t.Helper()
 	return dispatchSettingsWithContext(t, h, method, userID, provisional, context.Background())
@@ -326,6 +340,7 @@ func dispatchSettingsWithContextAndAddr(t *testing.T, h mtproto.Handler, method 
 	key := testKey()
 	transport := &settingsDispatcherTransport{}
 	conn := mtproto.NewTestConn(transport, key)
+	declareCurrentLayer(t, conn)
 	var body bin.Buffer
 	if err := method.request().Encode(&body); err != nil {
 		t.Fatalf("encode %s request: %v", method.name, err)

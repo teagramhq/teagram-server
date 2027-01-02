@@ -502,7 +502,8 @@ func (h *handlers) handleEditChatAbout(r *mtproto.Request) (bin.Encoder, error) 
 		if err != nil {
 			return nil, err
 		}
-		if _, err = h.store.SetChannelAbout(r.Ctx, peerID, r.UserID, about); err != nil {
+		_, pts, err := h.store.SetChannelAbout(r.Ctx, peerID, r.UserID, about)
+		if err != nil {
 			switch {
 			case errors.Is(err, store.ErrNotMember):
 				return nil, errPeerIDInvalid
@@ -515,7 +516,7 @@ func (h *handlers) handleEditChatAbout(r *mtproto.Request) (bin.Encoder, error) 
 				return nil, errInternal
 			}
 		}
-		h.notifyChannelPost(r.Ctx, peerID)
+		h.notifyChannelPost(r.Ctx, peerID, pts)
 	default:
 		return nil, errPeerIDInvalid
 	}

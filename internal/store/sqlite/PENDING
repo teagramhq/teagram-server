@@ -1,13 +1,1 @@
 # Queries intentionally unavailable in SQLite mode. This list may only shrink.
-ChannelHistoryUsersForViewer	unnest
-ChannelMessageReactionListForMember	MATERIALIZED CTE
-CloudDraftsForPeers	unnest
-DialogUnreadMarksForPeers	unnest
-HistoryPageAround	MATERIALIZED CTE
-MessageReactionListForOwner	MATERIALIZED CTE
-PollVotersPage	PostgreSQL string aggregate
-SearchResultsCalendarCount	cast to text[]
-SearchResultsCalendarPage	cast to text[]
-SearchResultsCalendarPeriods	cast to text[]
-SetChannelAvailableReactions	cast to text[]
-SetChatAvailableReactions	cast to text[]

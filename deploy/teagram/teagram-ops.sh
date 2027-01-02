@@ -19,7 +19,6 @@ teagram-ops verbs (read-only unless noted):
   hostname
   live                      live checkout SHA, branch, dirty count, teagramd image revision and compose files
   ps                        container names, images and status
-  logs <since>              teagramd logs since an RFC3339 UTC time (same as teagram-logs)
   env-names                 names of keys in /opt/teagram/.env, never values
   fingerprints              sha256 of .env, override, rollout-env record and compose files
   run <40-hex-sha> <target-failure-report|rollout-evidence|invite-web-signup-url|start-server|encrypt-media|cleanup-media|backup-media-key|attest-blob-mode-reports|bot-api-qa-bot|quarantine-unaccounted-media|qa-password-timestamps> [args]
@@ -35,6 +34,7 @@ teagram-ops verbs (read-only unless noted):
                             attest-blob-mode-reports preserves missing reports after a live S3 census
                             quarantine-unaccounted-media --check previews, --apply quarantines, --restore <run-id> restores
                             qa-password-timestamps reads account and password-row status for qa, qa2, test1, and test2
+Past teagramd logs: see "Teagramd logs" in deploy/k8s/README.md.
 EOF
 }
 
@@ -50,10 +50,6 @@ case "$VERB" in
     printf 'started_at=%s\n' "$(docker inspect --format '{{.State.StartedAt}}' teagram-local-teagramd-1)"
     ;;
   ps) docker ps --format '{{.Names}}\t{{.Image}}\t{{.Status}}' ;;
-  logs)
-    [ $# -eq 1 ] || { usage; exit 64; }
-    SSH_ORIGINAL_COMMAND=$1 exec /usr/local/sbin/teagram-logs
-    ;;
   env-names) sed -n 's/^\([A-Za-z_][A-Za-z0-9_]*\)=.*/\1/p' "$REPO/.env" | sort -u ;;
   fingerprints)
     for f in "$REPO/.env" "$REPO/docker-compose.override.yml" "$REPO/.state/rollout-env" "$REPO/docker-compose.yml"; do

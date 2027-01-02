@@ -381,6 +381,8 @@ func (h *handlers) handleSendMediaAfterReplyOnConn(c *mtproto.Conn, r *mtproto.R
 		return nil, nil, nil, err
 	}
 
+	h.rememberSentDraft(r, req.ClearDraft, peerType, toID)
+	defer h.clearSentDraft(r)
 	if isPoll {
 		return h.handleSendPollAfterReplyOnConn(c, r, &req, pollMedia, descriptionEntities, peerType, toID, replyToMsgID)
 	}
@@ -440,7 +442,7 @@ func (h *handlers) handleSendMediaAfterReplyOnConn(c *mtproto.Conn, r *mtproto.R
 			if !valid {
 				return nil, nil, nil, errMediaInvalid
 			}
-			return h.channelPhotoSendResponse(r, &req, toID, message, pts)
+			return h.channelPhotoSendResponse(r, &req, toID, message, pts, true)
 		}
 	}
 	if req.RandomID != 0 && peerType == store.PeerTypeChannel && isPhoto {
@@ -455,7 +457,7 @@ func (h *handlers) handleSendMediaAfterReplyOnConn(c *mtproto.Conn, r *mtproto.R
 			h.log.Error("channel photo retry", "user_id", r.UserID, "channel_id", toID, "err", retryErr)
 			return nil, nil, nil, errInternal
 		case duplicate:
-			return h.channelPhotoSendResponse(r, &req, toID, message, pts)
+			return h.channelPhotoSendResponse(r, &req, toID, message, pts, true)
 		}
 	}
 
@@ -825,6 +827,7 @@ func (h *handlers) handleSendMediaAfterReplyOnConn(c *mtproto.Conn, r *mtproto.R
 	if toID != r.UserID && recipientPts > 0 {
 		h.notify(r.Ctx, toID)
 	}
+	commitSentDraft(r, !duplicate)
 
 	users, err := h.twoUsers(r.Ctx, r.UserID, toID)
 	if err != nil {
@@ -877,7 +880,7 @@ func (h *handlers) sendChatMedia(
 		stickerDocumentID = &id
 	}
 	attempt := beginSenderRPC(c, r)
-	sender, perOwner, _, err := h.store.SendChatMessage(r.Ctx, store.FanOut{
+	sender, perOwner, duplicate, err := h.store.SendChatMessage(r.Ctx, store.FanOut{
 		ChatID: chatID, FromID: r.UserID, Text: req.Message, RandomID: req.RandomID, FileID: fileID,
 		StickerDocumentID: stickerDocumentID, MediaRights: mediaRights, Entities: entities,
 		ReplyToMsgID: replyToMsgID, Quote: replyQuote(req.ReplyTo),
@@ -929,6 +932,7 @@ func (h *handlers) sendChatMedia(
 		clearSenderRPC(attempt)
 		h.notifyOwners(r.Ctx, perOwner, 0)
 	}
+	commitSentDraft(r, !duplicate)
 
 	recipients := make(map[int64]bool, len(perOwner))
 	for uid := range perOwner {
@@ -1007,9 +1011,10 @@ func (h *handlers) sendChannelSticker(
 		return nil, nil, nil, errInternal
 	}
 	if !duplicate {
-		h.notifyChannelPost(r.Ctx, channelID)
+		h.notifyChannelPost(r.Ctx, channelID, pts)
 	}
-	return h.channelPhotoSendResponse(r, req, channelID, message, pts)
+	commitSentDraft(r, !duplicate)
+	return h.channelPhotoSendResponse(r, req, channelID, message, pts, duplicate)
 }
 
 // sendChannelPhoto posts an assembled photo to a channel.
@@ -1069,9 +1074,10 @@ func (h *handlers) sendChannelPhoto(
 	// Only notify when the post is new. A duplicate means another caller already
 	// committed the same random_id and fired the notify.
 	if !duplicate {
-		h.notifyChannelPost(r.Ctx, channelID)
+		h.notifyChannelPost(r.Ctx, channelID, pts)
 	}
-	return h.channelPhotoSendResponse(r, req, channelID, message, pts)
+	commitSentDraft(r, !duplicate)
+	return h.channelPhotoSendResponse(r, req, channelID, message, pts, duplicate)
 }
 
 func (h *handlers) discardDemoGeneralChatPhoto(r *mtproto.Request, fileID int64, rateLimitCharges []store.RateLimitCharge) {
@@ -1091,6 +1097,7 @@ func (h *handlers) discardDemoGeneralChatPhoto(r *mtproto.Request, fileID int64,
 // those differ, and naming the wrong id renders the reply as a plain post.
 func (h *handlers) channelPhotoSendResponse(
 	r *mtproto.Request, req *tg.MessagesSendMediaRequest, channelID int64, message store.ChannelMessage, pts int,
+	replay bool,
 ) (bin.Encoder, *replyUpdate, func(), error) {
 	channels, err := h.loadChannels(r.Ctx, map[int64]bool{channelID: true}, r.UserID)
 	if err != nil {
@@ -1116,6 +1123,12 @@ func (h *handlers) channelPhotoSendResponse(
 	if err != nil {
 		h.log.Error("render channel photo message", "channel_id", channelID, "local_id", message.LocalID, "err", err)
 		return nil, nil, nil, errInternal
+	}
+	if replay {
+		if err := h.loadPostReactions(r.Ctx, channelID, r.UserID, !broadcast, messageTL); err != nil {
+			h.log.Error("load channel photo reactions", "channel_id", channelID, "local_id", message.LocalID, "err", err)
+			return nil, nil, nil, errInternal
+		}
 	}
 	return &tg.Updates{
 		Updates: []tg.UpdateClass{
@@ -1325,7 +1338,7 @@ func (h *handlers) assemblePhotoFile(
 func (h *handlers) assemblePhotoFileWithIdentity(
 	ctx context.Context, userID, clientFileID int64, parts int, name, checksum string,
 ) (store.File, string, error) {
-	return h.assemblePhotoFileWithGrantModeAndIdentity(ctx, userID, clientFileID, parts, name, checksum, false, true)
+	return h.assemblePhotoFileWithGrantModeAndIdentity(ctx, userID, clientFileID, parts, name, checksum, false)
 }
 
 func (h *handlers) assemblePhotoFileWithUploadGrant(
@@ -1337,12 +1350,12 @@ func (h *handlers) assemblePhotoFileWithUploadGrant(
 func (h *handlers) assemblePhotoFileWithGrantMode(
 	ctx context.Context, userID, clientFileID int64, parts int, name, checksum string, createGrant bool,
 ) (store.File, error) {
-	file, _, err := h.assemblePhotoFileWithGrantModeAndIdentity(ctx, userID, clientFileID, parts, name, checksum, createGrant, false)
+	file, _, err := h.assemblePhotoFileWithGrantModeAndIdentity(ctx, userID, clientFileID, parts, name, checksum, createGrant)
 	return file, err
 }
 
 func (h *handlers) assemblePhotoFileWithGrantModeAndIdentity(
-	ctx context.Context, userID, clientFileID int64, parts int, name, checksum string, createGrant, captureIdentity bool,
+	ctx context.Context, userID, clientFileID int64, parts int, name, checksum string, createGrant bool,
 ) (store.File, string, error) {
 	refs, total, err := h.uploadPartsForAssembly(ctx, userID, clientFileID, parts)
 	if err != nil {
@@ -1367,15 +1380,7 @@ func (h *handlers) assemblePhotoFileWithGrantModeAndIdentity(
 	var contentDigest string
 	assemble := func(file store.File) (store.PhotoAssembly, error) {
 		reader := newPartsReader(ctx, h.store, refs, total)
-		var dimensions photoDimensions
-		var written int64
-		var digest string
-		var assembleErr error
-		if captureIdentity || createGrant {
-			dimensions, written, digest, assembleErr = h.putAndValidateJPEGWithDigest(ctx, blob.Key(file.ID), reader, total, checksum, capture)
-		} else {
-			dimensions, written, assembleErr = h.putAndValidateJPEG(ctx, blob.Key(file.ID), reader, total, checksum, capture)
-		}
+		dimensions, written, digest, assembleErr := h.putAndValidateJPEGWithDigest(ctx, blob.Key(file.ID), reader, total, checksum, capture)
 		reader.stopAndWait()
 		if assembleErr != nil {
 			if lease != nil {
@@ -1399,11 +1404,9 @@ func (h *handlers) assemblePhotoFileWithGrantModeAndIdentity(
 		contentDigest = digest
 		// validateJPEG caps each dimension at maxPhotoDimension before this conversion.
 		assembly := store.PhotoAssembly{Dimensions: store.PhotoDimensions{Width: int32(dimensions.width), Height: int32(dimensions.height)}} //nolint:gosec // G115: dimensions are capped at 10,000 by validateJPEG.
-		if digest != "" {
-			assembly.ContentSHA256, assembleErr = hex.DecodeString(digest)
-			if assembleErr != nil {
-				return store.PhotoAssembly{}, fmt.Errorf("decode photo SHA-256 digest: %w", assembleErr)
-			}
+		assembly.ContentSHA256, assembleErr = hex.DecodeString(digest)
+		if assembleErr != nil {
+			return store.PhotoAssembly{}, fmt.Errorf("decode photo SHA-256 digest: %w", assembleErr)
 		}
 		if lease != nil {
 			result, reason := lease.ProcessCaptured(ctx, capture, total, dimensions.width, dimensions.height)

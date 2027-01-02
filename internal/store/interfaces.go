@@ -96,12 +96,14 @@ type Querier interface {
 	ArchiveUserCreatedStickerSetItem(ctx context.Context, arg db.ArchiveUserCreatedStickerSetItemParams) (int64, error)
 	AuthKeyByID(ctx context.Context, arg db.AuthKeyByIDParams) (db.AuthKeyByIDRow, error)
 	AuthKeyOwner(ctx context.Context, id int64) (int64, error)
+	ChannelNewMessagePtsByLocalIDs(ctx context.Context, arg db.ChannelNewMessagePtsByLocalIDsParams) ([]db.ChannelNewMessagePtsByLocalIDsRow, error)
 	DeleteBlocksForBlocker(ctx context.Context, blockerID int64) error
 	DeleteContactsForOwner(ctx context.Context, ownerID int64) error
 	DeleteDialogsForOwner(ctx context.Context, ownerID int64) error
 	DeleteEncryptedEventsForOwner(ctx context.Context, ownerID int64) error
 	DeleteEncryptedSendAnswersForRecipient(ctx context.Context, recipientID int64) error
 	DocumentPreviewChunk(ctx context.Context, arg db.DocumentPreviewChunkParams) ([]byte, error)
+	InsertChannelForwardMessages(ctx context.Context, arg db.InsertChannelForwardMessagesParams) error
 	ScrubMessagesForOwner(ctx context.Context, ownerID int64) error
 	DeletePrivacyRulesForOwner(ctx context.Context, ownerID int64) error
 	DeleteSRPChallengesForUser(ctx context.Context, userID int64) error
@@ -150,6 +152,7 @@ type Querier interface {
 	ChannelMembersByUserChannelIDs(ctx context.Context, arg db.ChannelMembersByUserChannelIDsParams) ([]db.ChannelParticipant, error)
 	ChannelMessageByLocal(ctx context.Context, arg db.ChannelMessageByLocalParams) (db.ChannelMessageByLocalRow, error)
 	ChannelMessageByRandomID(ctx context.Context, arg db.ChannelMessageByRandomIDParams) (db.ChannelMessageByRandomIDRow, error)
+	ChannelMessageForEdit(ctx context.Context, arg db.ChannelMessageForEditParams) (db.ChannelMessageForEditRow, error)
 	ChannelMessageRandomIDExpired(ctx context.Context, arg db.ChannelMessageRandomIDExpiredParams) (bool, error)
 	ChannelMessageReactionListForMember(ctx context.Context, arg db.ChannelMessageReactionListForMemberParams) ([]db.ChannelMessageReactionListForMemberRow, error)
 	ChannelMessageTombstonesByLocalIDs(ctx context.Context, arg db.ChannelMessageTombstonesByLocalIDsParams) ([]db.ChannelMessageTombstonesByLocalIDsRow, error)
@@ -183,7 +186,9 @@ type Querier interface {
 	ChannelPostSummaryUnavailableChannels(ctx context.Context) (int64, error)
 	ChannelPostUnreadSuffixCounts(ctx context.Context, arg db.ChannelPostUnreadSuffixCountsParams) (db.ChannelPostUnreadSuffixCountsRow, error)
 	ChannelPostsForTombstone(ctx context.Context, arg db.ChannelPostsForTombstoneParams) ([]int64, error)
+	ChannelReactionChoicesByReactors(ctx context.Context, arg db.ChannelReactionChoicesByReactorsParams) ([]db.ChannelReactionChoicesByReactorsRow, error)
 	ChannelReactionCountsByMessageIDs(ctx context.Context, arg db.ChannelReactionCountsByMessageIDsParams) ([]db.ChannelReactionCountsByMessageIDsRow, error)
+	ChannelReactionsByPosts(ctx context.Context, arg db.ChannelReactionsByPostsParams) ([]db.ChannelReactionsByPostsRow, error)
 	ChannelReactionMessageForShare(ctx context.Context, arg db.ChannelReactionMessageForShareParams) (int64, error)
 	ChannelReactionParticipantForShare(ctx context.Context, arg db.ChannelReactionParticipantForShareParams) (db.ChannelParticipant, error)
 	ChannelReadMarkerForMember(ctx context.Context, arg db.ChannelReadMarkerForMemberParams) (int64, error)
@@ -537,12 +542,12 @@ type Querier interface {
 	LockAuthKeyForResetAuthorization(ctx context.Context, arg db.LockAuthKeyForResetAuthorizationParams) (int64, error)
 	LockChannel(ctx context.Context, id int64) (db.Channel, error)
 	LockChannelForReaction(ctx context.Context, channelID int64) (int64, error)
+	LockFilesForReference(ctx context.Context, ids []int64) ([]int64, error)
 	LockLiveUsers(ctx context.Context, ids []int64) ([]int64, error)
 	LockChannelInvites(ctx context.Context, channelID int64) ([]string, error)
 	LockChannelState(ctx context.Context, channelID int64) (db.ChannelState, error)
 	LockChannelStateForPostSummaryInitialization(ctx context.Context, channelID int64) (int64, error)
 	LockFileForErase(ctx context.Context, id int64) (db.LockFileForEraseRow, error)
-	LockFileForReference(ctx context.Context, id int64) (int64, error)
 	LockFileForUploadGrantCleanup(ctx context.Context, id int64) (int64, error)
 	LockLiveUserStickerSet(ctx context.Context, id int64) (int64, error)
 	LockLiveUserStickerSetReportTargets(ctx context.Context, setIds []int64) ([]int64, error)
@@ -681,7 +686,16 @@ type Querier interface {
 	SearchFilteredChannelPostsPage(ctx context.Context, arg db.SearchFilteredChannelPostsPageParams) ([]db.SearchFilteredChannelPostsPageRow, error)
 	SearchFilteredMessagesPage(ctx context.Context, arg db.SearchFilteredMessagesPageParams) ([]db.Message, error)
 	SearchFilteredMessagesPageAround(ctx context.Context, arg db.SearchFilteredMessagesPageAroundParams) ([]db.Message, error)
+	SearchGlobalDocuments(ctx context.Context, arg db.SearchGlobalDocumentsParams) ([]db.SearchGlobalDocumentsRow, error)
+	SearchGlobalGifs(ctx context.Context, arg db.SearchGlobalGifsParams) ([]db.SearchGlobalGifsRow, error)
+	SearchGlobalLinks(ctx context.Context, arg db.SearchGlobalLinksParams) ([]db.SearchGlobalLinksRow, error)
+	SearchGlobalMediaMessages(ctx context.Context, arg db.SearchGlobalMediaMessagesParams) ([]db.Message, error)
+	SearchGlobalMediaPosts(ctx context.Context, arg db.SearchGlobalMediaPostsParams) ([]db.SearchGlobalMediaPostsRow, error)
+	SearchGlobalMediaText(ctx context.Context, arg db.SearchGlobalMediaTextParams) ([]db.SearchGlobalMediaTextRow, error)
+	SearchGlobalMusic(ctx context.Context, arg db.SearchGlobalMusicParams) ([]db.SearchGlobalMusicRow, error)
 	SearchGlobalPage(ctx context.Context, arg db.SearchGlobalPageParams) ([]db.SearchGlobalPageRow, error)
+	SearchGlobalPhotoVideos(ctx context.Context, arg db.SearchGlobalPhotoVideosParams) ([]db.SearchGlobalPhotoVideosRow, error)
+	SearchGlobalVoices(ctx context.Context, arg db.SearchGlobalVoicesParams) ([]db.SearchGlobalVoicesRow, error)
 	SearchMemberChannels(ctx context.Context, arg db.SearchMemberChannelsParams) ([]db.SearchMemberChannelsRow, error)
 	SearchMessages(ctx context.Context, arg db.SearchMessagesParams) ([]db.Message, error)
 	SearchMessagesByPostings(ctx context.Context, arg db.SearchMessagesByPostingsParams) ([]db.Message, error)
@@ -720,6 +734,7 @@ type Querier interface {
 	SetDeleted(ctx context.Context, arg db.SetDeletedParams) (int64, error)
 	SetEditedText(ctx context.Context, arg db.SetEditedTextParams) error
 	SetEditedTextWithEntities(ctx context.Context, arg db.SetEditedTextWithEntitiesParams) error
+	SetFileContentSHA256(ctx context.Context, arg db.SetFileContentSHA256Params) error
 	SetInstalledStickerSetPositions(ctx context.Context, arg db.SetInstalledStickerSetPositionsParams) (int64, error)
 	SetPendingUser(ctx context.Context, arg db.SetPendingUserParams) (db.SetPendingUserRow, error)
 	SetProfileUploadReceiptFile(ctx context.Context, arg db.SetProfileUploadReceiptFileParams) (int64, error)
@@ -769,6 +784,7 @@ type Querier interface {
 	UnreadCountForOwner(ctx context.Context, ownerID int64) (db.UnreadCountForOwnerRow, error)
 	UnsaveSavedGIF(ctx context.Context, arg db.UnsaveSavedGIFParams) (int64, error)
 	UpdateAdminSessionActivity(ctx context.Context, arg db.UpdateAdminSessionActivityParams) (int64, error)
+	UpdateChannelMessageText(ctx context.Context, arg db.UpdateChannelMessageTextParams) (db.UpdateChannelMessageTextRow, error)
 	UpdateChannelParticipantBan(ctx context.Context, arg db.UpdateChannelParticipantBanParams) (int64, error)
 	UpdateChannelParticipantRole(ctx context.Context, arg db.UpdateChannelParticipantRoleParams) (int64, error)
 	UpdateChannelPostMarker(ctx context.Context, arg db.UpdateChannelPostMarkerParams) (int64, error)
@@ -801,12 +817,14 @@ type Querier interface {
 	UserAboutByID(ctx context.Context, id int64) (string, error)
 	UserByID(ctx context.Context, id int64) (db.UserByIDRow, error)
 	UserByPhone(ctx context.Context, phone *string) (db.UserByPhoneRow, error)
+	UserCreatedLiveStickerSetCount(ctx context.Context, creatorID int64) (int64, error)
 	UserCreatedStickerSetArchivedItemsInPositionRange(ctx context.Context, arg db.UserCreatedStickerSetArchivedItemsInPositionRangeParams) ([]int64, error)
 	UserCreatedStickerSetByID(ctx context.Context, arg db.UserCreatedStickerSetByIDParams) (db.UserCreatedStickerSet, error)
 	UserCreatedStickerSetByInstalledID(ctx context.Context, id int64) (db.UserCreatedStickerSet, error)
 	UserCreatedStickerSetByOwnedSticker(ctx context.Context, arg db.UserCreatedStickerSetByOwnedStickerParams) (db.UserCreatedStickerSet, error)
 	UserCreatedStickerSetByShortName(ctx context.Context, lower string) (db.UserCreatedStickerSet, error)
 	UserCreatedStickerSetCount(ctx context.Context, creatorID int64) (int64, error)
+	UserCreatedStickerSetCovers(ctx context.Context, dollar_1 []int64) ([]db.UserCreatedStickerSetCoversRow, error)
 	UserCreatedStickerSetItemExists(ctx context.Context, arg db.UserCreatedStickerSetItemExistsParams) (bool, error)
 	UserCreatedStickerSetItemExistsInSet(ctx context.Context, arg db.UserCreatedStickerSetItemExistsInSetParams) (bool, error)
 	UserCreatedStickerSetItems(ctx context.Context, setID int64) ([]db.UserCreatedStickerSetItemsRow, error)
@@ -817,6 +835,7 @@ type Querier interface {
 	UserCreatedStickerSetSearchCandidates(ctx context.Context, lower string) ([]db.UserCreatedStickerSetSearchCandidatesRow, error)
 	UserCreatedStickerSetSearchCandidatesByEncodedSubstring(ctx context.Context, lower string) ([]db.UserCreatedStickerSetSearchCandidatesByEncodedSubstringRow, error)
 	UserCreatedStickerSetThumbnailForDownload(ctx context.Context, arg db.UserCreatedStickerSetThumbnailForDownloadParams) (db.File, error)
+	UserCreatedStickerSetsByCreator(ctx context.Context, arg db.UserCreatedStickerSetsByCreatorParams) ([]db.UserCreatedStickerSet, error)
 	UserCreatedStickerSetsByInstalledIDs(ctx context.Context, dollar_1 []int64) ([]db.UserCreatedStickerSet, error)
 	UserCreatedStickerSetsBySearchCandidates(ctx context.Context, arg db.UserCreatedStickerSetsBySearchCandidatesParams) ([]db.UserCreatedStickerSetsBySearchCandidatesRow, error)
 	UserHistoryTTL(ctx context.Context, arg db.UserHistoryTTLParams) (int32, error)

@@ -19,6 +19,11 @@ SET stored = true,
     subtype_rights = ARRAY['send_photos']::TEXT[]
 WHERE id = $1 AND stored = false;
 
+-- SetFileContentSHA256 records the digest of a file stored without one. A
+-- recorded digest is never replaced.
+-- name: SetFileContentSHA256 :exec
+UPDATE files SET content_sha256 = $2 WHERE id = $1 AND content_sha256 IS NULL;
+
 -- UserStoredBytes sums original and derivative bytes for retained file rows.
 -- Media erasure removes those rows and cascades derivatives, releasing quota.
 -- Derivatives are committed with stored=true publication.
@@ -216,20 +221,21 @@ WHERE f.id = $1 AND f.access_hash = $2 AND f.stored = true
       )
   );
 
--- LockFileForReference is the M17 interlock. messages.file_id has no foreign
+-- LockFilesForReference is the M17 interlock. messages.file_id has no foreign
 -- key and the pool runs at READ COMMITTED, so a reference insert is invisible
 -- to a concurrent reader and no re-read of the reference set can see one in
 -- flight. The files row is therefore the lock object: every path that writes a
 -- non-zero messages.file_id takes this inside the transaction that inserts the
 -- referencing row(s), and an eraser takes the same row FOR UPDATE before
 -- deleting it, so the two orders are the only two possible and each is correct.
+-- A batch takes all its rows in one statement, in ascending id order.
 --
 -- Shared, not exclusive: concurrent references to one file are ordinary traffic
--- and must not serialize behind each other. Returning no row is the fail-closed
+-- and must not serialize behind each other. A missing row is the fail-closed
 -- branch — the caller aborts rather than writing a reference to a file that is
 -- not there to lock.
--- name: LockFileForReference :one
-SELECT id FROM files WHERE id = $1 FOR SHARE;
+-- name: LockFilesForReference :many
+SELECT id FROM files WHERE id = ANY(sqlc.arg(ids)::bigint[]) ORDER BY id FOR SHARE;
 
 -- LockPhotoFileForAttach serializes fresh-only photo references across chats
 -- and channels. The owning peer row is already held; this must be the terminal
@@ -293,7 +299,7 @@ SELECT id FROM files WHERE id = $1 FOR UPDATE;
 -- a restart, exactly as the send that created it was.
 --
 -- stored is deliberately not in the predicate. The caller takes
--- LockFileForReference right after this read, and a row that disappears in
+-- LockFilesForReference right after this read, and a row that disappears in
 -- between is reported by that lock as a missing file rather than by a missing
 -- rights row, so the two races answer identically.
 -- name: FileMediaRightsForPost :one
@@ -648,7 +654,7 @@ LIMIT sqlc.arg(lim)::int;
 
 -- LockFileForErase takes one files row exclusively, or reports nothing when
 -- another transaction holds it. It is the eraser's half of the M17 interlock:
--- LockFileForReference above takes the same row FOR SHARE on every path that
+-- LockFilesForReference above takes the same row FOR SHARE on every path that
 -- writes a reference, so the two modes conflict and the orders are the only
 -- two possible.
 --

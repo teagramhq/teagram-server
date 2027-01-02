@@ -201,10 +201,10 @@ func TestContactsSearchChannelDiscovery(t *testing.T) {
 	// The search result is usable as a real client would use it: B joins with
 	// the id and access_hash the search handed back, nothing else.
 	execChannel(t, ctx, bCmds, func(ctx context.Context, c *tg.Client) error {
-		_, err := c.ChannelsJoinChannel(ctx, &tg.InputChannel{
+		_, err := c.ChannelsJoinChannel(ctx, &tg.ChannelsJoinChannelRequest{Channel: &tg.InputChannel{
 			ChannelID:  rendered.ID,
 			AccessHash: rendered.AccessHash,
-		})
+		}})
 		return err
 	})
 

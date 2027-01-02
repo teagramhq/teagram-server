@@ -226,6 +226,7 @@ func TestSQLiteBulkMessageWritesUseOneJSONArray(t *testing.T) {
 	for _, name := range []string{
 		"InsertAlbumMessages.sql",
 		"InsertChannelAlbumMessages.sql",
+		"InsertChannelForwardMessages.sql",
 		"InsertNewMessageEvents.sql",
 		"InsertChannelNewMessageEvents.sql",
 		"UpsertDialogs.sql",

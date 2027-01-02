@@ -103,26 +103,33 @@ func messageToTLWithStickerCatalog(m store.Message, createUsers []int64, media *
 	} else if media, ok := files[m.FileID]; ok && m.FileID != 0 {
 		msg.SetMedia(media)
 	}
-	if m.FwdFromID != 0 || !m.FwdDate.IsZero() {
-		fwd := tg.MessageFwdHeader{
-			Date: int(m.FwdDate.Unix()),
-		}
-		if m.FwdChannelID != 0 {
-			// Channel source: FromID is the channel, not a user.
-			fwd.SetFromID(&tg.PeerChannel{ChannelID: m.FwdChannelID})
-			fwd.SetChannelPost(int(m.FwdChannelPost))
-			if m.FwdPostAuthor != nil {
-				fwd.SetPostAuthor(*m.FwdPostAuthor)
-			}
-		} else if m.FwdFromID != 0 {
-			fwd.SetFromID(&tg.PeerUser{UserID: m.FwdFromID})
-		}
+	if fwd, ok := fwdHeaderToTL(m.FwdFromID, m.FwdDate, m.FwdChannelID, m.FwdChannelPost, m.FwdPostAuthor); ok {
 		msg.SetFwdFrom(fwd)
 	}
 	if len(reactions) > 0 {
 		msg.SetReactions(reactionsToTL(reactions, m.OwnerID, m.PeerType == store.PeerTypeChat))
 	}
 	return msg
+}
+
+// fwdHeaderToTL is the forward header of a stored message or channel post, and
+// false when it is not a forward.
+func fwdHeaderToTL(fromID int64, date time.Time, channelID int64, channelPost int32, postAuthor *string) (tg.MessageFwdHeader, bool) {
+	if fromID == 0 && date.IsZero() {
+		return tg.MessageFwdHeader{}, false
+	}
+	fwd := tg.MessageFwdHeader{Date: int(date.Unix())}
+	if channelID != 0 {
+		// Channel source: FromID is the channel, not a user.
+		fwd.SetFromID(&tg.PeerChannel{ChannelID: channelID})
+		fwd.SetChannelPost(int(channelPost))
+		if postAuthor != nil {
+			fwd.SetPostAuthor(*postAuthor)
+		}
+	} else if fromID != 0 {
+		fwd.SetFromID(&tg.PeerUser{UserID: fromID})
+	}
+	return fwd, true
 }
 
 func (h *handlers) messageToTL(m store.Message, createUsers []int64, media *messageMedia, reactions []store.Reaction, dcIDs ...int) tg.MessageClass {
@@ -174,6 +181,41 @@ func reactionsToTL(reactions []store.Reaction, viewerID int64, canSeeList bool) 
 		mr.Results = append(mr.Results, result)
 	}
 	return mr
+}
+
+// setPostReactions gives a rendered channel post the reactions read for it. A
+// service message or a tombstone has none to carry.
+func setPostReactions(message tg.MessageClass, reactions []store.ChannelReactionCount, canSeeList bool) {
+	if post, ok := message.(*tg.Message); ok {
+		post.SetReactions(channelReactionsToTL(reactions, canSeeList))
+	}
+}
+
+// loadPostReactions reads the reactions of rendered posts of one channel and
+// gives them to the posts. A send reply needs it on a retry, which replays a
+// post others may have reacted to since. A post the viewer can no longer read
+// gets none.
+func (h *handlers) loadPostReactions(
+	ctx context.Context, channelID, viewerID int64, canSeeList bool, posts ...tg.MessageClass,
+) error {
+	ref := func(post tg.MessageClass) store.ChannelPostRef {
+		return store.ChannelPostRef{ChannelID: channelID, LocalID: int64(post.GetID())}
+	}
+	// A batch may answer one post twice, and a ref asked for twice is counted twice.
+	refs := make([]store.ChannelPostRef, 0, len(posts))
+	for _, post := range posts {
+		if !slices.Contains(refs, ref(post)) {
+			refs = append(refs, ref(post))
+		}
+	}
+	reactions, err := h.store.ChannelReactionsForPosts(ctx, viewerID, refs)
+	if err != nil {
+		return err
+	}
+	for _, post := range posts {
+		setPostReactions(post, reactions[ref(post)], canSeeList)
+	}
+	return nil
 }
 
 func channelReactionsToTL(reactions []store.ChannelReactionCount, canSeeList bool) tg.MessageReactions {
@@ -286,6 +328,13 @@ func channelMessageToTLWithStickerCatalog(m store.ChannelMessage, viewerID int64
 	if m.GroupedID != nil {
 		msg.SetGroupedID(*m.GroupedID)
 	}
+	if fwd, ok := fwdHeaderToTL(m.FwdFromID, m.FwdDate, m.FwdChannelID, m.FwdChannelPost, m.FwdPostAuthor); ok {
+		msg.SetFwdFrom(fwd)
+	}
+	// Every post carries reactions, empty when none were read for it:
+	// teagram-web does not redraw the text of an edit whose reactions differ in
+	// shape from those the post arrived with.
+	msg.SetReactions(channelReactionsToTL(nil, !broadcast))
 	if m.ReplyToMsgID > 0 {
 		hdr := new(tg.MessageReplyHeader)
 		hdr.SetReplyToMsgID(int(m.ReplyToMsgID))
@@ -475,7 +524,8 @@ func chatToTL(c store.Chat, participantsCount int, selfID int64, photo tg.ChatPh
 // no longer entitled to its live metadata.
 //
 // The member view includes a username only for a public channel. Participant
-// counts and admin rights are rendered by their dedicated RPCs.
+// counts are rendered by their dedicated RPCs. A broadcast's admin is told their
+// rights here too, so that a client offers to edit any post.
 // store.Channel.Version has no wire counterpart either: unlike tg.Chat, the
 // current tg.Channel schema carries no version field.
 //
@@ -515,6 +565,11 @@ func (h *handlers) channelToTL(c store.Channel, m store.ChannelMember, member bo
 		ch.Username = *c.Username
 	}
 	ch.SetSignatures(c.Signatures)
+	// A broadcast's admins may edit any post, and a client offers that only to
+	// an admin told so. In a supergroup only the author edits.
+	if !c.Megagroup && m.Role == channelRoleAdmin {
+		ch.SetAdminRights(channelAdminRights(m, false))
+	}
 	if c.Megagroup {
 		ch.SetDefaultBannedRights(chatDefaultBannedRightsToTL(c.DefaultBannedRights))
 	}
@@ -1340,21 +1395,19 @@ type channelBatch struct {
 	more       bool
 }
 
-// buildChannelUpdates hydrates channelID's events after fromPts into wire
-// updates plus the referenced users and channels. It is the single delivery
-// path for updates.getChannelDifference; the live push (MAIN-96) must call
-// this same function, never a second serialisation path. Limit is clamped into
+// buildChannelUpdates hydrates one read of channelID's log into wire updates
+// plus the referenced users and channels. It is the single delivery path for
+// updates.getChannelDifference, the live push (MAIN-96) and an edit's reply,
+// which must never have a second serialisation path. Limit is clamped into
 // [1, maxDiffEvents] before this is called.
 //
-// State is read first, then events are bounded to (fromPts, currentPts], so the
-// advertised pts never runs past an event omitted from the response. This is
-// the same ordering buildUpdates uses for the per-account stream.
-func (h *handlers) buildChannelUpdates(ctx context.Context, channelID, viewerID int64, fromPts, limit, currentPts int, broadcast bool, availableMinID int64) (channelBatch, error) {
-	// Fetch one past the cap to detect truncation.
-	events, err := h.store.ChannelEventsWindow(ctx, channelID, fromPts, currentPts, limit+1)
-	if err != nil {
-		return channelBatch{}, err
-	}
+// The log holds its posts and reactions as of its events, so nothing written
+// after the read reaches the viewer it was read for. Its events end at
+// currentPts, so the advertised pts never runs past an event omitted from the
+// response.
+func (h *handlers) buildChannelUpdates(ctx context.Context, channelID, viewerID int64, log store.ChannelLog, limit, currentPts int, broadcast bool, availableMinID int64) (channelBatch, error) {
+	// A log read for one more than the limit detects truncation.
+	events := log.Events()
 	b := channelBatch{currentPts: currentPts}
 	if len(events) > limit {
 		events = events[:limit]
@@ -1368,38 +1421,32 @@ func (h *handlers) buildChannelUpdates(ctx context.Context, channelID, viewerID 
 		visibleEvents = append(visibleEvents, ev)
 	}
 
-	// Collect local ids for batched message load.
-	localIDs := make([]int64, 0, len(visibleEvents))
+	// The viewer's own copy of the posts: poll views differ between viewers.
+	msgs := make(map[int64]store.ChannelMessage, len(visibleEvents))
 	for _, ev := range visibleEvents {
-		if ev.Type == store.EventNewMessage || ev.Type == store.EventEdit {
-			localIDs = append(localIDs, ev.LocalID)
+		if message, ok := log.Message(ev.LocalID); ok {
+			msgs[ev.LocalID] = message
 		}
 	}
-	msgs, err := h.store.ChannelMessages(ctx, channelID, localIDs)
-	if err != nil {
-		return channelBatch{}, err
-	}
-
-	chMsgs := make([]store.ChannelMessage, 0, len(msgs))
-	for _, m := range msgs {
-		chMsgs = append(chMsgs, m)
-	}
-	if err = h.attachChannelPollViews(ctx, viewerID, channelID, chMsgs); err != nil {
+	chMsgs := slices.Collect(maps.Values(msgs))
+	if err := h.attachChannelPollViews(ctx, viewerID, channelID, chMsgs); err != nil {
 		return channelBatch{}, err
 	}
 	for _, message := range chMsgs {
 		msgs[message.LocalID] = message
 	}
 
-	peers, err := h.addChannelEvents(ctx, &b, channelID, viewerID, events, visibleEvents, msgs, broadcast)
+	peers, err := h.addChannelEvents(ctx, &b, channelID, viewerID, events, visibleEvents, msgs, log.ReactionsFor(viewerID), broadcast, !broadcast)
 	if err != nil {
 		return channelBatch{}, err
 	}
+	channelRefs := map[int64]bool{channelID: true}
+	addChannelEventForwardRefs(visibleEvents, msgs, peers, channelRefs)
 	b.users, err = h.loadUsers(ctx, peers, viewerID)
 	if err != nil {
 		return channelBatch{}, err
 	}
-	b.chats, err = h.loadChannels(ctx, map[int64]bool{channelID: true}, viewerID)
+	b.chats, err = h.loadChannels(ctx, channelRefs, viewerID)
 	if err != nil {
 		return channelBatch{}, err
 	}
@@ -1410,13 +1457,18 @@ func (h *handlers) buildChannelUpdates(ctx context.Context, channelID, viewerID 
 // serialisation of channel events for members and non-members alike. events is
 // the whole window read, msgs the posts it names with their polls attached. It
 // returns the user ids the updates reference.
+//
+// New-post and edit updates carry the reactions read with the post, because
+// clients drop the ones an edited message arrives without. Both take the same
+// canListReactions, so they have one shape for one viewer.
 func (h *handlers) addChannelEvents(
 	ctx context.Context,
 	b *channelBatch,
 	channelID, viewerID int64,
 	events, visibleEvents []store.ChannelEvent,
 	msgs map[int64]store.ChannelMessage,
-	broadcast bool,
+	reactions map[int64][]store.ChannelReactionCount,
+	broadcast, canListReactions bool,
 ) (map[int64]bool, error) {
 	// Load files only for live messages; tombstones carry identity only.
 	chMsgs := slices.Collect(maps.Values(msgs))
@@ -1433,6 +1485,16 @@ func (h *handlers) addChannelEvents(
 		}
 		if up == nil {
 			continue
+		}
+		var post tg.MessageClass
+		switch u := up.(type) {
+		case *tg.UpdateNewChannelMessage:
+			post = u.Message
+		case *tg.UpdateEditChannelMessage:
+			post = u.Message
+		}
+		if message, ok := post.(*tg.Message); ok {
+			message.SetReactions(channelReactionsToTL(reactions[ev.LocalID], canListReactions))
 		}
 		if ev.Type == store.EventNewMessage {
 			if message := msgs[ev.LocalID]; !message.Deleted && message.FromID == viewerID && message.RandomID != 0 {

@@ -5,7 +5,7 @@ clock AS MATERIALIZED (
 ),
 members AS (
     SELECT participant.channel_id, participant.user_id, participant.available_min_id,
-           participant.role, participant.banned_until, participant.join_pts,
+           participant.role, participant.admin_change_info, participant.banned_until, participant.join_pts,
            max(coalesce(read_state.read_max_id, 0), participant.available_min_id) AS marker,
            state.version AS summary_version, state.ready AS summary_ready,
            state.channel_id IS NOT NULL AS status_exists,
@@ -172,6 +172,7 @@ SELECT c.id AS channel_id,
        c.ttl_period AS channel_ttl_period,
        c.date AS channel_date,
        p.role AS member_role,
+       p.admin_change_info AS member_admin_change_info,
        p.banned_until AS member_banned_until,
        p.join_pts AS member_join_pts,
        p.marker AS read_inbox_max_id,
@@ -203,6 +204,11 @@ SELECT c.id AS channel_id,
        top.quote_text AS top_quote_text,
        top.quote_entities AS top_quote_entities,
        top.quote_offset AS top_quote_offset,
+       top.fwd_from_id AS top_fwd_from_id,
+       top.fwd_date AS top_fwd_date,
+       top.fwd_channel_id AS top_fwd_channel_id,
+       top.fwd_channel_post AS top_fwd_channel_post,
+       top.fwd_post_author AS top_fwd_post_author,
        EXISTS (
            SELECT 1 FROM user_dialog_pins AS pin
            WHERE pin.owner_id = p.user_id AND pin.peer_type = 3

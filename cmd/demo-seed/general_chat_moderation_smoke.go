@@ -168,7 +168,7 @@ func verifyGeneralModerationSmoke(ctx context.Context, cfg apiConfig, options se
 		if err != nil {
 			return err
 		}
-		_, err = api.ChannelsJoinChannel(runCtx, channel.inputChannel())
+		_, err = api.ChannelsJoinChannel(runCtx, &tg.ChannelsJoinChannelRequest{Channel: channel.inputChannel()})
 		if !isRPCMessage(err, "PEER_ID_INVALID") {
 			if err == nil {
 				return errors.New("permanently banned short-handle guest rejoined General")

@@ -2087,7 +2087,7 @@ func (c *Conn) sendResult(req *Request, msg bin.Encoder, onSuccess func()) error
 			c.rpcReplay.record(authKeyID, req.SessionID, req.MsgID, rpcReplayResult{
 				wire:        replay,
 				message:     source,
-				legacyLayer: layercompat.NeedsLegacyConstructors(layer, known),
+				tier:        layercompat.TierFor(layer, known),
 				userID:      answeredUser,
 				removedUser: removedUser,
 				failed:      req.rpcResult != RPCResultSuccess,

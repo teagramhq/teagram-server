@@ -7,11 +7,13 @@ import (
 	"net"
 	"os"
 	osexec "os/exec"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/gotd/td/telegram"
 	"github.com/gotd/td/telegram/updates"
 	"github.com/gotd/td/tg"
 	"github.com/gotd/td/tgerr"
@@ -321,4 +323,41 @@ func TestEchoLifecycleDiagnostics(t *testing.T) {
 			t.Fatalf("missing-snapshot timeout description = %q", got)
 		}
 	})
+}
+
+// The updates manager sorts a batch in place, and gotd still reads a pushed
+// batch after its handler returns, so the manager must get its own slice.
+func TestManagerHandlerKeepsPushedBatchOrder(t *testing.T) {
+	t.Parallel()
+	first, second := &tg.UpdateUserStatus{UserID: 1}, &tg.UpdateUserStatus{UserID: 2}
+	var got []tg.UpdateClass
+	sorter := managerHandler{telegram.UpdateHandlerFunc(func(_ context.Context, upd tg.UpdatesClass) error {
+		switch u := upd.(type) {
+		case *tg.Updates:
+			slices.Reverse(u.Updates)
+			got = u.Updates
+		case *tg.UpdatesCombined:
+			slices.Reverse(u.Updates)
+			got = u.Updates
+		}
+		return nil
+	})}
+
+	plain := &tg.Updates{Updates: []tg.UpdateClass{first, second}}
+	combined := &tg.UpdatesCombined{Updates: []tg.UpdateClass{first, second}}
+	for _, batch := range []struct {
+		pushed tg.UpdatesClass
+		list   []tg.UpdateClass
+	}{{plain, plain.Updates}, {combined, combined.Updates}} {
+		got = nil
+		if err := sorter.Handle(context.Background(), batch.pushed); err != nil {
+			t.Fatal(err)
+		}
+		if want := []tg.UpdateClass{second, first}; !slices.Equal(got, want) {
+			t.Fatalf("%T: manager got %v, want both updates", batch.pushed, got)
+		}
+		if want := []tg.UpdateClass{first, second}; !slices.Equal(batch.list, want) {
+			t.Fatalf("%T: pushed batch was reordered to %v", batch.pushed, batch.list)
+		}
+	}
 }

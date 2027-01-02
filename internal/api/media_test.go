@@ -854,9 +854,9 @@ func TestSendMediaUploadedPhotoRejectsInvalidJPEGWithoutChecksum(t *testing.T) {
 	rpcError(t, err, "MEDIA_INVALID")
 }
 
-func TestSendMediaWidgetIsRejectedAtLayer233(t *testing.T) {
-	if tg.Layer != 233 {
-		t.Fatalf("gotd schema layer = %d, want layer 233", tg.Layer)
+func TestSendMediaWidgetIsRejectedAtLayer237(t *testing.T) {
+	if tg.Layer != 237 {
+		t.Fatalf("gotd schema layer = %d, want layer 237", tg.Layer)
 	}
 	ctx := context.Background()
 	s := openStore(t)
@@ -875,12 +875,37 @@ func TestSendMediaWidgetIsRejectedAtLayer233(t *testing.T) {
 		RandomID: 45,
 	})
 	rpcError(t, err, "MEDIA_INVALID")
+	for _, layer := range []int{233, 234, tg.Layer} {
+		rejected := rpcErrorAtLayer(t, s, sender.ID, layer, &tg.MessagesSendMediaRequest{
+			Peer:     api.InputPeerUser(sender.ID, recipient.ID),
+			Media:    &tg.InputMediaWidget{HTML: "<div>not enabled</div>"},
+			Message:  "widget must not be relayed",
+			RandomID: int64(layer),
+		})
+		if rejected.ErrorCode != 400 || rejected.ErrorMessage != "MEDIA_INVALID" {
+			t.Fatalf("layer %d widget returned %d %s, want 400 MEDIA_INVALID", layer, rejected.ErrorCode, rejected.ErrorMessage)
+		}
+		for n, entity := range []tg.MessageEntityClass{
+			&tg.MessageEntityBold{Offset: 4, Length: 1},
+			&tg.MessageEntityBold{Offset: 1, Length: 3},
+		} {
+			outOfText := rpcErrorAtLayer(t, s, sender.ID, layer, &tg.MessagesSendMessageRequest{
+				Peer:     api.InputPeerUser(sender.ID, recipient.ID),
+				Message:  "abc",
+				Entities: []tg.MessageEntityClass{entity},
+				RandomID: int64(1000*(n+1) + layer),
+			})
+			if outOfText.ErrorCode != 400 || outOfText.ErrorMessage != "ENTITY_BOUNDS_INVALID" {
+				t.Fatalf("layer %d entity %v returned %d %s, want 400 ENTITY_BOUNDS_INVALID", layer, entity, outOfText.ErrorCode, outOfText.ErrorMessage)
+			}
+		}
+	}
 	messages, err := s.History(ctx, sender.ID, store.PeerTypeUser, recipient.ID, 0, 10)
 	if err != nil {
 		t.Fatalf("history after rejected widget: %v", err)
 	}
 	if len(messages) != 0 {
-		t.Fatalf("rejected widget stored %d messages", len(messages))
+		t.Fatalf("rejected sends stored %d messages", len(messages))
 	}
 }
 

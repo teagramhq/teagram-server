@@ -714,6 +714,28 @@ func (q *sqliteQuerier) AuthKeyOwner(ctx context.Context, id int64) (int64, erro
 	return convertedResult, nil
 }
 
+func (q *sqliteQuerier) ChannelNewMessagePtsByLocalIDs(ctx context.Context, arg db.ChannelNewMessagePtsByLocalIDsParams) ([]db.ChannelNewMessagePtsByLocalIDsRow, error) {
+	sqliteArg0, err := sqliteConvert[dbsqlite.ChannelNewMessagePtsByLocalIDsParams](arg)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []db.ChannelNewMessagePtsByLocalIDsRow
+		return zero, err
+	}
+	sqliteResult, err := q.queries.ChannelNewMessagePtsByLocalIDs(ctx, sqliteArg0)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []db.ChannelNewMessagePtsByLocalIDsRow
+		return zero, err
+	}
+	convertedResult, err := sqliteConvert[[]db.ChannelNewMessagePtsByLocalIDsRow](sqliteResult)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []db.ChannelNewMessagePtsByLocalIDsRow
+		return zero, err
+	}
+	return convertedResult, nil
+}
+
 func (q *sqliteQuerier) DeleteBlocksForBlocker(ctx context.Context, blockerID int64) error {
 	sqliteArg0, err := sqliteConvert[int64](blockerID)
 	if err != nil {
@@ -784,6 +806,16 @@ func (q *sqliteQuerier) DocumentPreviewChunk(ctx context.Context, arg db.Documen
 		return zero, err
 	}
 	return convertedResult, nil
+}
+
+func (q *sqliteQuerier) InsertChannelForwardMessages(ctx context.Context, arg db.InsertChannelForwardMessagesParams) error {
+	sqliteArg0, err := sqliteConvert[dbsqlite.InsertChannelForwardMessagesParams](arg)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		return err
+	}
+	err = q.queries.InsertChannelForwardMessages(ctx, sqliteArg0)
+	return normalizeSQLiteQueryError(err)
 }
 
 func (q *sqliteQuerier) ScrubMessagesForOwner(ctx context.Context, ownerID int64) error {
@@ -1623,8 +1655,25 @@ func (q *sqliteQuerier) ChannelHistoryPageWithOffset(ctx context.Context, arg db
 }
 
 func (q *sqliteQuerier) ChannelHistoryUsersForViewer(ctx context.Context, arg db.ChannelHistoryUsersForViewerParams) ([]db.ChannelHistoryUsersForViewerRow, error) {
-	var zero0 []db.ChannelHistoryUsersForViewerRow
-	return zero0, &QueryNotPortedError{Query: "ChannelHistoryUsersForViewer"}
+	sqliteArg0, err := sqliteConvert[dbsqlite.ChannelHistoryUsersForViewerParams](arg)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []db.ChannelHistoryUsersForViewerRow
+		return zero, err
+	}
+	sqliteResult, err := q.queries.ChannelHistoryUsersForViewer(ctx, sqliteArg0)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []db.ChannelHistoryUsersForViewerRow
+		return zero, err
+	}
+	convertedResult, err := sqliteConvert[[]db.ChannelHistoryUsersForViewerRow](sqliteResult)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []db.ChannelHistoryUsersForViewerRow
+		return zero, err
+	}
+	return convertedResult, nil
 }
 
 func (q *sqliteQuerier) ChannelInviteByHash(ctx context.Context, hash string) (db.ChannelInvite, error) {
@@ -1759,6 +1808,28 @@ func (q *sqliteQuerier) ChannelMessageByRandomID(ctx context.Context, arg db.Cha
 	return convertedResult, nil
 }
 
+func (q *sqliteQuerier) ChannelMessageForEdit(ctx context.Context, arg db.ChannelMessageForEditParams) (db.ChannelMessageForEditRow, error) {
+	sqliteArg0, err := sqliteConvert[dbsqlite.ChannelMessageForEditParams](arg)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero db.ChannelMessageForEditRow
+		return zero, err
+	}
+	sqliteResult, err := q.queries.ChannelMessageForEdit(ctx, sqliteArg0)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero db.ChannelMessageForEditRow
+		return zero, err
+	}
+	convertedResult, err := sqliteConvert[db.ChannelMessageForEditRow](sqliteResult)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero db.ChannelMessageForEditRow
+		return zero, err
+	}
+	return convertedResult, nil
+}
+
 func (q *sqliteQuerier) ChannelMessageRandomIDExpired(ctx context.Context, arg db.ChannelMessageRandomIDExpiredParams) (bool, error) {
 	sqliteArg0, err := sqliteConvert[dbsqlite.ChannelMessageRandomIDExpiredParams](arg)
 	if err != nil {
@@ -1782,8 +1853,25 @@ func (q *sqliteQuerier) ChannelMessageRandomIDExpired(ctx context.Context, arg d
 }
 
 func (q *sqliteQuerier) ChannelMessageReactionListForMember(ctx context.Context, arg db.ChannelMessageReactionListForMemberParams) ([]db.ChannelMessageReactionListForMemberRow, error) {
-	var zero0 []db.ChannelMessageReactionListForMemberRow
-	return zero0, &QueryNotPortedError{Query: "ChannelMessageReactionListForMember"}
+	sqliteArg0, err := sqliteConvert[dbsqlite.ChannelMessageReactionListForMemberParams](arg)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []db.ChannelMessageReactionListForMemberRow
+		return zero, err
+	}
+	sqliteResult, err := q.queries.ChannelMessageReactionListForMember(ctx, sqliteArg0)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []db.ChannelMessageReactionListForMemberRow
+		return zero, err
+	}
+	convertedResult, err := sqliteConvert[[]db.ChannelMessageReactionListForMemberRow](sqliteResult)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []db.ChannelMessageReactionListForMemberRow
+		return zero, err
+	}
+	return convertedResult, nil
 }
 
 func (q *sqliteQuerier) ChannelMessageTombstonesByLocalIDs(ctx context.Context, arg db.ChannelMessageTombstonesByLocalIDsParams) ([]db.ChannelMessageTombstonesByLocalIDsRow, error) {
@@ -2450,6 +2538,28 @@ func (q *sqliteQuerier) ChannelPostsForTombstone(ctx context.Context, arg db.Cha
 	return convertedResult, nil
 }
 
+func (q *sqliteQuerier) ChannelReactionChoicesByReactors(ctx context.Context, arg db.ChannelReactionChoicesByReactorsParams) ([]db.ChannelReactionChoicesByReactorsRow, error) {
+	sqliteArg0, err := sqliteConvert[dbsqlite.ChannelReactionChoicesByReactorsParams](arg)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []db.ChannelReactionChoicesByReactorsRow
+		return zero, err
+	}
+	sqliteResult, err := q.queries.ChannelReactionChoicesByReactors(ctx, sqliteArg0)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []db.ChannelReactionChoicesByReactorsRow
+		return zero, err
+	}
+	convertedResult, err := sqliteConvert[[]db.ChannelReactionChoicesByReactorsRow](sqliteResult)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []db.ChannelReactionChoicesByReactorsRow
+		return zero, err
+	}
+	return convertedResult, nil
+}
+
 func (q *sqliteQuerier) ChannelReactionCountsByMessageIDs(ctx context.Context, arg db.ChannelReactionCountsByMessageIDsParams) ([]db.ChannelReactionCountsByMessageIDsRow, error) {
 	sqliteArg0, err := sqliteConvert[dbsqlite.ChannelReactionCountsByMessageIDsParams](arg)
 	if err != nil {
@@ -2467,6 +2577,28 @@ func (q *sqliteQuerier) ChannelReactionCountsByMessageIDs(ctx context.Context, a
 	if err != nil {
 		err = normalizeSQLiteQueryError(err)
 		var zero []db.ChannelReactionCountsByMessageIDsRow
+		return zero, err
+	}
+	return convertedResult, nil
+}
+
+func (q *sqliteQuerier) ChannelReactionsByPosts(ctx context.Context, arg db.ChannelReactionsByPostsParams) ([]db.ChannelReactionsByPostsRow, error) {
+	sqliteArg0, err := sqliteConvert[dbsqlite.ChannelReactionsByPostsParams](arg)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []db.ChannelReactionsByPostsRow
+		return zero, err
+	}
+	sqliteResult, err := q.queries.ChannelReactionsByPosts(ctx, sqliteArg0)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []db.ChannelReactionsByPostsRow
+		return zero, err
+	}
+	convertedResult, err := sqliteConvert[[]db.ChannelReactionsByPostsRow](sqliteResult)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []db.ChannelReactionsByPostsRow
 		return zero, err
 	}
 	return convertedResult, nil
@@ -3681,8 +3813,25 @@ func (q *sqliteQuerier) CloudDraftsForOwner(ctx context.Context, ownerID int64) 
 }
 
 func (q *sqliteQuerier) CloudDraftsForPeers(ctx context.Context, arg db.CloudDraftsForPeersParams) ([]db.CloudDraftsForPeersRow, error) {
-	var zero0 []db.CloudDraftsForPeersRow
-	return zero0, &QueryNotPortedError{Query: "CloudDraftsForPeers"}
+	sqliteArg0, err := sqliteConvert[dbsqlite.CloudDraftsForPeersParams](arg)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []db.CloudDraftsForPeersRow
+		return zero, err
+	}
+	sqliteResult, err := q.queries.CloudDraftsForPeers(ctx, sqliteArg0)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []db.CloudDraftsForPeersRow
+		return zero, err
+	}
+	convertedResult, err := sqliteConvert[[]db.CloudDraftsForPeersRow](sqliteResult)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []db.CloudDraftsForPeersRow
+		return zero, err
+	}
+	return convertedResult, nil
 }
 
 func (q *sqliteQuerier) CommitDialogFilterMutation(ctx context.Context, arg db.CommitDialogFilterMutationParams) error {
@@ -5928,8 +6077,25 @@ func (q *sqliteQuerier) DialogUnreadMarkUserDialogExists(ctx context.Context, ar
 }
 
 func (q *sqliteQuerier) DialogUnreadMarksForPeers(ctx context.Context, arg db.DialogUnreadMarksForPeersParams) ([]db.DialogUnreadMarksForPeersRow, error) {
-	var zero0 []db.DialogUnreadMarksForPeersRow
-	return zero0, &QueryNotPortedError{Query: "DialogUnreadMarksForPeers"}
+	sqliteArg0, err := sqliteConvert[dbsqlite.DialogUnreadMarksForPeersParams](arg)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []db.DialogUnreadMarksForPeersRow
+		return zero, err
+	}
+	sqliteResult, err := q.queries.DialogUnreadMarksForPeers(ctx, sqliteArg0)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []db.DialogUnreadMarksForPeersRow
+		return zero, err
+	}
+	convertedResult, err := sqliteConvert[[]db.DialogUnreadMarksForPeersRow](sqliteResult)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []db.DialogUnreadMarksForPeersRow
+		return zero, err
+	}
+	return convertedResult, nil
 }
 
 func (q *sqliteQuerier) DialogsCursorPageWithPins(ctx context.Context, arg db.DialogsCursorPageWithPinsParams) ([]db.DialogsCursorPageWithPinsRow, error) {
@@ -7565,8 +7731,25 @@ func (q *sqliteQuerier) HistoryPage(ctx context.Context, arg db.HistoryPageParam
 }
 
 func (q *sqliteQuerier) HistoryPageAround(ctx context.Context, arg db.HistoryPageAroundParams) ([]db.Message, error) {
-	var zero0 []db.Message
-	return zero0, &QueryNotPortedError{Query: "HistoryPageAround"}
+	sqliteArg0, err := sqliteConvert[dbsqlite.HistoryPageAroundParams](arg)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []db.Message
+		return zero, err
+	}
+	sqliteResult, err := q.queries.HistoryPageAround(ctx, sqliteArg0)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []db.Message
+		return zero, err
+	}
+	convertedResult, err := sqliteConvert[[]db.Message](sqliteResult)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []db.Message
+		return zero, err
+	}
+	return convertedResult, nil
 }
 
 func (q *sqliteQuerier) HistoryPageByDate(ctx context.Context, arg db.HistoryPageByDateParams) ([]db.Message, error) {
@@ -9245,6 +9428,28 @@ func (q *sqliteQuerier) LockChannelForReaction(ctx context.Context, channelID in
 	return convertedResult, nil
 }
 
+func (q *sqliteQuerier) LockFilesForReference(ctx context.Context, ids []int64) ([]int64, error) {
+	sqliteArg0, err := sqliteConvert[[]int64](ids)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []int64
+		return zero, err
+	}
+	sqliteResult, err := q.queries.LockFilesForReference(ctx, sqliteArg0)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []int64
+		return zero, err
+	}
+	convertedResult, err := sqliteConvert[[]int64](sqliteResult)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []int64
+		return zero, err
+	}
+	return convertedResult, nil
+}
+
 func (q *sqliteQuerier) LockLiveUsers(ctx context.Context, ids []int64) ([]int64, error) {
 	sqliteArg0, err := sqliteConvert[[]int64](ids)
 	if err != nil {
@@ -9350,28 +9555,6 @@ func (q *sqliteQuerier) LockFileForErase(ctx context.Context, id int64) (db.Lock
 	if err != nil {
 		err = normalizeSQLiteQueryError(err)
 		var zero db.LockFileForEraseRow
-		return zero, err
-	}
-	return convertedResult, nil
-}
-
-func (q *sqliteQuerier) LockFileForReference(ctx context.Context, id int64) (int64, error) {
-	sqliteArg0, err := sqliteConvert[int64](id)
-	if err != nil {
-		err = normalizeSQLiteQueryError(err)
-		var zero int64
-		return zero, err
-	}
-	sqliteResult, err := q.queries.LockFileForReference(ctx, sqliteArg0)
-	if err != nil {
-		err = normalizeSQLiteQueryError(err)
-		var zero int64
-		return zero, err
-	}
-	convertedResult, err := sqliteConvert[int64](sqliteResult)
-	if err != nil {
-		err = normalizeSQLiteQueryError(err)
-		var zero int64
 		return zero, err
 	}
 	return convertedResult, nil
@@ -10162,8 +10345,25 @@ func (q *sqliteQuerier) MessageRandomIDExpired(ctx context.Context, arg db.Messa
 }
 
 func (q *sqliteQuerier) MessageReactionListForOwner(ctx context.Context, arg db.MessageReactionListForOwnerParams) ([]db.MessageReactionListForOwnerRow, error) {
-	var zero0 []db.MessageReactionListForOwnerRow
-	return zero0, &QueryNotPortedError{Query: "MessageReactionListForOwner"}
+	sqliteArg0, err := sqliteConvert[dbsqlite.MessageReactionListForOwnerParams](arg)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []db.MessageReactionListForOwnerRow
+		return zero, err
+	}
+	sqliteResult, err := q.queries.MessageReactionListForOwner(ctx, sqliteArg0)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []db.MessageReactionListForOwnerRow
+		return zero, err
+	}
+	convertedResult, err := sqliteConvert[[]db.MessageReactionListForOwnerRow](sqliteResult)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []db.MessageReactionListForOwnerRow
+		return zero, err
+	}
+	return convertedResult, nil
 }
 
 func (q *sqliteQuerier) MessageSearchDialogReady(ctx context.Context, arg db.MessageSearchDialogReadyParams) (bool, error) {
@@ -11243,8 +11443,25 @@ func (q *sqliteQuerier) PollVoterCountForOption(ctx context.Context, arg db.Poll
 }
 
 func (q *sqliteQuerier) PollVotersPage(ctx context.Context, arg db.PollVotersPageParams) ([]db.PollVotersPageRow, error) {
-	var zero0 []db.PollVotersPageRow
-	return zero0, &QueryNotPortedError{Query: "PollVotersPage"}
+	sqliteArg0, err := sqliteConvert[dbsqlite.PollVotersPageParams](arg)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []db.PollVotersPageRow
+		return zero, err
+	}
+	sqliteResult, err := q.queries.PollVotersPage(ctx, sqliteArg0)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []db.PollVotersPageRow
+		return zero, err
+	}
+	convertedResult, err := sqliteConvert[[]db.PollVotersPageRow](sqliteResult)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []db.PollVotersPageRow
+		return zero, err
+	}
+	return convertedResult, nil
 }
 
 func (q *sqliteQuerier) PollsByChannelMessages(ctx context.Context, arg db.PollsByChannelMessagesParams) ([]db.PollsByChannelMessagesRow, error) {
@@ -12151,6 +12368,160 @@ func (q *sqliteQuerier) SearchFilteredMessagesPageAround(ctx context.Context, ar
 	return convertedResult, nil
 }
 
+func (q *sqliteQuerier) SearchGlobalDocuments(ctx context.Context, arg db.SearchGlobalDocumentsParams) ([]db.SearchGlobalDocumentsRow, error) {
+	sqliteArg0, err := sqliteConvert[dbsqlite.SearchGlobalDocumentsParams](arg)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []db.SearchGlobalDocumentsRow
+		return zero, err
+	}
+	sqliteResult, err := q.queries.SearchGlobalDocuments(ctx, sqliteArg0)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []db.SearchGlobalDocumentsRow
+		return zero, err
+	}
+	convertedResult, err := sqliteConvert[[]db.SearchGlobalDocumentsRow](sqliteResult)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []db.SearchGlobalDocumentsRow
+		return zero, err
+	}
+	return convertedResult, nil
+}
+
+func (q *sqliteQuerier) SearchGlobalGifs(ctx context.Context, arg db.SearchGlobalGifsParams) ([]db.SearchGlobalGifsRow, error) {
+	sqliteArg0, err := sqliteConvert[dbsqlite.SearchGlobalGifsParams](arg)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []db.SearchGlobalGifsRow
+		return zero, err
+	}
+	sqliteResult, err := q.queries.SearchGlobalGifs(ctx, sqliteArg0)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []db.SearchGlobalGifsRow
+		return zero, err
+	}
+	convertedResult, err := sqliteConvert[[]db.SearchGlobalGifsRow](sqliteResult)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []db.SearchGlobalGifsRow
+		return zero, err
+	}
+	return convertedResult, nil
+}
+
+func (q *sqliteQuerier) SearchGlobalLinks(ctx context.Context, arg db.SearchGlobalLinksParams) ([]db.SearchGlobalLinksRow, error) {
+	sqliteArg0, err := sqliteConvert[dbsqlite.SearchGlobalLinksParams](arg)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []db.SearchGlobalLinksRow
+		return zero, err
+	}
+	sqliteResult, err := q.queries.SearchGlobalLinks(ctx, sqliteArg0)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []db.SearchGlobalLinksRow
+		return zero, err
+	}
+	convertedResult, err := sqliteConvert[[]db.SearchGlobalLinksRow](sqliteResult)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []db.SearchGlobalLinksRow
+		return zero, err
+	}
+	return convertedResult, nil
+}
+
+func (q *sqliteQuerier) SearchGlobalMediaMessages(ctx context.Context, arg db.SearchGlobalMediaMessagesParams) ([]db.Message, error) {
+	sqliteArg0, err := sqliteConvert[dbsqlite.SearchGlobalMediaMessagesParams](arg)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []db.Message
+		return zero, err
+	}
+	sqliteResult, err := q.queries.SearchGlobalMediaMessages(ctx, sqliteArg0)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []db.Message
+		return zero, err
+	}
+	convertedResult, err := sqliteConvert[[]db.Message](sqliteResult)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []db.Message
+		return zero, err
+	}
+	return convertedResult, nil
+}
+
+func (q *sqliteQuerier) SearchGlobalMediaPosts(ctx context.Context, arg db.SearchGlobalMediaPostsParams) ([]db.SearchGlobalMediaPostsRow, error) {
+	sqliteArg0, err := sqliteConvert[dbsqlite.SearchGlobalMediaPostsParams](arg)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []db.SearchGlobalMediaPostsRow
+		return zero, err
+	}
+	sqliteResult, err := q.queries.SearchGlobalMediaPosts(ctx, sqliteArg0)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []db.SearchGlobalMediaPostsRow
+		return zero, err
+	}
+	convertedResult, err := sqliteConvert[[]db.SearchGlobalMediaPostsRow](sqliteResult)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []db.SearchGlobalMediaPostsRow
+		return zero, err
+	}
+	return convertedResult, nil
+}
+
+func (q *sqliteQuerier) SearchGlobalMediaText(ctx context.Context, arg db.SearchGlobalMediaTextParams) ([]db.SearchGlobalMediaTextRow, error) {
+	sqliteArg0, err := sqliteConvert[dbsqlite.SearchGlobalMediaTextParams](arg)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []db.SearchGlobalMediaTextRow
+		return zero, err
+	}
+	sqliteResult, err := q.queries.SearchGlobalMediaText(ctx, sqliteArg0)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []db.SearchGlobalMediaTextRow
+		return zero, err
+	}
+	convertedResult, err := sqliteConvert[[]db.SearchGlobalMediaTextRow](sqliteResult)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []db.SearchGlobalMediaTextRow
+		return zero, err
+	}
+	return convertedResult, nil
+}
+
+func (q *sqliteQuerier) SearchGlobalMusic(ctx context.Context, arg db.SearchGlobalMusicParams) ([]db.SearchGlobalMusicRow, error) {
+	sqliteArg0, err := sqliteConvert[dbsqlite.SearchGlobalMusicParams](arg)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []db.SearchGlobalMusicRow
+		return zero, err
+	}
+	sqliteResult, err := q.queries.SearchGlobalMusic(ctx, sqliteArg0)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []db.SearchGlobalMusicRow
+		return zero, err
+	}
+	convertedResult, err := sqliteConvert[[]db.SearchGlobalMusicRow](sqliteResult)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []db.SearchGlobalMusicRow
+		return zero, err
+	}
+	return convertedResult, nil
+}
+
 func (q *sqliteQuerier) SearchGlobalPage(ctx context.Context, arg db.SearchGlobalPageParams) ([]db.SearchGlobalPageRow, error) {
 	sqliteArg0, err := sqliteConvert[dbsqlite.SearchGlobalPageParams](arg)
 	if err != nil {
@@ -12168,6 +12539,50 @@ func (q *sqliteQuerier) SearchGlobalPage(ctx context.Context, arg db.SearchGloba
 	if err != nil {
 		err = normalizeSQLiteQueryError(err)
 		var zero []db.SearchGlobalPageRow
+		return zero, err
+	}
+	return convertedResult, nil
+}
+
+func (q *sqliteQuerier) SearchGlobalPhotoVideos(ctx context.Context, arg db.SearchGlobalPhotoVideosParams) ([]db.SearchGlobalPhotoVideosRow, error) {
+	sqliteArg0, err := sqliteConvert[dbsqlite.SearchGlobalPhotoVideosParams](arg)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []db.SearchGlobalPhotoVideosRow
+		return zero, err
+	}
+	sqliteResult, err := q.queries.SearchGlobalPhotoVideos(ctx, sqliteArg0)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []db.SearchGlobalPhotoVideosRow
+		return zero, err
+	}
+	convertedResult, err := sqliteConvert[[]db.SearchGlobalPhotoVideosRow](sqliteResult)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []db.SearchGlobalPhotoVideosRow
+		return zero, err
+	}
+	return convertedResult, nil
+}
+
+func (q *sqliteQuerier) SearchGlobalVoices(ctx context.Context, arg db.SearchGlobalVoicesParams) ([]db.SearchGlobalVoicesRow, error) {
+	sqliteArg0, err := sqliteConvert[dbsqlite.SearchGlobalVoicesParams](arg)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []db.SearchGlobalVoicesRow
+		return zero, err
+	}
+	sqliteResult, err := q.queries.SearchGlobalVoices(ctx, sqliteArg0)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []db.SearchGlobalVoicesRow
+		return zero, err
+	}
+	convertedResult, err := sqliteConvert[[]db.SearchGlobalVoicesRow](sqliteResult)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []db.SearchGlobalVoicesRow
 		return zero, err
 	}
 	return convertedResult, nil
@@ -12306,18 +12721,69 @@ func (q *sqliteQuerier) SearchPublicChannels(ctx context.Context, arg db.SearchP
 }
 
 func (q *sqliteQuerier) SearchResultsCalendarCount(ctx context.Context, arg db.SearchResultsCalendarCountParams) (int64, error) {
-	var zero0 int64
-	return zero0, &QueryNotPortedError{Query: "SearchResultsCalendarCount"}
+	sqliteArg0, err := sqliteConvert[dbsqlite.SearchResultsCalendarCountParams](arg)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero int64
+		return zero, err
+	}
+	sqliteResult, err := q.queries.SearchResultsCalendarCount(ctx, sqliteArg0)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero int64
+		return zero, err
+	}
+	convertedResult, err := sqliteConvert[int64](sqliteResult)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero int64
+		return zero, err
+	}
+	return convertedResult, nil
 }
 
 func (q *sqliteQuerier) SearchResultsCalendarPage(ctx context.Context, arg db.SearchResultsCalendarPageParams) ([]db.Message, error) {
-	var zero0 []db.Message
-	return zero0, &QueryNotPortedError{Query: "SearchResultsCalendarPage"}
+	sqliteArg0, err := sqliteConvert[dbsqlite.SearchResultsCalendarPageParams](arg)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []db.Message
+		return zero, err
+	}
+	sqliteResult, err := q.queries.SearchResultsCalendarPage(ctx, sqliteArg0)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []db.Message
+		return zero, err
+	}
+	convertedResult, err := sqliteConvert[[]db.Message](sqliteResult)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []db.Message
+		return zero, err
+	}
+	return convertedResult, nil
 }
 
 func (q *sqliteQuerier) SearchResultsCalendarPeriods(ctx context.Context, arg db.SearchResultsCalendarPeriodsParams) ([]db.SearchResultsCalendarPeriodsRow, error) {
-	var zero0 []db.SearchResultsCalendarPeriodsRow
-	return zero0, &QueryNotPortedError{Query: "SearchResultsCalendarPeriods"}
+	sqliteArg0, err := sqliteConvert[dbsqlite.SearchResultsCalendarPeriodsParams](arg)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []db.SearchResultsCalendarPeriodsRow
+		return zero, err
+	}
+	sqliteResult, err := q.queries.SearchResultsCalendarPeriods(ctx, sqliteArg0)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []db.SearchResultsCalendarPeriodsRow
+		return zero, err
+	}
+	convertedResult, err := sqliteConvert[[]db.SearchResultsCalendarPeriodsRow](sqliteResult)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []db.SearchResultsCalendarPeriodsRow
+		return zero, err
+	}
+	return convertedResult, nil
 }
 
 func (q *sqliteQuerier) SecretChatByID(ctx context.Context, id int32) (db.SecretChat, error) {
@@ -12453,7 +12919,13 @@ func (q *sqliteQuerier) SetChannelAbout(ctx context.Context, arg db.SetChannelAb
 }
 
 func (q *sqliteQuerier) SetChannelAvailableReactions(ctx context.Context, arg db.SetChannelAvailableReactionsParams) error {
-	return &QueryNotPortedError{Query: "SetChannelAvailableReactions"}
+	sqliteArg0, err := sqliteConvert[dbsqlite.SetChannelAvailableReactionsParams](arg)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		return err
+	}
+	err = q.queries.SetChannelAvailableReactions(ctx, sqliteArg0)
+	return normalizeSQLiteQueryError(err)
 }
 
 func (q *sqliteQuerier) SetChannelCurrentPhoto(ctx context.Context, arg db.SetChannelCurrentPhotoParams) (db.Channel, error) {
@@ -12687,7 +13159,13 @@ func (q *sqliteQuerier) SetChatAbout(ctx context.Context, arg db.SetChatAboutPar
 }
 
 func (q *sqliteQuerier) SetChatAvailableReactions(ctx context.Context, arg db.SetChatAvailableReactionsParams) error {
-	return &QueryNotPortedError{Query: "SetChatAvailableReactions"}
+	sqliteArg0, err := sqliteConvert[dbsqlite.SetChatAvailableReactionsParams](arg)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		return err
+	}
+	err = q.queries.SetChatAvailableReactions(ctx, sqliteArg0)
+	return normalizeSQLiteQueryError(err)
 }
 
 func (q *sqliteQuerier) SetChatCurrentPhoto(ctx context.Context, arg db.SetChatCurrentPhotoParams) (db.Chat, error) {
@@ -12883,6 +13361,16 @@ func (q *sqliteQuerier) SetEditedTextWithEntities(ctx context.Context, arg db.Se
 		return err
 	}
 	err = q.queries.SetEditedTextWithEntities(ctx, sqliteArg0)
+	return normalizeSQLiteQueryError(err)
+}
+
+func (q *sqliteQuerier) SetFileContentSHA256(ctx context.Context, arg db.SetFileContentSHA256Params) error {
+	sqliteArg0, err := sqliteConvert[dbsqlite.SetFileContentSHA256Params](arg)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		return err
+	}
+	err = q.queries.SetFileContentSHA256(ctx, sqliteArg0)
 	return normalizeSQLiteQueryError(err)
 }
 
@@ -13874,6 +14362,28 @@ func (q *sqliteQuerier) UpdateAdminSessionActivity(ctx context.Context, arg db.U
 	return convertedResult, nil
 }
 
+func (q *sqliteQuerier) UpdateChannelMessageText(ctx context.Context, arg db.UpdateChannelMessageTextParams) (db.UpdateChannelMessageTextRow, error) {
+	sqliteArg0, err := sqliteConvert[dbsqlite.UpdateChannelMessageTextParams](arg)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero db.UpdateChannelMessageTextRow
+		return zero, err
+	}
+	sqliteResult, err := q.queries.UpdateChannelMessageText(ctx, sqliteArg0)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero db.UpdateChannelMessageTextRow
+		return zero, err
+	}
+	convertedResult, err := sqliteConvert[db.UpdateChannelMessageTextRow](sqliteResult)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero db.UpdateChannelMessageTextRow
+		return zero, err
+	}
+	return convertedResult, nil
+}
+
 func (q *sqliteQuerier) UpdateChannelParticipantBan(ctx context.Context, arg db.UpdateChannelParticipantBanParams) (int64, error) {
 	sqliteArg0, err := sqliteConvert[dbsqlite.UpdateChannelParticipantBanParams](arg)
 	if err != nil {
@@ -14398,6 +14908,28 @@ func (q *sqliteQuerier) UserByPhone(ctx context.Context, phone *string) (db.User
 	return convertedResult, nil
 }
 
+func (q *sqliteQuerier) UserCreatedLiveStickerSetCount(ctx context.Context, creatorID int64) (int64, error) {
+	sqliteArg0, err := sqliteConvert[int64](creatorID)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero int64
+		return zero, err
+	}
+	sqliteResult, err := q.queries.UserCreatedLiveStickerSetCount(ctx, sqliteArg0)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero int64
+		return zero, err
+	}
+	convertedResult, err := sqliteConvert[int64](sqliteResult)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero int64
+		return zero, err
+	}
+	return convertedResult, nil
+}
+
 func (q *sqliteQuerier) UserCreatedStickerSetArchivedItemsInPositionRange(ctx context.Context, arg db.UserCreatedStickerSetArchivedItemsInPositionRangeParams) ([]int64, error) {
 	sqliteArg0, err := sqliteConvert[dbsqlite.UserCreatedStickerSetArchivedItemsInPositionRangeParams](arg)
 	if err != nil {
@@ -14525,6 +15057,28 @@ func (q *sqliteQuerier) UserCreatedStickerSetCount(ctx context.Context, creatorI
 	if err != nil {
 		err = normalizeSQLiteQueryError(err)
 		var zero int64
+		return zero, err
+	}
+	return convertedResult, nil
+}
+
+func (q *sqliteQuerier) UserCreatedStickerSetCovers(ctx context.Context, dollar_1 []int64) ([]db.UserCreatedStickerSetCoversRow, error) {
+	sqliteArg0, err := sqliteConvert[[]int64](dollar_1)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []db.UserCreatedStickerSetCoversRow
+		return zero, err
+	}
+	sqliteResult, err := q.queries.UserCreatedStickerSetCovers(ctx, sqliteArg0)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []db.UserCreatedStickerSetCoversRow
+		return zero, err
+	}
+	convertedResult, err := sqliteConvert[[]db.UserCreatedStickerSetCoversRow](sqliteResult)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []db.UserCreatedStickerSetCoversRow
 		return zero, err
 	}
 	return convertedResult, nil
@@ -14745,6 +15299,28 @@ func (q *sqliteQuerier) UserCreatedStickerSetThumbnailForDownload(ctx context.Co
 	if err != nil {
 		err = normalizeSQLiteQueryError(err)
 		var zero db.File
+		return zero, err
+	}
+	return convertedResult, nil
+}
+
+func (q *sqliteQuerier) UserCreatedStickerSetsByCreator(ctx context.Context, arg db.UserCreatedStickerSetsByCreatorParams) ([]db.UserCreatedStickerSet, error) {
+	sqliteArg0, err := sqliteConvert[dbsqlite.UserCreatedStickerSetsByCreatorParams](arg)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []db.UserCreatedStickerSet
+		return zero, err
+	}
+	sqliteResult, err := q.queries.UserCreatedStickerSetsByCreator(ctx, sqliteArg0)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []db.UserCreatedStickerSet
+		return zero, err
+	}
+	convertedResult, err := sqliteConvert[[]db.UserCreatedStickerSet](sqliteResult)
+	if err != nil {
+		err = normalizeSQLiteQueryError(err)
+		var zero []db.UserCreatedStickerSet
 		return zero, err
 	}
 	return convertedResult, nil

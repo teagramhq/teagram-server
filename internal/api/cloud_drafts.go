@@ -167,9 +167,68 @@ func (h *handlers) handleSaveDraftAfterReplyOnConn(_ *mtproto.Conn, r *mtproto.R
 		}
 		ctx, cancel := senderNotifyContext(r.Ctx)
 		defer cancel()
-		if notifyErr := h.store.Notify(ctx, store.ChannelUpdates, store.CloudDraftNotificationPayload(r.UserID, peer)); notifyErr != nil {
-			h.log.Error("notify cloud draft", "user_id", r.UserID, "peer_type", peerType, "peer_id", peerID, "err", notifyErr)
-		}
+		h.notifyCloudDraft(ctx, r.UserID, peer)
 	}
 	return &tg.BoolTrue{}, nil, afterReply, nil
+}
+
+func (h *handlers) notifyCloudDraft(ctx context.Context, ownerID int64, peer store.PeerDialogKey) {
+	if err := h.store.Notify(ctx, store.ChannelUpdates, store.CloudDraftNotificationPayload(ownerID, peer)); err != nil {
+		h.log.Error("notify cloud draft", "user_id", ownerID, "peer_type", peer.PeerType, "peer_id", peer.PeerID, "err", err)
+	}
+}
+
+type sentDraftKey struct{}
+
+type sentDraft struct {
+	peer      store.PeerDialogKey
+	version   time.Time
+	committed bool
+}
+
+// rememberSentDraft records on the request which draft a send with clear_draft
+// was written from. Call it before the message is stored: a draft saved after
+// this point belongs to a later message and stays.
+func (h *handlers) rememberSentDraft(r *mtproto.Request, requested bool, peerType store.PeerType, peerID int64) {
+	if !requested {
+		return
+	}
+	peer := store.PeerDialogKey{PeerType: peerType, PeerID: peerID}
+	current, found, err := h.store.CloudDraftStateForPeer(r.Ctx, r.UserID, peer)
+	if err != nil {
+		h.log.Error("read sent cloud draft", "user_id", r.UserID, "peer_type", peerType, "peer_id", peerID, "err", err)
+		return
+	}
+	if found && current.HasDraft {
+		r.Ctx = context.WithValue(r.Ctx, sentDraftKey{}, &sentDraft{peer: peer, version: current.Draft.UpdatedAt})
+	}
+}
+
+// commitSentDraft marks the remembered draft for clearing. Pass stored false for
+// a replayed random_id, which must not clear anything.
+func commitSentDraft(r *mtproto.Request, stored bool) {
+	if draft, ok := r.Ctx.Value(sentDraftKey{}).(*sentDraft); ok && stored {
+		draft.committed = true
+	}
+}
+
+// clearSentDraft erases a committed draft. Each send method defers it, so it runs
+// after every query the reply needs: a slow delete can outlast the RPC deadline.
+// The message is already stored, so a failure here is logged and never fails the
+// send. It does not spend the draft-save budget.
+func (h *handlers) clearSentDraft(r *mtproto.Request) {
+	draft, ok := r.Ctx.Value(sentDraftKey{}).(*sentDraft)
+	if !ok || !draft.committed {
+		return
+	}
+	ctx, cancel := store.NotificationContext(r.Ctx)
+	defer cancel()
+	changed, err := h.store.ClearCloudDraftVersion(ctx, r.UserID, draft.peer.PeerType, draft.peer.PeerID, draft.version)
+	if err != nil {
+		h.log.Error("clear sent cloud draft", "user_id", r.UserID, "peer_type", draft.peer.PeerType, "peer_id", draft.peer.PeerID, "err", err)
+		return
+	}
+	if changed {
+		h.notifyCloudDraft(ctx, r.UserID, draft.peer)
+	}
 }

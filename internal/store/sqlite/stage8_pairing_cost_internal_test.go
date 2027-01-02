@@ -28,7 +28,7 @@ var (
 	stickerSetsBySearchCandidatesSQL string
 )
 
-var pairingArgPattern = regexp.MustCompile(`sqlc\.arg\(([a-z0-9_]+)\)`)
+var pairingArgPattern = regexp.MustCompile(`sqlc\.n?arg\(([a-z0-9_]+)\)`)
 
 // pairingSteps runs a query and returns the rows it returned or changed and its
 // VM steps. A write is rolled back.

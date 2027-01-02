@@ -1,0 +1,15 @@
+{
+  "layer": 234,
+  "client": "Telegram Desktop 7.4.6",
+  "source": "source-derived/updates_getDifference.1.txt",
+  "method": "updates.getDifference",
+  "request": {
+    "type": "updates.getDifference",
+    "flags": 0,
+    "fields": {
+      "pts": "<N>",
+      "date": "<N>",
+      "qts": "<N>"
+    }
+  }
+}

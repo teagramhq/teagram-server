@@ -68,6 +68,9 @@ type handlers struct {
 	// channelDifferenceAfterSnapshotHook pauses after the difference request's
 	// membership and event ceiling are read together.
 	channelDifferenceAfterSnapshotHook func()
+	// channelEditAfterCommitHook pauses a channel edit after it commits and
+	// before its reply is built.
+	channelEditAfterCommitHook func()
 	// publicChannelReadHook pauses a non-member's read after its access check
 	// and before the read's own snapshot.
 	publicChannelReadHook func()
@@ -670,6 +673,7 @@ func newWithPhotoThumbsAndDialogFilterSyncAndUploadPartTTLAndTurnstile(s *store.
 	register(d, tg.MessagesSearchStickersRequestTypeID, h.handleSearchStickers)
 	register(d, tg.MessagesSearchEmojiStickerSetsRequestTypeID, h.handleSearchEmojiStickerSets)
 	register(d, tg.MessagesGetAllStickersRequestTypeID, h.handleGetAllStickers)
+	register(d, tg.MessagesGetMyStickersRequestTypeID, h.handleGetMyStickers)
 	register(d, tg.MessagesGetRecentStickersRequestTypeID, h.handleGetRecentStickers)
 	register(d, tg.MessagesGetFavedStickersRequestTypeID, h.handleGetFavedStickers)
 	register(d, tg.MessagesGetFeaturedStickersRequestTypeID, h.handleGetFeaturedStickers)
@@ -740,6 +744,7 @@ func newWithPhotoThumbsAndDialogFilterSyncAndUploadPartTTLAndTurnstile(s *store.
 	register(d, tg.ChannelsGetChannelsRequestTypeID, h.handleGetChannels)
 	register(d, tg.ChannelsInviteToChannelRequestTypeID, h.handleInviteToChannel)
 	register(d, tg.ChannelsJoinChannelRequestTypeID, h.handleJoinChannel)
+	registerNamed(d, joinChannelLayer234TypeID, "channels.joinChannel", h.handleJoinChannel)
 	register(d, tg.ChannelsLeaveChannelRequestTypeID, h.handleLeaveChannel)
 	register(d, tg.ChannelsEditAdminRequestTypeID, h.handleEditAdmin)
 	register(d, tg.ChannelsEditBannedRequestTypeID, h.handleEditBanned)

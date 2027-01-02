@@ -13,6 +13,7 @@ import (
 
 	"github.com/gotd/td/tg"
 
+	"github.com/teagramhq/teagram-server/internal/store"
 	"github.com/teagramhq/teagram-server/test/perf/perfreport"
 )
 
@@ -200,6 +201,32 @@ func scenarios() []scenario {
 					return err
 				}
 			}),
+		},
+		{
+			name: "messages.sendMessage private clear draft", kind: perfreport.Write, samples: writeSamples,
+			setup: fixed(func(e *env) call {
+				peer := userPeer(e.f.Owner, e.f.Partner)
+				return func(ctx context.Context) error {
+					_, err := e.owner.api.MessagesSendMessage(ctx, &tg.MessagesSendMessageRequest{
+						Peer: peer, Message: "perf send", RandomID: randomIDs.Add(1), ClearDraft: true,
+					})
+					return err
+				}
+			}),
+			// Each sample clears a draft saved just before it, and the one before
+			// it must have done so, or the sample measured a plain send.
+			prepare: func(ctx context.Context, e *env) error {
+				key := store.PeerDialogKey{PeerType: store.PeerTypeUser, PeerID: e.f.Partner}
+				state, found, err := e.srv.store.CloudDraftStateForPeer(ctx, e.f.Owner, key)
+				if err != nil {
+					return err
+				}
+				if found && state.HasDraft {
+					return errors.New("the previous send left its draft")
+				}
+				_, _, err = e.srv.store.SaveCloudDraftUnmetered(ctx, e.f.Owner, key.PeerType, key.PeerID, "perf draft", false, 0)
+				return err
+			},
 		},
 		{
 			name: "messages.sendMessage channel", kind: perfreport.Write, samples: writeSamples,
