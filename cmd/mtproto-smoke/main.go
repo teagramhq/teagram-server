@@ -34,6 +34,7 @@ import (
 	"github.com/gotd/td/tgerr"
 	"github.com/gotd/td/transport"
 
+	"github.com/teagramhq/teagram-server/internal/clientrun"
 	"github.com/teagramhq/teagram-server/internal/discovery"
 )
 
@@ -324,7 +325,7 @@ func loadServerIdentity(ctx context.Context, discoveryURL, discoveryFile string,
 
 func readAppConfig(ctx context.Context, client *telegram.Client) (inviteAppConfig, error) {
 	var settings inviteAppConfig
-	if err := client.Run(ctx, func(ctx context.Context) error {
+	if err := clientrun.Run(ctx, client, func(ctx context.Context) error {
 		appConfig, err := client.API().HelpGetAppConfig(ctx, 0)
 		if err != nil {
 			return fmt.Errorf("help.getAppConfig: %w", err)
@@ -580,7 +581,7 @@ func signIn(ctx context.Context, endpoint string, identity serverIdentity, usern
 		Resolver:       dcs.Plain(dcs.PlainOptions{}),
 		SessionStorage: &session.StorageMemory{},
 	})
-	return client.Run(ctx, func(ctx context.Context) error {
+	return clientrun.Run(ctx, client, func(ctx context.Context) error {
 		api := client.API()
 		sent, err := api.AuthSendCode(ctx, &tg.AuthSendCodeRequest{
 			PhoneNumber: username,

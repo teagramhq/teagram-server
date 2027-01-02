@@ -11,12 +11,16 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/gotd/td/crypto"
 	"github.com/gotd/td/exchange"
+	"github.com/gotd/td/session"
+	"github.com/gotd/td/telegram"
+	"github.com/gotd/td/telegram/dcs"
 	"github.com/gotd/td/tg"
 	"github.com/gotd/td/tgerr"
 
@@ -327,6 +331,77 @@ func TestProbeRejectsTCPListenerThatStallsBeforeAuthKeyExchange(t *testing.T) {
 	}
 	if elapsed := time.Since(started); elapsed > handshakeTimeout+250*time.Millisecond {
 		t.Fatalf("probe returned after %s, past its deadline", elapsed)
+	}
+}
+
+// A canceled caller stops the client before it is ready, and gotd reports that
+// stop as success without ever calling the callback.
+func TestSmokeClientRunsFailWhenCallbackDidNotRun(t *testing.T) {
+	t.Parallel()
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatalf("generate key: %v", err)
+	}
+	runs := map[string]func(context.Context, string, int) error{
+		"app config": func(ctx context.Context, host string, port int) error {
+			_, err := readAppConfig(ctx, telegram.NewClient(1, "hash", telegram.Options{
+				DC:             2,
+				DCList:         dcs.List{Options: []tg.DCOption{{ID: 2, IPAddress: host, Port: port}}},
+				PublicKeys:     []telegram.PublicKey{{RSA: &key.PublicKey}},
+				Resolver:       dcs.Plain(dcs.PlainOptions{}),
+				SessionStorage: &session.StorageMemory{},
+			}))
+			return err
+		},
+		"sign-in": func(ctx context.Context, host string, port int) error {
+			return signIn(ctx, net.JoinHostPort(host, strconv.Itoa(port)),
+				serverIdentity{dcID: 2, port: port, publicKey: &key.PublicKey},
+				"scratch_user", []byte("synthetic"), nil)
+		},
+	}
+	for name, run := range runs {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			listener, err := (&net.ListenConfig{}).Listen(ctx, "tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatalf("listen: %v", err)
+			}
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				conn, err := listener.Accept()
+				if err != nil {
+					return
+				}
+				defer func() {
+					if err := conn.Close(); err != nil {
+						t.Errorf("close connection: %v", err)
+					}
+				}()
+				// Cancel once the client is mid-handshake, then hang up: a
+				// cancel alone does not unblock its TCP read.
+				if _, err := conn.Read(make([]byte, 1)); err != nil {
+					t.Errorf("read client handshake: %v", err)
+				}
+				cancel()
+			}()
+			defer func() {
+				if err := listener.Close(); err != nil {
+					t.Errorf("close listener: %v", err)
+				}
+				<-done
+			}()
+
+			address, ok := listener.Addr().(*net.TCPAddr)
+			if !ok {
+				t.Fatalf("listener address is %T", listener.Addr())
+			}
+			if err := run(ctx, address.IP.String(), address.Port); !errors.Is(err, context.Canceled) {
+				t.Fatalf("error = %v, want context canceled", err)
+			}
+		})
 	}
 }
 

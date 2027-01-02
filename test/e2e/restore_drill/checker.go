@@ -31,6 +31,7 @@ import (
 	"github.com/gotd/td/tgerr"
 	"golang.org/x/sys/unix"
 
+	"github.com/teagramhq/teagram-server/internal/clientrun"
 	"github.com/teagramhq/teagram-server/internal/rsakey"
 )
 
@@ -42,6 +43,10 @@ const (
 	maxPasswordBytes   = 1024
 	maxUsernameBytes   = 32
 )
+
+// dialTimeout bounds one connection attempt. Zero keeps gotd's default, which
+// is shorter than checkTimeout.
+var dialTimeout time.Duration
 
 type Phase string
 
@@ -139,6 +144,29 @@ func (capture *connectionErrorCapture) record(err error) {
 	}
 }
 
+// recordUntilDeadline ignores a connection that the expired deadline closed, and
+// an attempt that gotd stopped waiting for.
+func (capture *connectionErrorCapture) recordUntilDeadline(ctx context.Context) func(error) {
+	return func(err error) {
+		if !deadlineExpired(ctx) && !attemptAbandoned(err) {
+			capture.record(err)
+		}
+	}
+}
+
+// attemptAbandoned reports an error that only says the wait ended. gotd's dial
+// timeout surfaces as a timeout, or as a cancellation once the WebSocket is up.
+func attemptAbandoned(err error) bool {
+	if errors.Is(err, exchange.ErrKeyFingerprintNotFound) {
+		return false
+	}
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+		return true
+	}
+	network, ok := errors.AsType[net.Error](err)
+	return ok && network.Timeout()
+}
+
 func (capture *connectionErrorCapture) get() error {
 	capture.mu.Lock()
 	defer capture.mu.Unlock()
@@ -208,11 +236,13 @@ func CheckConfig(parent context.Context, endpoint string, publicKeyPEM []byte) R
 	defer cancel()
 	if ctx.Err() != nil {
 		result.Category = CategoryTimeout
+		result.HelpGetConfig = AssertionFail
 		return result
 	}
 	if err := probeLoopback(ctx, endpoint); err != nil {
-		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		if deadlineExpired(ctx) {
 			result.Category = CategoryTimeout
+			result.HelpGetConfig = AssertionFail
 		} else {
 			result.Category = CategoryConnectionFailure
 		}
@@ -220,14 +250,14 @@ func CheckConfig(parent context.Context, endpoint string, publicKeyPEM []byte) R
 	}
 
 	connectionError := &connectionErrorCapture{}
-	client, sessionStore, err := newPinnedClient(endpoint, key, connectionError.record)
+	client, sessionStore, err := newPinnedClient(endpoint, key, connectionError.recordUntilDeadline(ctx))
 	if err != nil {
 		result.Category = CategoryConnectionFailure
 		return result
 	}
 	defer sessionStore.clear()
 	entered := false
-	err = client.Run(ctx, func(ctx context.Context) error {
+	err = clientrun.Run(ctx, client, func(ctx context.Context) error {
 		entered = true
 		config, err := client.API().HelpGetConfig(ctx)
 		if err != nil || !ValidConfig(config) {
@@ -236,8 +266,9 @@ func CheckConfig(parent context.Context, endpoint string, publicKeyPEM []byte) R
 		return nil
 	})
 	if err != nil {
-		if errors.Is(ctx.Err(), context.DeadlineExceeded) && (entered || connectionError.get() == nil) {
+		if deadlineExpired(ctx) && (entered || connectionError.get() == nil) {
 			result.Category = CategoryTimeout
+			result.HelpGetConfig = AssertionFail
 			return result
 		}
 		if failure, ok := errors.AsType[*stageFailureError](err); ok {
@@ -275,11 +306,13 @@ func CheckSignIn(parent context.Context, endpoint string, publicKeyPEM []byte, u
 	defer cancel()
 	if ctx.Err() != nil {
 		result.Category = CategoryTimeout
+		result.SyntheticSignin = AssertionFail
 		return result
 	}
 	if err := probeLoopback(ctx, endpoint); err != nil {
-		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		if deadlineExpired(ctx) {
 			result.Category = CategoryTimeout
+			result.SyntheticSignin = AssertionFail
 		} else {
 			result.Category = CategoryConnectionFailure
 		}
@@ -289,19 +322,19 @@ func CheckSignIn(parent context.Context, endpoint string, publicKeyPEM []byte, u
 	secret := append([]byte(nil), password...)
 	defer clear(secret)
 	connectionError := &connectionErrorCapture{}
-	client, sessionStore, err := newPinnedClient(endpoint, key, connectionError.record)
+	client, sessionStore, err := newPinnedClient(endpoint, key, connectionError.recordUntilDeadline(ctx))
 	if err != nil {
 		result.Category = CategoryConnectionFailure
 		return result
 	}
 	defer sessionStore.clear()
 	entered := false
-	err = client.Run(ctx, func(ctx context.Context) error {
+	err = clientrun.Run(ctx, client, func(ctx context.Context) error {
 		entered = true
 		return signIn(ctx, client, username, secret, expected)
 	})
 	if err != nil {
-		if errors.Is(ctx.Err(), context.DeadlineExceeded) && (entered || connectionError.get() == nil) {
+		if deadlineExpired(ctx) && (entered || connectionError.get() == nil) {
 			result.Category = CategoryTimeout
 			result.SyntheticSignin = AssertionFail
 			return result
@@ -410,6 +443,16 @@ func boundedContext(parent context.Context) (context.Context, context.CancelFunc
 	return context.WithTimeout(parent, checkTimeout)
 }
 
+// deadlineExpired also asks the clock: sockets take their deadline from ctx, so
+// they can fail before the timer that sets ctx.Err has fired.
+func deadlineExpired(ctx context.Context) bool {
+	if err := ctx.Err(); err != nil {
+		return errors.Is(err, context.DeadlineExceeded)
+	}
+	deadline, ok := ctx.Deadline()
+	return ok && !time.Now().Before(deadline)
+}
+
 func validLoopbackEndpoint(endpoint string) bool {
 	parsed, err := url.Parse(endpoint)
 	if err != nil || parsed.Scheme != "ws" || parsed.User != nil || parsed.Opaque != "" ||
@@ -490,8 +533,9 @@ func newPinnedClient(endpoint string, key *rsa.PublicKey, onDead func(error)) (*
 			Options: []tg.DCOption{{ID: 2, IPAddress: parsed.Hostname(), Port: port}},
 			Domains: map[int]string{2: endpoint},
 		},
-		PublicKeys: []telegram.PublicKey{{RSA: key}},
-		OnDead:     onDead,
+		PublicKeys:  []telegram.PublicKey{{RSA: key}},
+		OnDead:      onDead,
+		DialTimeout: dialTimeout,
 		Resolver: dcs.Websocket(dcs.WebsocketOptions{
 			DialOptions: &websocket.DialOptions{
 				HTTPClient: &http.Client{
