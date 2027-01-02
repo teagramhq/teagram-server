@@ -483,16 +483,17 @@ func TestRestoreDrillCheckFailedCallbackAfterContextEndedNeverPasses(t *testing.
 			canceled:  restoredrill.CategoryAuthFailure,
 		},
 	}
-	// No time limit may cover the handshake, which a busy host can stretch
+	// No limit of its own may cover the handshake, which a busy host can stretch
 	// without bound: not gotd's limit on a connection attempt, set here, nor
-	// the checker's own, removed by unbounded. Only endAfterWatchdog does.
+	// the checker's, removed by unbounded. Only the -timeout of go test does,
+	// through endBeforeTestTimeout.
 	restoredrill.SetDialTimeout(t, time.Hour)
 	for _, check := range checks {
 		t.Run(check.name+" canceled", func(t *testing.T) {
 			t.Parallel()
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
-			endAfterWatchdog(t, cancel)
+			endBeforeTestTimeout(t, cancel)
 			endpoint, publicKeyPEM, stalled := stallingDaemon(t, check.stalledID, func(*mtproto.Conn, *mtproto.Request) error {
 				cancel()
 				return nil
@@ -511,7 +512,7 @@ func TestRestoreDrillCheckFailedCallbackAfterContextEndedNeverPasses(t *testing.
 			// Expires once the request is in, so the deadline hits inside the
 			// callback.
 			ctx := newCuedContext()
-			endAfterWatchdog(t, ctx.expire)
+			endBeforeTestTimeout(t, ctx.expire)
 			endpoint, publicKeyPEM, stalled := stallingDaemon(t, check.stalledID,
 				func(*mtproto.Conn, *mtproto.Request) error {
 					ctx.expire()
@@ -551,7 +552,7 @@ func TestRestoreDrillCheckFailedCallbackAfterContextEndedNeverPasses(t *testing.
 				t.Parallel()
 				// Nothing moves the deadline before the request arrives.
 				cued := newCuedContext()
-				endAfterWatchdog(t, cued.expire)
+				endBeforeTestTimeout(t, cued.expire)
 				ctx := &lateTimerContext{Context: cued}
 				endpoint, publicKeyPEM, stalled := stallingDaemon(t, check.stalledID,
 					func(c *mtproto.Conn, req *mtproto.Request) error {
@@ -578,11 +579,19 @@ func TestRestoreDrillCheckFailedCallbackAfterContextEndedNeverPasses(t *testing.
 	}
 }
 
-// endAfterWatchdog calls end long after any handshake should be over, so that a
-// request which never arrives fails its case instead of hanging the package.
-func endAfterWatchdog(t *testing.T, end func()) {
+// endBeforeTestTimeout calls end shortly before go test gives up, so that a
+// request which never arrives fails its case with a reason. It does nothing
+// without that much time left.
+func endBeforeTestTimeout(t *testing.T, end func()) {
 	t.Helper()
-	watchdog := time.AfterFunc(5*time.Minute, end)
+	// A canceled handshake still runs until gotd's one minute limit on a key
+	// exchange step.
+	const margin = 2 * time.Minute
+	deadline, ok := t.Deadline()
+	if !ok || time.Until(deadline) <= margin {
+		return
+	}
+	watchdog := time.AfterFunc(time.Until(deadline)-margin, end)
 	t.Cleanup(func() { watchdog.Stop() })
 }
 
@@ -595,7 +604,8 @@ type unboundedContext struct {
 }
 
 // unbounded fails the test if the checker's limit was not the first to read the
-// deadline, because the limit then stays.
+// deadline, because the limit then stays. The coupling to the name
+// boundedContext and to that order is intended.
 func unbounded(t *testing.T, parent context.Context) context.Context {
 	t.Helper()
 	ctx := &unboundedContext{Context: parent}
