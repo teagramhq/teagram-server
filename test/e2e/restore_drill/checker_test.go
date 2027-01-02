@@ -485,13 +485,14 @@ func TestRestoreDrillCheckFailedCallbackAfterContextEndedNeverPasses(t *testing.
 	}
 	// No time limit may cover the handshake, which a busy host can stretch
 	// without bound: not gotd's limit on a connection attempt, set here, nor
-	// the checker's own, removed by unbounded.
+	// the checker's own, removed by unbounded. Only endAfterWatchdog does.
 	restoredrill.SetDialTimeout(t, time.Hour)
 	for _, check := range checks {
 		t.Run(check.name+" canceled", func(t *testing.T) {
 			t.Parallel()
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
+			endAfterWatchdog(t, cancel)
 			endpoint, publicKeyPEM, stalled := stallingDaemon(t, check.stalledID, func(*mtproto.Conn, *mtproto.Request) error {
 				cancel()
 				return nil
@@ -510,6 +511,7 @@ func TestRestoreDrillCheckFailedCallbackAfterContextEndedNeverPasses(t *testing.
 			// Expires once the request is in, so the deadline hits inside the
 			// callback.
 			ctx := newCuedContext()
+			endAfterWatchdog(t, ctx.expire)
 			endpoint, publicKeyPEM, stalled := stallingDaemon(t, check.stalledID,
 				func(*mtproto.Conn, *mtproto.Request) error {
 					ctx.expire()
@@ -527,8 +529,9 @@ func TestRestoreDrillCheckFailedCallbackAfterContextEndedNeverPasses(t *testing.
 		// The connection takes its socket deadline from the context, so the
 		// callback can fail before the context's own timer has fired.
 		for _, late := range []struct {
-			name   string
-			answer mtproto.HandlerFunc
+			name      string
+			answer    mtproto.HandlerFunc
+			replyLost bool
 		}{
 			{
 				name: " deadline before timer",
@@ -536,17 +539,19 @@ func TestRestoreDrillCheckFailedCallbackAfterContextEndedNeverPasses(t *testing.
 					return c.SendErr(req, tgerr.New(500, "INTERNAL"))
 				},
 			},
-			// A dropped connection loses the reply for certain. A request left
-			// unanswered would instead end at gotd's retry limit.
+			// The connection drops before the request is acknowledged, so the
+			// client retries it until the context ends: only the backstop does.
 			{
-				name:   " deadline before timer, reply lost",
-				answer: func(c *mtproto.Conn, _ *mtproto.Request) error { return c.Close() },
+				name:      " deadline before timer, reply lost",
+				answer:    func(c *mtproto.Conn, _ *mtproto.Request) error { return c.Close() },
+				replyLost: true,
 			},
 		} {
 			t.Run(check.name+late.name, func(t *testing.T) {
 				t.Parallel()
 				// Nothing moves the deadline before the request arrives.
 				cued := newCuedContext()
+				endAfterWatchdog(t, cued.expire)
 				ctx := &lateTimerContext{Context: cued}
 				endpoint, publicKeyPEM, stalled := stallingDaemon(t, check.stalledID,
 					func(c *mtproto.Conn, req *mtproto.Request) error {
@@ -565,9 +570,20 @@ func TestRestoreDrillCheckFailedCallbackAfterContextEndedNeverPasses(t *testing.
 				if result.Category != restoredrill.CategoryTimeout || check.assertion(result) != restoredrill.AssertionFail {
 					t.Fatalf("result = %q/%q, want timeout/fail", result.Category, check.assertion(result))
 				}
+				if late.replyLost && cued.Err() == nil {
+					t.Fatal("the call ended before the backstop expired the context")
+				}
 			})
 		}
 	}
+}
+
+// endAfterWatchdog calls end long after any handshake should be over, so that a
+// request which never arrives fails its case instead of hanging the package.
+func endAfterWatchdog(t *testing.T, end func()) {
+	t.Helper()
+	watchdog := time.AfterFunc(5*time.Minute, end)
+	t.Cleanup(func() { watchdog.Stop() })
 }
 
 // unboundedContext keeps the checker from putting its time limit on a context.

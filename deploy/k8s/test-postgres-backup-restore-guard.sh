@@ -63,8 +63,10 @@ fi
 # The fake stops the script at the first command after the pod name is read.
 GITHUB_ACTIONS=true KUBECTL_GUARD_TEST_LATE_POD="$tmp_dir/seed-pod-created" \
   bash "$restore_test" >"$tmp_dir/late-pod.out" 2>&1 || true
-grep --quiet '^wait .* pod/seed-pod ' "$KUBECTL_GUARD_TEST_LOG" || {
-  printf 'backup restore test did not wait for the seed pod to be created\n' >&2
+create_wait="$(awk '/^wait --for=create pod /{print NR; exit}' "$KUBECTL_GUARD_TEST_LOG")"
+pod_read="$(awk '/^get pods /{print NR; exit}' "$KUBECTL_GUARD_TEST_LOG")"
+[[ -n "$create_wait" && -n "$pod_read" && "$create_wait" -lt "$pod_read" ]] || {
+  printf 'backup restore test did not wait for the seed pod to be created before reading its name\n' >&2
   cat "$tmp_dir/late-pod.out" >&2
   exit 1
 }
