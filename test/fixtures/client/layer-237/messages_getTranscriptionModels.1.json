@@ -1,0 +1,12 @@
+{
+  "layer": 237,
+  "client": "Telegram Desktop 7.5.3",
+  "source": "source-derived/messages_getTranscriptionModels.1.txt",
+  "method": "messages.getTranscriptionModels",
+  "request": {
+    "type": "messages.getTranscriptionModels",
+    "fields": {
+      "version": "<N>"
+    }
+  }
+}

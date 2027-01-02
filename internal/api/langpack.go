@@ -22,9 +22,10 @@ type langpackService struct {
 }
 
 type preparedLangPack struct {
-	pack  catalog.Pack
-	full  *cachedTL
-	byKey map[string]catalog.Entry
+	pack     catalog.Pack
+	language *cachedTL
+	full     *cachedTL
+	byKey    map[string]catalog.Entry
 }
 
 type cachedTL struct {
@@ -78,12 +79,7 @@ func newLangpackService(snapshot *catalog.Snapshot, dcID int) *langpackService {
 			service.prepareErr = err
 			return service
 		}
-		service.packs[pack.LanguageCode] = preparedLangPack{
-			pack:  pack,
-			full:  full,
-			byKey: byKey,
-		}
-		languages = append(languages, tg.LangPackLanguage{
+		language := tg.LangPackLanguage{
 			Official:        true,
 			Name:            pack.Name,
 			NativeName:      pack.NativeName,
@@ -91,7 +87,19 @@ func newLangpackService(snapshot *catalog.Snapshot, dcID int) *langpackService {
 			PluralCode:      pack.PluralCode,
 			StringsCount:    len(pack.Entries),
 			TranslatedCount: len(pack.Entries),
-		})
+		}
+		cachedLanguage, err := cacheTL(&language)
+		if err != nil {
+			service.prepareErr = err
+			return service
+		}
+		service.packs[pack.LanguageCode] = preparedLangPack{
+			pack:     pack,
+			language: cachedLanguage,
+			full:     full,
+			byKey:    byKey,
+		}
+		languages = append(languages, language)
 	}
 	service.languages, service.prepareErr = cacheTL(&tg.LangPackLanguageVector{Elems: languages})
 	return service
@@ -113,6 +121,14 @@ func (s *langpackService) getLanguages(langPack string) (bin.Encoder, error) {
 		return nil, errLangPackInvalid
 	}
 	return s.languages, nil
+}
+
+func (s *langpackService) getLanguage(langPack, langCode string) (bin.Encoder, error) {
+	pack, err := s.resolve(langPack, langCode)
+	if err != nil {
+		return nil, err
+	}
+	return pack.language, nil
 }
 
 func (s *langpackService) getLangPack(langPack, langCode string) (bin.Encoder, error) {
@@ -227,6 +243,14 @@ func (h *handlers) handleLangpackGetLanguages(r *mtproto.Request) (bin.Encoder, 
 		return nil, errInputRequestInvalid
 	}
 	return h.langpack.getLanguages(req.LangPack)
+}
+
+func (h *handlers) handleLangpackGetLanguage(r *mtproto.Request) (bin.Encoder, error) {
+	var req tg.LangpackGetLanguageRequest
+	if err := req.Decode(r.BodyBuffer()); err != nil || r.BodyBuffer().Len() != 0 {
+		return nil, errInputRequestInvalid
+	}
+	return h.langpack.getLanguage(req.LangPack, req.LangCode)
 }
 
 func (h *handlers) handleLangpackGetLangPack(r *mtproto.Request) (bin.Encoder, error) {

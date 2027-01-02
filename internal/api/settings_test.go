@@ -48,8 +48,11 @@ func assertAppConfig(t *testing.T, got *tg.HelpAppConfig, mode config.Registrati
 		}
 		values[value.Key] = value.Value
 	}
-	if len(values) != 32 {
-		t.Fatalf("app config has %d keys, want 32", len(values))
+	if len(values) != 33 {
+		t.Fatalf("app config has %d keys, want 33", len(values))
+	}
+	if value, ok := values["news_feed"].(*tg.JSONString); !ok || value.Value != "disabled" {
+		t.Fatalf("news_feed = %v, want disabled", values["news_feed"])
 	}
 	if value, ok := values["upload_max_file_bytes"].(*tg.JSONNumber); !ok || value.Value != float64(api.TestMaxFileBytes) {
 		t.Fatalf("upload_max_file_bytes = %v, want %d", values["upload_max_file_bytes"], api.TestMaxFileBytes)

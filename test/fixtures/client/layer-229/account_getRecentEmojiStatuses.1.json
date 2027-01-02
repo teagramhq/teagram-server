@@ -1,0 +1,12 @@
+{
+  "layer": 229,
+  "client": "Teagram Web d5bb42b8",
+  "source": "source-derived/account_getRecentEmojiStatuses.1.txt",
+  "method": "account.getRecentEmojiStatuses",
+  "request": {
+    "type": "account.getRecentEmojiStatuses",
+    "fields": {
+      "hash": 0
+    }
+  }
+}

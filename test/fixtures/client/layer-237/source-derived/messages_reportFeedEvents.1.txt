@@ -1,0 +1,16 @@
+# source: github.com/telegramdesktop/tdesktop v7.5.3 (2ace1e894515be4cf8c9e9c69347346404effe42), layer 237
+# Telegram/SourceFiles/api/api_feed_events.cpp:63-105,354-356
+# Telegram/SourceFiles/dialogs/dialogs_inner_widget.cpp:327-333
+# (a channel's last post seen in the chat list, sent with News off too)
+body: { messages.reportFeedEvents
+  events: [ { inputFeedEvent
+    peer: { inputPeerChannel channel_id: <N>, access_hash: <N> },
+    msg_id: <N>,
+    action: "list_view",
+    surface: "chat_list",
+    flags: 112,
+    duration_ms: <N>,
+    event_time: <N>,
+    random_id: <N>,
+  } ],
+}

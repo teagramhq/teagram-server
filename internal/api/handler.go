@@ -538,6 +538,7 @@ func newWithPhotoThumbsAndDialogFilterSyncAndUploadPartTTLAndTurnstile(s *store.
 	register(d, tg.AccountGetNotifyExceptionsRequestTypeID, h.handleGetNotifyExceptions)
 	register(d, tg.AccountGetDefaultEmojiStatusesRequestTypeID, h.handleGetDefaultEmojiStatuses)
 	register(d, tg.AccountGetCollectibleEmojiStatusesRequestTypeID, h.handleGetCollectibleEmojiStatuses)
+	register(d, tg.AccountGetRecentEmojiStatusesRequestTypeID, h.handleGetRecentEmojiStatuses)
 	register(d, tg.AccountGetConnectedBotsRequestTypeID, h.handleGetConnectedBots)
 	register(d, tg.AccountGetPasskeysRequestTypeID, h.handleGetPasskeys)
 	register(d, tg.AccountGetWebAuthorizationsRequestTypeID, h.handleGetWebAuthorizations)
@@ -779,6 +780,9 @@ func newWithPhotoThumbsAndDialogFilterSyncAndUploadPartTTLAndTurnstile(s *store.
 	register(d, tg.PaymentsGetSavedStarGiftsRequestTypeID, h.handleGetSavedStarGifts)
 	register(d, tg.PaymentsGetPremiumGiftCodeOptionsRequestTypeID, h.handleGetPremiumGiftCodeOptions)
 	register(d, tg.CommunitiesGetJoinedCommunitiesRequestTypeID, h.handleGetJoinedCommunities)
+	register(d, tg.MessagesReportFeedEventsRequestTypeID, h.handleReportFeedEvents)
+	register(d, tg.MessagesGetTranscriptionModelsRequestTypeID, h.handleGetTranscriptionModels)
+	register(d, tg.MessagesGetVoipModelsRequestTypeID, h.handleGetVoipModels)
 	d.Fallback(mtproto.HandlerFunc(h.handleUnknownGated))
 	var handler mtproto.Handler
 	dispatcher := temporaryAuthKeyGate(d)
@@ -804,6 +808,7 @@ func registerLangpackMethods(d *mtproto.Dispatcher, h *handlers) {
 	registerLangpack(d, tg.HelpGetNearestDCRequestTypeID, "help.getNearestDc", h.handleHelpGetNearestDC)
 	registerLangpack(d, tg.LangpackGetLanguagesRequestTypeID, "langpack.getLanguages", h.handleLangpackGetLanguages)
 	registerLangpack(d, tg.LangpackGetLangPackRequestTypeID, "langpack.getLangPack", h.handleLangpackGetLangPack)
+	registerLangpack(d, tg.LangpackGetLanguageRequestTypeID, "langpack.getLanguage", h.handleLangpackGetLanguage)
 	registerLangpack(d, tg.LangpackGetStringsRequestTypeID, "langpack.getStrings", h.handleLangpackGetStrings)
 	registerLangpack(d, tg.LangpackGetDifferenceRequestTypeID, "langpack.getDifference", h.handleLangpackGetDifference)
 }
@@ -989,6 +994,7 @@ var provisionalAllowList = map[uint32]bool{
 	tg.HelpGetNearestDCRequestTypeID:              true,
 	tg.LangpackGetLanguagesRequestTypeID:          true,
 	tg.LangpackGetLangPackRequestTypeID:           true,
+	tg.LangpackGetLanguageRequestTypeID:           true,
 	tg.LangpackGetStringsRequestTypeID:            true,
 	tg.LangpackGetDifferenceRequestTypeID:         true,
 	tg.AccountGetPasswordRequestTypeID:            true,

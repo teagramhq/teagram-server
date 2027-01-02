@@ -1150,6 +1150,14 @@ func assertLangpackSmokeCalls(t *testing.T, ctx context.Context, raw *tg.Client,
 		t.Fatalf("langpack.getLanguages English metadata = %+v", language)
 	}
 
+	one, err := raw.LangpackGetLanguage(ctx, &tg.LangpackGetLanguageRequest{LangPack: langPack, LangCode: langCode})
+	if err != nil {
+		t.Fatalf("langpack.getLanguage: %v", err)
+	}
+	if !reflect.DeepEqual(*one, language) {
+		t.Fatalf("langpack.getLanguage = %+v, want the listed entry %+v", one, language)
+	}
+
 	full, err := raw.LangpackGetLangPack(ctx, &tg.LangpackGetLangPackRequest{LangPack: langPack, LangCode: langCode})
 	if err != nil {
 		t.Fatalf("langpack.getLangPack: %v", err)

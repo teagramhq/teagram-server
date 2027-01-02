@@ -23,6 +23,7 @@ var temporaryPreAuthAllowList = map[uint32]bool{
 	tg.HelpGetNearestDCRequestTypeID:         true,
 	tg.LangpackGetLanguagesRequestTypeID:     true,
 	tg.LangpackGetLangPackRequestTypeID:      true,
+	tg.LangpackGetLanguageRequestTypeID:      true,
 	tg.LangpackGetStringsRequestTypeID:       true,
 	tg.LangpackGetDifferenceRequestTypeID:    true,
 	tg.AuthSendCodeRequestTypeID:             true,

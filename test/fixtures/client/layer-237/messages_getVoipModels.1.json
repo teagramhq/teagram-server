@@ -1,0 +1,12 @@
+{
+  "layer": 237,
+  "client": "Telegram Desktop 7.5.3",
+  "source": "source-derived/messages_getVoipModels.1.txt",
+  "method": "messages.getVoipModels",
+  "request": {
+    "type": "messages.getVoipModels",
+    "fields": {
+      "version": 1
+    }
+  }
+}

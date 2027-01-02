@@ -1,0 +1,5 @@
+# source: github.com/telegramdesktop/tdesktop v7.5.3 (2ace1e894515be4cf8c9e9c69347346404effe42), layer 237
+# Telegram/SourceFiles/speech/speech_catalog.cpp:494-505
+body: { messages.getTranscriptionModels
+  version: <N>,
+}

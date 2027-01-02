@@ -36,7 +36,7 @@ func validClientFixtureMetadata(fixture clientRequestFixture) bool {
 	case 228:
 		return fixture.Client == "Teagram Desktop 7.0.9" || fixture.Client == "Teagram Desktop dev b70b98b" || fixture.Client == "gotd v0.162.0" || fixture.Client == "gotd/td v0.162.0"
 	case 229:
-		return fixture.Client == "gotd/td v0.162.0" || fixture.Client == "Teagram Web 1c6fcb83" || fixture.Client == "Teagram Desktop 7.2.9"
+		return fixture.Client == "gotd/td v0.162.0" || fixture.Client == "Teagram Web 1c6fcb83" || fixture.Client == "Teagram Web d5bb42b8" || fixture.Client == "Teagram Desktop 7.2.9"
 	case 233:
 		return fixture.Client == "gotd v0.166.1"
 	case 234:
@@ -595,6 +595,8 @@ func TestSmokeClientRequestFixturesHaveRecordedShapes(t *testing.T) {
 		"upload_saveFilePart.1",
 		"upload_saveFilePart.8",
 		"layer-229/ephemeral_getWelcomeMessages.1",
+		"layer-229/langpack_getLanguage.1",
+		"layer-229/account_getRecentEmojiStatuses.1",
 		"layer-229/messages_searchGlobal.1",
 		"layer-229/updates_getChannelDifference.1",
 	} {
@@ -817,6 +819,49 @@ func replayLayer237JoinAndReadMetrics(t *testing.T, f *smokeFixture, creator, re
 	}
 }
 
+func replayMAIN5344Fixtures(t *testing.T, client *smokeClient) {
+	t.Helper()
+	for _, replay := range []struct {
+		fixture string
+		call    func(context.Context, *tg.Client) error
+	}{
+		{fixture: "layer-237/messages_reportFeedEvents.1", call: func(ctx context.Context, api *tg.Client) error {
+			event := tg.InputFeedEvent{
+				Peer:  &tg.InputPeerChannel{ChannelID: 1, AccessHash: 2},
+				MsgID: 3, Action: "list_view", Surface: "chat_list",
+			}
+			event.SetDurationMs(1500)
+			event.SetEventTime(1_800_000_000)
+			event.SetRandomID(4)
+			ok, err := api.MessagesReportFeedEvents(ctx, []tg.InputFeedEvent{event})
+			if err == nil && !ok {
+				return errors.New("messages.reportFeedEvents = false, want true")
+			}
+			return err
+		}},
+		{fixture: "layer-237/messages_getTranscriptionModels.1", call: func(ctx context.Context, api *tg.Client) error {
+			_, err := api.MessagesGetTranscriptionModels(ctx, 1)
+			return err
+		}},
+		{fixture: "layer-237/messages_getVoipModels.1", call: func(ctx context.Context, api *tg.Client) error {
+			_, err := api.MessagesGetVoipModels(ctx, 1)
+			return err
+		}},
+		{fixture: "layer-229/langpack_getLanguage.1", call: func(ctx context.Context, api *tg.Client) error {
+			_, err := api.LangpackGetLanguage(ctx, &tg.LangpackGetLanguageRequest{LangPack: "web", LangCode: "en"})
+			if !tgerr.Is(err, "LANG_PACK_INVALID") {
+				return fmt.Errorf("langpack.getLanguage web error: %w, want LANG_PACK_INVALID", err)
+			}
+			return nil
+		}},
+		{fixture: "layer-229/account_getRecentEmojiStatuses.1", call: checkRecentEmojiStatuses},
+	} {
+		if err := fixtureClientCall(t, client, replay.fixture, replay.call); err != nil {
+			t.Fatalf("replay %s fixture: %v", replay.fixture, err)
+		}
+	}
+}
+
 func testSmokeClientRequestFixtures(t *testing.T) {
 	t.Helper()
 	// This replay covers many RPCs; allow room for the parallel CI smoke load.
@@ -929,6 +974,7 @@ func testSmokeClientRequestFixtures(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("replay collectible emoji statuses fixture: %v", err)
 	}
+	replayMAIN5344Fixtures(t, creator)
 	const stickerSetShortName = "twemoji_reactions"
 	stickerSetRef := &tg.InputStickerSetShortName{ShortName: stickerSetShortName}
 	var stickerSet tg.StickerSet
@@ -2776,6 +2822,9 @@ func TestSmokeClientRequestFixturesAreLayer237Shapes(t *testing.T) {
 		"layer-237/messages_getDialogs.1",
 		"layer-237/channels.joinChannel.1",
 		"layer-237/messages_reportReadMetrics.1",
+		"layer-237/messages_reportFeedEvents.1",
+		"layer-237/messages_getTranscriptionModels.1",
+		"layer-237/messages_getVoipModels.1",
 	} {
 		t.Run(name, func(t *testing.T) {
 			if _, err := readClientRequestFixture(name); err != nil {

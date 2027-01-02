@@ -19,6 +19,10 @@ const (
 	emptyChatThemesHash = 1
 )
 
+// newsFeed turns the News feed off: Desktop shows it when the key is absent. It
+// is a hint to clients; the feed methods are not served.
+const newsFeed = "disabled"
+
 func (h *handlers) handleGetContentSettings(r *mtproto.Request) (bin.Encoder, error) {
 	var req tg.AccountGetContentSettingsRequest
 	if err := req.Decode(r.BodyBuffer()); err != nil {
@@ -181,6 +185,9 @@ func (h *handlers) handleGetAppConfig(r *mtproto.Request) (bin.Encoder, error) {
 		Key:   "sticker_import_mode",
 		Value: &tg.JSONString{Value: string(h.stickerImportMode)},
 	}, {
+		Key:   "news_feed",
+		Value: &tg.JSONString{Value: newsFeed},
+	}, {
 		Key:   "reactions_uniq_max",
 		Value: &tg.JSONNumber{Value: 11},
 	}, {
@@ -211,7 +218,7 @@ func appConfigHashForListenerSettings(maxFileBytes int64, mode config.Registrati
 	}
 	var encoded [8]byte
 	binary.LittleEndian.PutUint64(encoded[:], uint64(maxFileBytes))
-	input := fmt.Sprintf("%x\x00%s\x00%d", encoded, mode, userInviteQuota)
+	input := fmt.Sprintf("%x\x00%s\x00%d\x00%s", encoded, mode, userInviteQuota, newsFeed)
 	hash := crc32.ChecksumIEEE([]byte(input)) & 0x7fffffff
 	if int(hash) == appConfigHash {
 		hash++

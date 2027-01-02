@@ -891,6 +891,42 @@ func (h *handlers) handleGetDefaultEmojiStatuses(r *mtproto.Request) (bin.Encode
 	return &tg.AccountEmojiStatuses{Hash: 0, Statuses: []tg.EmojiStatusClass{}}, nil
 }
 
+func (h *handlers) handleGetRecentEmojiStatuses(r *mtproto.Request) (bin.Encoder, error) {
+	var req tg.AccountGetRecentEmojiStatusesRequest
+	if err := decodeLaunchGetterRequest(r, &req); err != nil {
+		return nil, err
+	}
+	return &tg.AccountEmojiStatuses{Hash: 0, Statuses: []tg.EmojiStatusClass{}}, nil
+}
+
+// handleReportFeedEvents accepts and drops the report. It says which channels
+// the caller looked at and for how long, so it is neither stored nor logged.
+// Desktop sends it from the chat list even with the News feed off, and resends
+// a refused one.
+func (h *handlers) handleReportFeedEvents(r *mtproto.Request) (bin.Encoder, error) {
+	var req tg.MessagesReportFeedEventsRequest
+	if err := decodeLaunchGetterRequest(r, &req); err != nil {
+		return nil, err
+	}
+	return &tg.BoolTrue{}, nil
+}
+
+func (h *handlers) handleGetTranscriptionModels(r *mtproto.Request) (bin.Encoder, error) {
+	var req tg.MessagesGetTranscriptionModelsRequest
+	if err := decodeLaunchGetterRequest(r, &req); err != nil {
+		return nil, err
+	}
+	return &tg.TranscriptionModelVector{Elems: []tg.TranscriptionModel{}}, nil
+}
+
+func (h *handlers) handleGetVoipModels(r *mtproto.Request) (bin.Encoder, error) {
+	var req tg.MessagesGetVoipModelsRequest
+	if err := decodeLaunchGetterRequest(r, &req); err != nil {
+		return nil, err
+	}
+	return &tg.VoipModelVector{Elems: []tg.VoipModel{}}, nil
+}
+
 func (h *handlers) handleGetCollectibleEmojiStatuses(r *mtproto.Request) (bin.Encoder, error) {
 	var req tg.AccountGetCollectibleEmojiStatusesRequest
 	if err := decodeLaunchGetterRequest(r, &req); err != nil {

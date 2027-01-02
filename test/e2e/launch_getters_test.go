@@ -805,6 +805,9 @@ func testSmokeLaunchGetters(t *testing.T) {
 	if err := client.call(f.ctx, checkLaunchGetterResults); err != nil {
 		t.Fatalf("launch getter calls: %v", err)
 	}
+	if err := client.call(f.ctx, checkMAIN5344StartupCalls); err != nil {
+		t.Fatalf("startup and chat list calls: %v", err)
+	}
 	chat, err := f.store.CreateChat(f.ctx, client.id, "Smoke manage", nil)
 	if err != nil {
 		t.Fatalf("create getter group fixture: %v", err)
@@ -900,6 +903,72 @@ func testMAIN1326MessageViews(ctx context.Context, client *tg.Client, userID, ch
 	}
 	if _, ok := views.Views[0].GetReplies(); ok {
 		return errors.New("messages.getMessagesViews included replies; want omitted")
+	}
+	return nil
+}
+
+func checkMAIN5344StartupCalls(ctx context.Context, client *tg.Client) error {
+	result, err := client.HelpGetAppConfig(ctx, 0)
+	if err != nil {
+		return fmt.Errorf("help.getAppConfig: %w", err)
+	}
+	appConfig, ok := result.(*tg.HelpAppConfig)
+	if !ok {
+		return fmt.Errorf("help.getAppConfig = %T, want full config", result)
+	}
+	object, ok := appConfig.Config.(*tg.JSONObject)
+	if !ok {
+		return fmt.Errorf("help.getAppConfig config = %T, want JSON object", appConfig.Config)
+	}
+	var newsFeed string
+	for _, value := range object.Value {
+		if text, ok := value.Value.(*tg.JSONString); ok && value.Key == "news_feed" {
+			newsFeed = text.Value
+		}
+	}
+	if newsFeed != "disabled" {
+		return fmt.Errorf("app config news_feed = %q, want disabled", newsFeed)
+	}
+
+	event := tg.InputFeedEvent{
+		Peer:  &tg.InputPeerChannel{ChannelID: 1, AccessHash: 2},
+		MsgID: 3, Action: "list_view", Surface: "chat_list",
+	}
+	event.SetDurationMs(1500)
+	event.SetEventTime(1_800_000_000)
+	event.SetRandomID(4)
+	reported, err := client.MessagesReportFeedEvents(ctx, []tg.InputFeedEvent{event})
+	if err != nil {
+		return fmt.Errorf("messages.reportFeedEvents: %w", err)
+	}
+	if !reported {
+		return errors.New("messages.reportFeedEvents = false, want true")
+	}
+	transcription, err := client.MessagesGetTranscriptionModels(ctx, 1)
+	if err != nil {
+		return fmt.Errorf("messages.getTranscriptionModels: %w", err)
+	}
+	if len(transcription) != 0 {
+		return fmt.Errorf("messages.getTranscriptionModels = %v, want none", transcription)
+	}
+	voip, err := client.MessagesGetVoipModels(ctx, 1)
+	if err != nil {
+		return fmt.Errorf("messages.getVoipModels: %w", err)
+	}
+	if len(voip) != 0 {
+		return fmt.Errorf("messages.getVoipModels = %v, want none", voip)
+	}
+	return checkRecentEmojiStatuses(ctx, client)
+}
+
+func checkRecentEmojiStatuses(ctx context.Context, client *tg.Client) error {
+	statuses, err := client.AccountGetRecentEmojiStatuses(ctx, 0)
+	if err != nil {
+		return fmt.Errorf("account.getRecentEmojiStatuses: %w", err)
+	}
+	full, ok := statuses.(*tg.AccountEmojiStatuses)
+	if !ok || full.Hash != 0 || len(full.Statuses) != 0 {
+		return fmt.Errorf("account.getRecentEmojiStatuses = %#v, want full empty statuses", statuses)
 	}
 	return nil
 }
