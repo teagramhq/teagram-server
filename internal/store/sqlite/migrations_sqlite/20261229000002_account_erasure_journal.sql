@@ -10,6 +10,8 @@ CREATE TABLE account_erasures (
     CONSTRAINT account_erasures_kind_user_id_key UNIQUE (kind, user_id)
 );
 
+CREATE INDEX account_erasures_pending_idx ON account_erasures (seq) WHERE NOT flushed;
+
 CREATE TABLE account_erasure_state (
     singleton_id INTEGER NOT NULL,
     beat INTEGER NOT NULL,

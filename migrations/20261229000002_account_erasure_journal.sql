@@ -14,6 +14,9 @@ CREATE TABLE account_erasures (
     CONSTRAINT account_erasures_kind_user_id_key UNIQUE (kind, user_id)
 );
 
+-- Each erasure and heartbeat lists the unflushed rows among all ever recorded.
+CREATE INDEX account_erasures_pending_idx ON account_erasures (seq) WHERE NOT flushed;
+
 CREATE TABLE account_erasure_state (
     singleton_id SMALLINT PRIMARY KEY,
     beat BIGINT NOT NULL,

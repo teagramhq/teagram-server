@@ -104,6 +104,11 @@ func NewService(st *store.Store, journal *Journal, log *slog.Logger, opts ...Opt
 // start. The service holds the journal from then on, so a second one cannot
 // recover over the same directory.
 func (s *Service) Recover(ctx context.Context) (err error) {
+	// The flusher owns the journal from Start on. This returns before the
+	// deferred Close, which would take the writer lock from under it.
+	if s.started.Load() {
+		return errAlreadyStarted
+	}
 	// First, so nothing is written where the database might be.
 	if err := s.journal.rejectDatabase(s.st.SQLiteFile()); err != nil {
 		return err

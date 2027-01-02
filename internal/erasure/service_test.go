@@ -295,6 +295,26 @@ func TestEraseAccountJournalsBeforeSuccess(t *testing.T) {
 	}
 }
 
+func TestRecoverRefusesAStartedService(t *testing.T) {
+	t.Parallel()
+	dsn, dir := newDeployment(t)
+	s := start(t, dsn, dir)
+	if err := s.service.Recover(t.Context()); err == nil || !strings.Contains(err.Error(), "already started") {
+		t.Fatalf("recover on a started service = %v", err)
+	}
+	// The refusal leaves the running service with its writer lock and flusher.
+	journal, err := erasure.OpenJournal(dir)
+	if err != nil {
+		t.Fatalf("open journal: %v", err)
+	}
+	second := erasure.NewService(s.st, journal, slog.New(slog.DiscardHandler))
+	defer closeService(t, second)
+	if err := second.Recover(t.Context()); err == nil {
+		t.Fatal("a second service recovered over the journal of a running one")
+	}
+	s.erase(s.user("+15551820001").ID, erasedAt)
+}
+
 func TestEraseAccountRefusalWritesNoRecord(t *testing.T) {
 	t.Parallel()
 	dsn, dir := newDeployment(t)

@@ -54,6 +54,9 @@ func (s *Store) EraseAccountRecorded(ctx context.Context, userID int64, deletedA
 // writes the record back under its sequence. An account that was created after
 // the restore point has no row, so it gets a tombstone that keeps its id.
 func (s *Store) ReplayAccountErasure(ctx context.Context, r AccountErasure) error {
+	if r.Seq <= 0 || r.UserID <= 0 {
+		return fmt.Errorf("replay account erasure: sequence %d and user id %d must be positive", r.Seq, r.UserID)
+	}
 	return s.eraseAccount(ctx, r.UserID, r.DeletedAt, erasureOutbox{mode: erasureReplayed, seq: r.Seq})
 }
 

@@ -140,6 +140,8 @@ def main() -> None:
     dockerfile = (ROOT / "Dockerfile").read_text(encoding="utf-8")
     if "install -d -m 0700 -o 65532 -g 65532 /rootfs/var/lib/teagramd-erasure-journal" not in dockerfile:
         raise AssertionError("the runtime image does not seed a private writable erasure journal directory")
+    if "\nENV TG_ERASURE_JOURNAL_DIR=/var/lib/teagramd-erasure-journal\n" not in dockerfile:
+        raise AssertionError("the runtime image leaves the erasure journal inside the identity key volume")
     default_blobs = config.get("volumes", {}).get("local_tgblobs", {}).get("name")
     custom_blobs = custom_config.get("volumes", {}).get("local_tgblobs", {}).get("name")
     if default_blobs != "teagram_tgblobs":
