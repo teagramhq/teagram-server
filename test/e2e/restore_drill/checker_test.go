@@ -13,6 +13,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -496,7 +497,7 @@ func TestRestoreDrillCheckFailedCallbackAfterContextEndedNeverPasses(t *testing.
 				return nil
 			})
 
-			result := check.run(unbounded(ctx), endpoint, publicKeyPEM)
+			result := check.run(unbounded(t, ctx), endpoint, publicKeyPEM)
 			if !stalled.Load() {
 				t.Fatal("the callback's request never reached the daemon")
 			}
@@ -515,7 +516,7 @@ func TestRestoreDrillCheckFailedCallbackAfterContextEndedNeverPasses(t *testing.
 					return nil
 				})
 
-			result := check.run(unbounded(ctx), endpoint, publicKeyPEM)
+			result := check.run(unbounded(t, ctx), endpoint, publicKeyPEM)
 			if !stalled.Load() {
 				t.Fatal("the callback's request never reached the daemon")
 			}
@@ -540,7 +541,7 @@ func TestRestoreDrillCheckFailedCallbackAfterContextEndedNeverPasses(t *testing.
 					return c.SendErr(req, tgerr.New(500, "INTERNAL"))
 				})
 
-			result := check.run(unbounded(ctx), endpoint, publicKeyPEM)
+			result := check.run(unbounded(t, ctx), endpoint, publicKeyPEM)
 			if !stalled.Load() {
 				t.Fatal("the callback's request never reached the daemon")
 			}
@@ -555,11 +556,21 @@ func TestRestoreDrillCheckFailedCallbackAfterContextEndedNeverPasses(t *testing.
 type unboundedContext struct {
 	context.Context
 
-	asked atomic.Bool
+	asked   atomic.Bool
+	limited atomic.Bool
 }
 
-func unbounded(parent context.Context) context.Context {
-	return &unboundedContext{Context: parent}
+// unbounded fails the test if the checker's limit was not the first to read the
+// deadline, because the limit then stays.
+func unbounded(t *testing.T, parent context.Context) context.Context {
+	t.Helper()
+	ctx := &unboundedContext{Context: parent}
+	t.Cleanup(func() {
+		if !ctx.limited.Load() {
+			t.Error("boundedContext was not the first to read the deadline")
+		}
+	})
+	return ctx
 }
 
 // Deadline answers the first call, made by the context.WithTimeout that adds the
@@ -567,9 +578,25 @@ func unbounded(parent context.Context) context.Context {
 // zero time means no deadline to a socket. Later calls see the parent's.
 func (c *unboundedContext) Deadline() (time.Time, bool) {
 	if c.asked.CompareAndSwap(false, true) {
+		c.limited.Store(calledFrom(".boundedContext"))
 		return time.Time{}, true
 	}
 	return c.Context.Deadline()
+}
+
+// calledFrom reports whether a function with this name suffix is on the stack.
+func calledFrom(suffix string) bool {
+	callers := make([]uintptr, 16)
+	frames := runtime.CallersFrames(callers[:runtime.Callers(2, callers)])
+	for {
+		frame, more := frames.Next()
+		if strings.HasSuffix(frame.Function, suffix) {
+			return true
+		}
+		if !more {
+			return false
+		}
+	}
 }
 
 // cuedContext is a context whose deadline passes when expire is called.
