@@ -30,8 +30,9 @@ const restoreHorizon = time.Hour
 const ReseedWarning = "reseed builds the journal from the database's rows only: " +
 	"an erasure that only the lost journal held is never replayed, and that account stays un-erased"
 
-// flushTimeout bounds the database work of a flush, which is detached from the
-// caller: the erasure it records has already committed.
+// flushTimeout bounds the database work of a flush or a heartbeat, which is
+// detached from cancellation: a flush records an erasure that has already
+// committed, and a cancelled write can make the store fail to close.
 const flushTimeout = 30 * time.Second
 
 var (
@@ -381,6 +382,8 @@ func (s *Service) flush(ctx context.Context, write func(store.AccountErasure) er
 // would hide that from the next start. So would replacing a heartbeat that is
 // unreadable or gone, which Recover left in place.
 func (s *Service) beat(ctx context.Context) error {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), flushTimeout)
+	defer cancel()
 	fileBeat, err := s.journal.readBeat()
 	switch {
 	case errors.Is(err, errBeatCorrupt):

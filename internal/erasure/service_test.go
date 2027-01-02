@@ -657,6 +657,40 @@ func TestRecoverDetectsARestoreThatLostNoErasure(t *testing.T) {
 	}
 }
 
+// Stopping the server cancels the flusher's context. A heartbeat under way still
+// finishes, because a cancelled database write can make the store fail to close.
+func TestStopDoesNotCancelAHeartbeat(t *testing.T) {
+	t.Parallel()
+	dsn, dir := newDeployment(t)
+	st := openStore(t, dsn)
+	defer closeStore(t, st)
+	journal, err := erasure.OpenJournal(dir)
+	if err != nil {
+		t.Fatalf("open journal: %v", err)
+	}
+	service := erasure.NewService(st, journal, slog.New(slog.DiscardHandler))
+	defer closeService(t, service)
+	if err := service.Recover(t.Context()); err != nil {
+		t.Fatalf("recover: %v", err)
+	}
+	before, _, err := st.AccountErasureState(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	stopping, cancel := context.WithCancel(t.Context())
+	cancel()
+	erasure.Tick(stopping, service)
+
+	after, _, err := st.AccountErasureState(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after != before+1 {
+		t.Fatalf("database heartbeat = %d, want %d", after, before+1)
+	}
+}
+
 func TestRecoverRecordsARestoreWhenTheHeartbeatIsGone(t *testing.T) {
 	t.Parallel()
 	dsn, dir := newDeployment(t)
