@@ -189,6 +189,9 @@ func TestSignUpAcceptsUserInviteAndRecordsAttributionWithoutLoggingSecret(t *tes
 	if !ok {
 		t.Fatalf("authorization user = %T, want *tg.User", authorization.User)
 	}
+	if got := runner.SignedInUser(); got != user.ID {
+		t.Fatalf("signUp recorded user %d on its request, want %d", got, user.ID)
+	}
 	resolved, found, err := s.UserByUsernameWithLoginMode(ctx, firstHandle)
 	if err != nil || !found || resolved.ID != user.ID {
 		t.Fatalf("resolved user=%#v found=%v err=%v, want admitted account %d", resolved, found, err, user.ID)

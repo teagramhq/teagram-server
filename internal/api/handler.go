@@ -251,6 +251,12 @@ type authenticatedActivityHandler struct {
 	next  mtproto.Handler
 	store *store.Store
 	log   *slog.Logger
+	// signUpClosed is set when the listener refuses every auth.signUp.
+	signUpClosed bool
+}
+
+func (h *authenticatedActivityHandler) AllowsSignUp() bool {
+	return !h.signUpClosed
 }
 
 func (h *authenticatedActivityHandler) OnMessage(c *mtproto.Conn, req *mtproto.Request) error {
@@ -282,6 +288,11 @@ func (h *authenticatedActivityHandler) CanRunConcurrently(typeID uint32) bool {
 func (h *authenticatedActivityHandler) MustWaitForConcurrentRPC(typeID uint32) bool {
 	classifier, ok := h.next.(mtproto.ConcurrentRPCBarrierClassifier)
 	return ok && classifier.MustWaitForConcurrentRPC(typeID)
+}
+
+func (h *authenticatedActivityHandler) AllowsInvokeWithReCaptcha() bool {
+	policy, ok := h.next.(mtproto.InvokeWithReCaptchaPolicy)
+	return !ok || policy.AllowsInvokeWithReCaptcha()
 }
 
 // selfRevocation reports whether keyID is the key the request arrived on, which
@@ -795,8 +806,9 @@ func newWithPhotoThumbsAndDialogFilterSyncAndUploadPartTTLAndTurnstile(s *store.
 			tg.AuthResetAuthorizationsRequestTypeID,
 			tg.AccountResetAuthorizationRequestTypeID,
 		),
-		store: s,
-		log:   log,
+		store:        s,
+		log:          log,
+		signUpClosed: !signUpAdmitted(registrationMode),
 	}
 }
 

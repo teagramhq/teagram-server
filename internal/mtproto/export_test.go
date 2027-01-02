@@ -76,6 +76,7 @@ func SeedRPCReplayRateLimitForTest(c *Conn, req *Request, retryAfter time.Durati
 // Bounds on the per-connection memory of answered requests.
 const (
 	RPCReplayMaxEntries    = rpcReplayMaxEntries
+	RPCReplayMaxParked     = rpcReplayMaxParked
 	RPCReplayMaxBytes      = rpcReplayMaxBytes
 	RPCReplayMaxEntryBytes = rpcReplayMaxEntryBytes
 )

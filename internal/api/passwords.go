@@ -300,6 +300,7 @@ func (h *handlers) handleCheckPasswordWithConn(c *mtproto.Conn, r *mtproto.Reque
 		}
 		return nil, errPasswordHashInvalid
 	}
+	r.RecordSignedInUser(userID)
 	if !pending.StartedAt.IsZero() && c != nil {
 		c.RecordAuthorizationBinding(userID)
 	}

@@ -134,13 +134,14 @@ func TestUnboundKeyCapReleasesASignedInConnectionForGood(t *testing.T) {
 	sendFrame(t, ctx, conn, keys.key, session, int64(2)<<32)
 	wantRequests(t, seen, 1)
 
-	// The key is unbound again. A's next frame is an ordering barrier: the
-	// server cannot dispatch it until frame 2's post-dispatch charge has
-	// released A's slot. Handler entry for frame 2 alone does not prove that
-	// transition finished.
-	keys.bind(0)
+	// A's next frame is an ordering barrier: the server cannot dispatch it until
+	// frame 2's post-dispatch charge has released A's slot. Handler entry for
+	// frame 2 alone does not prove that transition finished.
 	sendFrame(t, ctx, conn, keys.key, session, int64(3)<<32)
 	wantRequests(t, seen, 1)
+
+	// The key is unbound again.
+	keys.bind(0)
 
 	// Another connection takes the freed slot — so the key is at its cap once
 	// more, with the signed-in connection outside it. This is one admission
@@ -151,6 +152,9 @@ func TestUnboundKeyCapReleasesASignedInConnectionForGood(t *testing.T) {
 		t.Fatal("the slot a signed-in connection released was never given back")
 	}
 
+	// A has been idle since frame 3. A frame sent while it was still serving
+	// that one would count as queued behind a request whose key lost its user,
+	// and close A for a reason other than the cap.
 	sendFrame(t, ctx, conn, keys.key, session, int64(4)<<32)
 	wantRequests(t, seen, 1)
 	if closedByServer(t, signedIn, time.Second) {
@@ -273,10 +277,10 @@ func TestUnboundKeyCapZeroDisablesIt(t *testing.T) {
 	}
 }
 
-// TestUnboundKeyCapBindDuringDispatchAtFullCap proves the post-dispatch re-read
+// TestUnboundKeyCapBindDuringDispatchAtFullCap proves the post-dispatch refresh
 // closes the same-frame-bind gap on a connection that is already charged. The
 // binding changes during its second frame, while the unbound-key cap is full,
-// and the post-dispatch user is what releases its slot.
+// and the refreshed user is what releases its slot.
 //
 // Sequence at cap=1:
 //  1. Connection A fills the slot (unbound).
@@ -345,12 +349,14 @@ func TestUnboundKeyCapBindDuringDispatchAtFullCap(t *testing.T) {
 	sendFrame(t, ctx, connA, keys.key, 100, int64(2)<<32)
 	wantRequests(t, seen, 1)
 
-	// A's next frame is an ordering barrier: the server cannot dispatch it until
-	// the previous frame's post-dispatch binding re-read has released A's slot.
+	// A's next frame is an ordering barrier: its signed-in binding is registered
+	// after the MAC verifies and before the request reaches the handler.
 	sendFrame(t, ctx, connA, keys.key, 100, int64(3)<<32)
 	wantSignal(t, thirdReady, "A's third frame")
-	if got, want := keys.readCount(), 4; got != want {
-		t.Fatalf("auth-key reads through the binding frame = %d, want %d (one per ordinary frame, two for the binding frame)", got, want)
+	// One read for each of the three frames, the refresh after the binding
+	// frame and the read that registers the socket the binding signed in.
+	if got, want := keys.readCount(), 5; got != want {
+		t.Fatalf("auth-key reads through the third frame = %d, want %d", got, want)
 	}
 
 	// 3. The binding is now removed while A's third frame is still in its

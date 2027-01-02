@@ -25,6 +25,28 @@ func idAt(b []byte, offset int) uint32 {
 	return binary.LittleEndian.Uint32(b[offset : offset+4])
 }
 
+func TestDependsOnLayer(t *testing.T) {
+	message := &tg.Message{ID: 1, PeerID: &tg.PeerUser{UserID: 7}}
+	update := &tg.Updates{Updates: []tg.UpdateClass{&tg.UpdateNewMessage{Message: message}}}
+	if layercompat.DependsOnLayer(update) {
+		t.Fatal("plain message requires a layer declaration")
+	}
+	message.ReplyTo = &tg.MessageReplyHeader{ReplyToMsgID: 2}
+	if !layercompat.DependsOnLayer(update) {
+		t.Fatal("nested reply header needs the declared layer's constructor")
+	}
+	// Constructors that changed after layer 231 only.
+	for name, enc := range map[string]bin.Encoder{
+		"updatePeerSettings": &tg.Updates{Updates: []tg.UpdateClass{&tg.UpdatePeerSettings{Peer: &tg.PeerUser{UserID: 7}}}},
+		"draftMessage":       &tg.Updates{Updates: []tg.UpdateClass{&tg.UpdateDraftMessage{Peer: &tg.PeerUser{UserID: 7}, Draft: &tg.DraftMessage{}}}},
+		"users.userFull":     &tg.UsersUserFull{},
+	} {
+		if !layercompat.DependsOnLayer(enc) {
+			t.Errorf("%s needs the declared layer's constructor", name)
+		}
+	}
+}
+
 func TestForLayerKeepsConstructorFormsPerConnection(t *testing.T) {
 	channel := &tg.Channel{ID: 7, Photo: &tg.ChatPhotoEmpty{}}
 	channelFull := &tg.ChannelFull{

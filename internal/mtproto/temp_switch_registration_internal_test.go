@@ -70,7 +70,7 @@ func TestSwitchToTemporaryKeyOfSameUserRevalidatesRegistration(t *testing.T) {
 
 	frames := [][]byte{
 		authorizationFrame(t, permA, 42, 1<<32, &mt.PingRequest{PingID: 1}),
-		authorizationFrame(t, temp, 42, 2<<32, &mt.PingRequest{PingID: 2}),
+		authorizationFrame(t, temp, 42, 2<<32, &tg.HelpGetConfigRequest{}),
 		authorizationFrame(t, temp, 42, 3<<32, &mt.PingRequest{PingID: 3}),
 	}
 	conn := &authorizationFrameConn{frames: frames}

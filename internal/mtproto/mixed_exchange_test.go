@@ -593,7 +593,7 @@ func TestMixedExchangeFrameUsesUnboundKeyCap(t *testing.T) {
 	}
 }
 
-func TestMixedExchangeFrameUsesPerUserConnectionCap(t *testing.T) {
+func TestMixedExchangeFrameAtPerUserCapClosesBeforeDispatch(t *testing.T) {
 	key := rebindTestKey()
 	keys := &mixedExchangeKeyStore{key: key, userID: 7, present: true}
 	requests := make(chan *mtproto.Request, 1)
@@ -612,16 +612,13 @@ func TestMixedExchangeFrameUsesPerUserConnectionCap(t *testing.T) {
 		t.Fatalf("send mixed frame at user cap: %v", err)
 	}
 	var response bin.Buffer
-	if err := run.client.Recv(run.ctx, &response); err != nil {
-		t.Fatalf("receive mixed-frame response at user cap: %v", err)
+	err := run.client.Recv(run.ctx, &response)
+	var protocolErr *codec.ProtocolErr
+	if err == nil || errors.As(err, &protocolErr) {
+		t.Fatalf("mixed-frame response at user cap = %v, want connection close without a protocol response", err)
 	}
-	select {
-	case req := <-requests:
-		if req.UserID != 7 {
-			t.Fatalf("request user = %d, want 7", req.UserID)
-		}
-	case <-run.ctx.Done():
-		t.Fatal("mixed frame did not reach the handler before the user cap closed the connection")
+	if got := len(requests); got != 0 {
+		t.Fatalf("handler received %d requests at the user cap, want none", got)
 	}
 	if serveErr := <-run.done; serveErr != nil {
 		t.Fatalf("ServeConn at user cap = %v, want clean connection refusal", serveErr)

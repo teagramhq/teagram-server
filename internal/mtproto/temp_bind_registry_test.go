@@ -75,6 +75,13 @@ func (s *tempBindKeyStore) bind(cipherID int64) {
 	s.bound[cipherID] = true
 }
 
+// signIn puts user on the permanent key.
+func (s *tempBindKeyStore) signIn(user int64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.user = user
+}
+
 // bindHandler commits the bind on the first RPC of a temporary key and records
 // it, as the API layer does after its conditional write succeeds.
 type bindHandler struct {

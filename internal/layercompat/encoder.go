@@ -65,15 +65,36 @@ var (
 	usersUserFullType      = reflect.TypeFor[*tg.UsersUserFull]()
 )
 
+type layeredEncoder interface {
+	ForLayer(layer int64, known bool) bin.Encoder
+}
+
+type layerDependencyReporter interface {
+	LayerDependent() bool
+}
+
+// DependsOnLayer reports whether an older constructor set changes the payload.
+// Wrappers can report the dependency of their payload; other custom
+// encoders select their own form and need the actual layer.
+func DependsOnLayer(enc bin.Encoder) bool {
+	if reporter, ok := enc.(layerDependencyReporter); ok {
+		return reporter.LayerDependent()
+	}
+	if _, ok := enc.(layeredEncoder); ok {
+		return true
+	}
+	// The layer-231 set also covers every change made by the later ones.
+	_, changed := TierLayer231.adapt(reflect.ValueOf(enc))
+	return changed
+}
+
 // ForLayer returns an encoder for the constructor set understood by the
 // connection, as chosen by TierFor.
 func ForLayer(enc bin.Encoder, layer int64, known bool) bin.Encoder {
 	if enc == nil {
 		return enc
 	}
-	if layered, ok := enc.(interface {
-		ForLayer(layer int64, known bool) bin.Encoder
-	}); ok {
+	if layered, ok := enc.(layeredEncoder); ok {
 		return layered.ForLayer(layer, known)
 	}
 	switch tier := TierFor(layer, known); tier {

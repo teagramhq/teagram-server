@@ -64,7 +64,8 @@ func (s *Server) clientAddrUntil(sock net.Conn, deadline time.Time) (netip.Addr,
 // until the stream has been deobfuscated, and a plaintext one must not be
 // deobfuscated at all. sniffFraming explains how the two are told apart.
 func (s *Server) detectCodec(sock net.Conn) (transport.Conn, error) {
-	obfuscated, stream, err := sniffFraming(sock)
+	socket := &writeStartConn{Conn: sock}
+	obfuscated, stream, err := sniffFraming(socket)
 	if err != nil {
 		return nil, errors.Join(errors.New("detect framing"), err, stream.Close())
 	}
@@ -80,7 +81,7 @@ func (s *Server) detectCodec(sock net.Conn) (transport.Conn, error) {
 	if err != nil {
 		return nil, errors.Join(errors.New("detect codec"), err)
 	}
-	return conn, nil
+	return writeStartTransport{Conn: conn, writeStarter: socket}, nil
 }
 
 // peerAddr parses the transport peer address of an accepted socket. An address

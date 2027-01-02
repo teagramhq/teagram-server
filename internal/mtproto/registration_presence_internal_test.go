@@ -135,23 +135,40 @@ func TestEvictionDuringRegistrationEmitsNoPresence(t *testing.T) {
 		temp:  switchTestKey(0x80),
 	}
 	server, recorder := presenceSwitchServer(t, store)
+	var handled atomic.Int32
+	server.handler = UnpackInvoke(HandlerFunc(func(c *Conn, req *Request) error {
+		handled.Add(1)
+		return c.SendResult(req, &tg.BoolTrue{})
+	}))
 	store.beforeAdmit = func() {
 		server.Registry().NoteEviction(7, AuthKeyIDInt64(store.permB.ID))
 	}
 
 	frames := [][]byte{
-		authorizationFrame(t, store.temp, 42, 1<<32, &mt.PingRequest{PingID: 1}),
+		authorizationFrame(t, store.temp, 42, 1<<32, &tg.HelpGetConfigRequest{}),
 	}
-	conn := &authorizationFrameConn{frames: frames}
+	conn := newRegistrationTestFrameConn(frames...)
 	err := server.serveConn(context.Background(), conn, netip.MustParseAddr("203.0.113.7"), nil)
-	if err != nil && !errors.Is(err, io.EOF) {
-		t.Fatalf("serveConn error = %v, want nil or scripted EOF", err)
+	if err != nil {
+		t.Fatalf("serveConn error = %v, want clean refusal", err)
 	}
 	if conn.i != 1 {
 		t.Fatalf("socket read %d frames, want 1", conn.i)
 	}
+	if got := handled.Load(); got != 0 {
+		t.Errorf("handler calls = %d, want none for the evicted key", got)
+	}
+	if got := conn.sentCount(); got != 0 {
+		t.Errorf("writes for refused frame = %d, want none", got)
+	}
+	if !conn.closed.Load() {
+		t.Error("socket stayed open after registration refusal")
+	}
 	if users := server.Registry().Users(); len(users) != 0 {
 		t.Fatalf("registry users = %v, want none: the evicted socket must not be registered", users)
+	}
+	if got := registrationWatchCount(server); got != 0 {
+		t.Errorf("registration watches after refusal = %d, want none", got)
 	}
 	if got := recorder.snapshot(); len(got) != 0 {
 		t.Fatalf("status transitions = %v, want none for a refused registration", got)
