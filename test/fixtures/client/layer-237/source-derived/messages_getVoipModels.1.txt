@@ -1,0 +1,5 @@
+# source: github.com/telegramdesktop/tdesktop v7.5.3 (2ace1e894515be4cf8c9e9c69347346404effe42), layer 237
+# Telegram/SourceFiles/calls/calls_instance.cpp:57,724-731
+body: { messages.getVoipModels
+  version: 1,
+}

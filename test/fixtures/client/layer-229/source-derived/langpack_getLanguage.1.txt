@@ -1,0 +1,6 @@
+# source: teagram-web d5bb42b8 src/lib/appManagers/appLangPackManager.ts:24-30, src/lib/langPack.ts:313
+# (the server publishes no web pack, so the client falls back on its own direction)
+body: { langpack.getLanguage
+  lang_pack: "web",
+  lang_code: "en",
+}

@@ -1,15 +1,19 @@
 package api
 
 import (
+	"context"
 	"errors"
+	"reflect"
 	"strings"
 	"testing"
 
 	"github.com/gotd/td/bin"
+	"github.com/gotd/td/mt"
 	"github.com/gotd/td/tg"
 	"github.com/gotd/td/tgerr"
 
 	"github.com/teagramhq/teagram-server/internal/catalog"
+	"github.com/teagramhq/teagram-server/internal/mtproto"
 )
 
 func TestLangpackResponsesUsePreparedEnglishCatalog(t *testing.T) {
@@ -190,5 +194,85 @@ func decodeLangpackResponse(t *testing.T, encoded bin.Encoder, decoded bin.Decod
 	reader := bin.Buffer{Buf: buffer.Copy()}
 	if err := decoded.Decode(&reader); err != nil {
 		t.Fatalf("decode langpack response: %v", err)
+	}
+}
+
+// getLanguage runs through the registered dispatcher and the temporary key gate:
+// every session that may list the languages may also read one of them.
+func TestLangpackGetLanguageAnswersWhoeverMayListLanguages(t *testing.T) {
+	t.Parallel()
+	h := &handlers{langpack: newLangpackService(langpackTestSnapshot(), 2)}
+	d := mtproto.NewDispatcher()
+	registerLangpackMethods(d, h)
+	dispatcher := temporaryAuthKeyGate(d)
+
+	for _, session := range []struct {
+		name        string
+		userID      int64
+		provisional bool
+		kind        mtproto.AuthKeyKind
+	}{
+		{name: "unauthorized", kind: mtproto.AuthKeyPermanent},
+		{name: "signed in", userID: 1, kind: mtproto.AuthKeyPermanent},
+		{name: "provisional", userID: 1, provisional: true, kind: mtproto.AuthKeyPermanent},
+		{name: "unbound temporary key", kind: mtproto.AuthKeyTemporaryUnbound},
+	} {
+		t.Run(session.name, func(t *testing.T) {
+			key := retryTestKey(1)
+			transport := &recordingNotifyTransport{}
+			conn := mtproto.NewTestConn(transport, key)
+			msgID := int64(1 << 32)
+			call := func(request bin.Encoder) []byte {
+				t.Helper()
+				var body bin.Buffer
+				if err := request.Encode(&body); err != nil {
+					t.Fatalf("encode %T: %v", request, err)
+				}
+				msgID += 4
+				start := transport.count()
+				if err := dispatcher.OnMessage(conn, &mtproto.Request{
+					KeyKind: session.kind, AuthKeyID: key.ID, UserID: session.userID, Provisional: session.provisional,
+					SessionID: 1, MsgID: msgID, Buf: &body, Ctx: context.Background(),
+				}); err != nil {
+					t.Fatalf("dispatch %T: %v", request, err)
+				}
+				return rpcResultPayload(t, key, transport.framesFrom(start), msgID)
+			}
+			refusal := func(request bin.Encoder) string {
+				t.Helper()
+				var rpc mt.RPCError
+				if err := rpc.Decode(&bin.Buffer{Buf: call(request)}); err != nil {
+					t.Fatalf("%T was not refused: %v", request, err)
+				}
+				return rpc.ErrorMessage
+			}
+
+			var listed tg.LangPackLanguageVector
+			if err := listed.Decode(&bin.Buffer{Buf: call(&tg.LangpackGetLanguagesRequest{LangPack: catalog.PackTDesktop})}); err != nil {
+				t.Fatalf("decode getLanguages: %v", err)
+			}
+			if len(listed.Elems) != 1 {
+				t.Fatalf("getLanguages = %#v, want one language", listed.Elems)
+			}
+			var got tg.LangPackLanguage
+			if err := got.Decode(&bin.Buffer{Buf: call(&tg.LangpackGetLanguageRequest{LangPack: catalog.PackTDesktop, LangCode: catalog.LanguageEnglish})}); err != nil {
+				t.Fatalf("decode getLanguage: %v", err)
+			}
+			if !reflect.DeepEqual(got, listed.Elems[0]) {
+				t.Fatalf("getLanguage = %+v, want the listed entry %+v", got, listed.Elems[0])
+			}
+
+			for _, unknown := range []struct{ pack, code, want string }{
+				{pack: "web", code: catalog.LanguageEnglish, want: "LANG_PACK_INVALID"},
+				{pack: catalog.PackTDesktop, code: "de", want: "LANG_CODE_NOT_SUPPORTED"},
+				{pack: catalog.PackTDesktop, code: strings.Repeat("e", 33), want: "LANGUAGE_INVALID"},
+			} {
+				language := refusal(&tg.LangpackGetLanguageRequest{LangPack: unknown.pack, LangCode: unknown.code})
+				pack := refusal(&tg.LangpackGetLangPackRequest{LangPack: unknown.pack, LangCode: unknown.code})
+				if language != unknown.want || pack != unknown.want {
+					t.Errorf("%s/%s: getLanguage = %s, getLangPack = %s, want %s", unknown.pack, unknown.code, language, pack, unknown.want)
+				}
+			}
+		})
 	}
 }

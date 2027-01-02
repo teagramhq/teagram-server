@@ -1,0 +1,4 @@
+# source: teagram-web d5bb42b8 src/lib/appManagers/appUsersManager.ts:1453-1458
+body: { account.getRecentEmojiStatuses
+  hash: 0,
+}

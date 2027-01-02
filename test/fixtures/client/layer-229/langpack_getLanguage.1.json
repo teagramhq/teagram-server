@@ -1,0 +1,13 @@
+{
+  "layer": 229,
+  "client": "Teagram Web d5bb42b8",
+  "source": "source-derived/langpack_getLanguage.1.txt",
+  "method": "langpack.getLanguage",
+  "request": {
+    "type": "langpack.getLanguage",
+    "fields": {
+      "lang_pack": "web",
+      "lang_code": "en"
+    }
+  }
+}

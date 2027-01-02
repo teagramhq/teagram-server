@@ -1,0 +1,32 @@
+{
+  "layer": 237,
+  "client": "Telegram Desktop 7.5.3",
+  "source": "source-derived/messages_reportFeedEvents.1.txt",
+  "method": "messages.reportFeedEvents",
+  "request": {
+    "type": "messages.reportFeedEvents",
+    "fields": {
+      "events": [
+        {
+          "type": "inputFeedEvent",
+          "flags": 112,
+          "fields": {
+            "peer": {
+              "type": "inputPeerChannel",
+              "fields": {
+                "channel_id": "<N>",
+                "access_hash": "<N>"
+              }
+            },
+            "msg_id": "<N>",
+            "action": "list_view",
+            "surface": "chat_list",
+            "duration_ms": "<N>",
+            "event_time": "<N>",
+            "random_id": "<N>"
+          }
+        }
+      ]
+    }
+  }
+}
