@@ -14,6 +14,21 @@ if [[ "$*" == 'config view --minify --output jsonpath={.clusters[0].cluster.serv
   printf '%s\n' "$KUBECTL_GUARD_TEST_SERVER"
   exit 0
 fi
+if [[ -n "${KUBECTL_GUARD_TEST_LATE_POD:-}" ]]; then
+  # The job controller has not created the pod until the script waits for it.
+  case "$1 $2" in
+    'apply --filename') exit 0 ;;
+    'wait --for=create')
+      touch "$KUBECTL_GUARD_TEST_LATE_POD"
+      exit 0
+      ;;
+    'get pods')
+      [[ -e "$KUBECTL_GUARD_TEST_LATE_POD" ]] || exit 1
+      printf 'seed-pod'
+      exit 0
+      ;;
+  esac
+fi
 exit 91
 SH
 chmod 0755 "$tmp_dir/bin/kubectl"
@@ -42,6 +57,15 @@ fi
 [[ "$(cat "$KUBECTL_GUARD_TEST_LOG")" == \
   'config view --minify --output jsonpath={.clusters[0].cluster.server}' ]] || {
   printf 'backup restore guard ran cluster commands after detecting a wrong API server\n' >&2
+  exit 1
+}
+
+# The fake stops the script at the first command after the pod name is read.
+GITHUB_ACTIONS=true KUBECTL_GUARD_TEST_LATE_POD="$tmp_dir/seed-pod-created" \
+  bash "$restore_test" >"$tmp_dir/late-pod.out" 2>&1 || true
+grep --quiet '^wait .* pod/seed-pod ' "$KUBECTL_GUARD_TEST_LOG" || {
+  printf 'backup restore test did not wait for the seed pod to be created\n' >&2
+  cat "$tmp_dir/late-pod.out" >&2
   exit 1
 }
 

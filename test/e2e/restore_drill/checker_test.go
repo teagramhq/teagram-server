@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -501,11 +502,14 @@ func TestRestoreDrillCheckFailedCallbackAfterContextEndedNeverPasses(t *testing.
 		})
 		t.Run(check.name+" deadline", func(t *testing.T) {
 			t.Parallel()
+			// Expires once the request is in, so the deadline hits inside the
+			// callback however slow the handshake is.
+			ctx := newCuedContext()
 			endpoint, publicKeyPEM, stalled := stallingDaemon(t, check.stalledID,
-				func(*mtproto.Conn, *mtproto.Request) error { return nil })
-			// Long enough for the handshake, so the deadline hits inside the callback.
-			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-			defer cancel()
+				func(*mtproto.Conn, *mtproto.Request) error {
+					ctx.expire()
+					return nil
+				})
 
 			result := check.run(ctx, endpoint, publicKeyPEM)
 			if !stalled.Load() {
@@ -519,12 +523,15 @@ func TestRestoreDrillCheckFailedCallbackAfterContextEndedNeverPasses(t *testing.
 		// callback can fail before the context's own timer has fired.
 		t.Run(check.name+" deadline before timer", func(t *testing.T) {
 			t.Parallel()
-			ctx := newLateTimerContext(t, 20*time.Second)
+			var ctx *lateTimerContext
 			endpoint, publicKeyPEM, stalled := stallingDaemon(t, check.stalledID,
 				func(c *mtproto.Conn, req *mtproto.Request) error {
 					ctx.passed.Store(true)
 					return c.SendErr(req, tgerr.New(500, "INTERNAL"))
 				})
+			// The checker's own bound, so no shorter one can run out during the
+			// handshake. Started after the daemon's key is generated.
+			ctx = newLateTimerContext(t, restoredrill.CheckTimeout)
 
 			result := check.run(ctx, endpoint, publicKeyPEM)
 			if !stalled.Load() {
@@ -534,6 +541,30 @@ func TestRestoreDrillCheckFailedCallbackAfterContextEndedNeverPasses(t *testing.
 				t.Fatalf("result = %q/%q, want timeout/fail", result.Category, check.assertion(result))
 			}
 		})
+	}
+}
+
+// cuedContext is a context whose deadline passes when expire is called.
+type cuedContext struct {
+	context.Context
+
+	done   chan struct{}
+	expire func()
+}
+
+func newCuedContext() *cuedContext {
+	done := make(chan struct{})
+	return &cuedContext{Context: context.Background(), done: done, expire: sync.OnceFunc(func() { close(done) })}
+}
+
+func (c *cuedContext) Done() <-chan struct{} { return c.done }
+
+func (c *cuedContext) Err() error {
+	select {
+	case <-c.done:
+		return context.DeadlineExceeded
+	default:
+		return nil
 	}
 }
 
