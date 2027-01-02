@@ -886,7 +886,7 @@ func TestReseedAppendsMissingRecordsAndDiscardsNone(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	added, err := erasure.Reseed(t.Context(), st, journal)
+	added, err := reseed(t, st, journal)
 	if err != nil || added != 1 {
 		t.Fatalf("reseed = %d, %v", added, err)
 	}
@@ -899,7 +899,7 @@ func TestReseedAppendsMissingRecordsAndDiscardsNone(t *testing.T) {
 	record.UserID++
 	writeFile(t, journalPath(dir), recordLine(t, record))
 	held := readFile(t, journalPath(dir))
-	if _, err := erasure.Reseed(t.Context(), st, journal); !errors.Is(err, erasure.ErrDiverged) {
+	if _, err := reseed(t, st, journal); !errors.Is(err, erasure.ErrDiverged) {
 		t.Fatalf("reseed over a conflict = %v", err)
 	}
 	if readFile(t, journalPath(dir)) != held {
@@ -922,7 +922,7 @@ func TestReseedRecreatesAMissingJournal(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	added, err := erasure.Reseed(t.Context(), st, journal)
+	added, err := reseed(t, st, journal)
 	if err != nil || added != 1 {
 		t.Fatalf("reseed = %d, %v", added, err)
 	}
@@ -931,6 +931,20 @@ func TestReseedRecreatesAMissingJournal(t *testing.T) {
 	if got := journalRecords(t, dir); got[record.Seq].UserID != record.UserID {
 		t.Fatalf("journal = %+v", got)
 	}
+}
+
+// reseed runs one reseed as the maintenance command does, under the writer lock.
+func reseed(t *testing.T, st *store.Store, journal *erasure.Journal) (int, error) {
+	t.Helper()
+	writer, err := journal.Lock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	added, err := erasure.Reseed(t.Context(), st, writer)
+	if releaseErr := writer.Release(); releaseErr != nil {
+		t.Fatal(releaseErr)
+	}
+	return added, err
 }
 
 // ageHeartbeat makes the journal directory look as it does once the server has
@@ -978,14 +992,14 @@ func TestReseedRefusesWhileTheServerMayBeRunning(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := erasure.Reseed(t.Context(), st, journal); err == nil || !strings.Contains(err.Error(), "stop teagramd") {
+	if _, err := reseed(t, st, journal); err == nil || !strings.Contains(err.Error(), "stop teagramd") {
 		t.Fatalf("reseed beside a running server = %v", err)
 	}
 	if got := loadRecords(t, journal); len(got) != 0 {
 		t.Fatalf("a refused reseed wrote %+v", got)
 	}
 	ageHeartbeat(t, dir, time.Hour)
-	if added, err := erasure.Reseed(t.Context(), st, journal); err != nil || added != 2 {
+	if added, err := reseed(t, st, journal); err != nil || added != 2 {
 		t.Fatalf("reseed once stopped = %d, %v", added, err)
 	}
 	if got := loadRecords(t, journal); got[record.Seq].UserID != record.UserID {
@@ -1295,7 +1309,7 @@ func TestRecoverRefusesADatabaseInsideTheJournalDirectory(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if _, err := erasure.Reseed(t.Context(), st, journal); err == nil || !strings.Contains(err.Error(), "TG_ERASURE_JOURNAL_DIR") {
+			if _, err := reseed(t, st, journal); err == nil || !strings.Contains(err.Error(), "TG_ERASURE_JOURNAL_DIR") {
 				t.Fatalf("reseed = %v", err)
 			}
 		})
@@ -1354,14 +1368,14 @@ func TestReseedSyncsAHeldPendingRecord(t *testing.T) {
 	}
 	failure := errors.New("sync failed")
 	erasure.SetSync(journal, func(*os.File) error { return failure })
-	if _, err := erasure.Reseed(t.Context(), st, journal); !errors.Is(err, failure) {
+	if _, err := reseed(t, st, journal); !errors.Is(err, failure) {
 		t.Fatalf("reseed = %v, want the sync failure", err)
 	}
 	if pending, err := st.PendingAccountErasures(t.Context()); err != nil || len(pending) != 1 {
 		t.Fatalf("pending = %+v, %v", pending, err)
 	}
 	erasure.SetSync(journal, (*os.File).Sync)
-	if added, err := erasure.Reseed(t.Context(), st, journal); err != nil || added != 0 {
+	if added, err := reseed(t, st, journal); err != nil || added != 0 {
 		t.Fatalf("reseed = %d, %v", added, err)
 	}
 	if pending, err := st.PendingAccountErasures(t.Context()); err != nil || len(pending) != 0 {

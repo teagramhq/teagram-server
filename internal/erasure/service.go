@@ -418,10 +418,12 @@ func (s *Service) trip(err error) {
 
 // Reseed appends the database's records that the journal lacks and returns how
 // many. It never removes or replaces a record on either side; a sequence the two
-// hold differently is ErrDiverged and nothing is written. It refuses while the
-// heartbeat is fresh or the writer lock is held, as a server is then writing the
-// journal. See ReseedWarning for what it cannot recover.
-func Reseed(ctx context.Context, st *store.Store, journal *Journal) (added int, err error) {
+// hold differently is ErrDiverged and nothing is written. The caller takes the
+// writer lock before opening the store and releases it afterwards. It also
+// refuses while the heartbeat is fresh, as a server is then writing the journal.
+// See ReseedWarning for what it cannot recover.
+func Reseed(ctx context.Context, st *store.Store, writer *WriterLock) (added int, err error) {
+	journal := writer.journal
 	if err := journal.rejectDatabase(st.SQLiteFile()); err != nil {
 		return 0, err
 	}
@@ -433,11 +435,6 @@ func Reseed(ctx context.Context, st *store.Store, journal *Journal) (added int, 
 		return 0, fmt.Errorf("the journal heartbeat is %s old: stop teagramd and wait until it is %s old",
 			age.Truncate(time.Second), reseedQuiet)
 	}
-	unlock, err := journal.lock()
-	if err != nil {
-		return 0, err
-	}
-	defer func() { err = errors.Join(err, unlock()) }()
 	rows, err := st.AccountErasures(ctx)
 	if err != nil {
 		return 0, err

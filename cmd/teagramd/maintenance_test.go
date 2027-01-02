@@ -97,6 +97,45 @@ func TestRunCommandMaintenanceReseedErasureJournal(t *testing.T) {
 	}
 }
 
+func TestRunCommandMaintenanceReseedRefusesBeforeOpeningTheDatabase(t *testing.T) {
+	dsn := pgtest.DSN(t)
+	journalDir := filepath.Join(t.TempDir(), "journal")
+	st, err := store.Open(t.Context(), dsn, pgtest.EncKey(), store.WithoutBlobStore())
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer func() {
+		if err := st.Close(); err != nil {
+			t.Errorf("close store: %v", err)
+		}
+	}()
+	journal, err := erasure.OpenJournal(journalDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	running := erasure.NewService(st, journal, slog.New(slog.DiscardHandler))
+	if err := running.Recover(t.Context()); err != nil {
+		t.Fatalf("recover: %v", err)
+	}
+	defer func() {
+		if err := running.Close(); err != nil {
+			t.Errorf("close service: %v", err)
+		}
+	}()
+
+	// Nothing listens here, so a reseed that reaches for the database first
+	// fails on the connection instead of the lock.
+	t.Setenv("TG_POSTGRES_DSN", "postgres://nobody@127.0.0.1:1/none?connect_timeout=2")
+	t.Setenv("TG_AUTHKEY_ENC_KEY", strings.Repeat("2a", 32))
+	t.Setenv("TG_AUTHKEY_ENC_KEY_FILE", "")
+	t.Setenv("TG_ERASURE_JOURNAL_DIR", journalDir)
+	var stdout, stderr bytes.Buffer
+	err = runCommand([]string{"maintenance", "reseed-erasure-journal"}, slog.New(slog.DiscardHandler), &stdout, &stderr)
+	if !errors.Is(err, erasure.ErrJournalInUse) {
+		t.Fatalf("reseed beside a running server = %v, want ErrJournalInUse", err)
+	}
+}
+
 func TestRunCommandMaintenanceAssignOperatorRequiresExactInvocation(t *testing.T) {
 	t.Parallel()
 	var stdout, stderr bytes.Buffer

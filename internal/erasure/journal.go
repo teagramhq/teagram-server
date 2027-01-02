@@ -153,6 +153,30 @@ func (j *Journal) lock() (unlock func() error, err error) {
 	return file.Close, nil
 }
 
+// WriterLock is a journal's writer lock, held.
+type WriterLock struct {
+	journal *Journal
+	release func() error
+}
+
+// Lock takes the writer lock for a reseed, which must hold it before it first
+// touches the database. It never waits.
+func (j *Journal) Lock() (*WriterLock, error) {
+	release, err := j.lock()
+	if err != nil {
+		return nil, err
+	}
+	return &WriterLock{journal: j, release: release}, nil
+}
+
+// Release gives the lock up.
+func (l *WriterLock) Release() error {
+	if err := l.release(); err != nil {
+		return fmt.Errorf("erasure journal: release the writer lock: %w", err)
+	}
+	return nil
+}
+
 // rejectDatabase fails if the database file is anywhere inside the journal
 // directory, by its own name or through a link: writing the journal's files
 // could replace it, and restoring it would take the journal along.

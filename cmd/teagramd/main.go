@@ -415,6 +415,25 @@ func runMaintenanceCommand(args []string, log *slog.Logger, _ io.Writer, stderr 
 	// Maintenance commands deliberately do not validate TG_REGISTRATION or
 	// initialize any of the server's listeners, keys, blob backends, or sweeps.
 	ctx := context.Background()
+	// A reseed holds the journal before the database is first touched, so that
+	// one beside a running server is refused without reaching it.
+	var journalWriter *erasure.WriterLock
+	if args[0] == reseedErasureJournal {
+		journal, err := erasure.OpenJournal(cfg.ErasureJournalDir)
+		if err != nil {
+			return err
+		}
+		journalWriter, err = journal.Lock()
+		if err != nil {
+			return err
+		}
+		// Deferred before the store's Close, so it runs after it.
+		defer func() {
+			if releaseErr := journalWriter.Release(); releaseErr != nil {
+				err = errors.Join(err, releaseErr)
+			}
+		}()
+	}
 	storeOptions := []store.Option{
 		store.WithLogger(log),
 		store.WithPoolConfig(cfg.PostgresPool),
@@ -467,15 +486,11 @@ func runMaintenanceCommand(args []string, log *slog.Logger, _ io.Writer, stderr 
 		}
 		return nil
 	}
-	if args[0] == reseedErasureJournal {
-		journal, err := erasure.OpenJournal(cfg.ErasureJournalDir)
-		if err != nil {
-			return err
-		}
+	if journalWriter != nil {
 		if _, err := fmt.Fprintf(stderr, "Warning: %s\n", erasure.ReseedWarning); err != nil {
 			return fmt.Errorf("write erasure journal warning: %w", err)
 		}
-		added, err := erasure.Reseed(ctx, st, journal)
+		added, err := erasure.Reseed(ctx, st, journalWriter)
 		if err != nil {
 			return fmt.Errorf("reseed erasure journal: %w", err)
 		}
